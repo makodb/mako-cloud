@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "recordedAt": "2026-11-29T17:49:49.206932+00:00",
+  "recordedAt": "2026-11-30T04:57:47+00:00",
   "status": "test-site-active",
   "environment": "public-beta",
   "vmId": 124,
@@ -8,22 +8,23 @@
   "publicOrigin": "https://cloud-test.makodb.com",
   "planHash": "d8ec0852b37e3f163080fc4e142280800717d190fd36f08710d83b0f26a14073",
   "release": {
-    "digest": "55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4",
-    "sourceDigest": "6370e654e27663631d651f2d818486c59fe78885d2b62f0ad575c9ccbdbc9a4f",
-    "runtimeDigest": "250b5a3ce3d494c148257a2e297c87eacb3799774002aae31784d1d913d03612",
-    "dependencyDigest": "7367d8d8da0ba5b1b397e1ff6a5cb784660a632dfb408ae3a33966d4595e7fd0",
-    "artifactDigest": "b66164787f4c7eea70d533ff947ef716851652d73f9612f0264d1ce2ac026ad1",
-    "selectedPath": "/opt/mako/releases/55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4",
-    "lastKnownGood": "b42b2bd44419280a25bc9e79fd8d6665f524cc9626b0957b45516ccce0bac8e3",
+    "digest": "bdaaa9b78cf69e46bf39f49aedf422e6fa25533f1591c5df53778d007f74a863",
+    "sourceCommit": "429fbbb934b9224177feb4398cb3de1c7a5933e4",
+    "sourceDigest": "73bf43288008d252ddfb65bb1e2b33466cf23a1f74305b682288fcafd0e37eb1",
+    "runtimeDigest": "d0915597d19312edabf7498e9ee8682466732e9cab861937228d460d7ef01e60",
+    "dependencyDigest": "15eb066a1021d2ea5f59d307bc791272a72b76737ca9e197e7e0d5ee620a11ff",
+    "artifactDigest": "ab976435dd24bf5c70c9218c88682d2100fb2fd0dfc54c50004c4857ac3bc3d5",
+    "selectedPath": "/opt/mako/releases/bdaaa9b78cf69e46bf39f49aedf422e6fa25533f1591c5df53778d007f74a863",
+    "lastKnownGood": "55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4",
     "releaseOperation": {
       "schemaVersion": 1,
       "kind": "upgrade",
-      "from": "b42b2bd44419280a25bc9e79fd8d6665f524cc9626b0957b45516ccce0bac8e3",
-      "to": "55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4",
+      "from": "55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4",
+      "to": "bdaaa9b78cf69e46bf39f49aedf422e6fa25533f1591c5df53778d007f74a863",
       "operator": "root",
-      "startedAtUnixSeconds": 1795974323,
-      "completedAtUnixSeconds": 1795974406,
-      "durationSeconds": 83,
+      "startedAtUnixSeconds": 1796014494,
+      "completedAtUnixSeconds": 1796014620,
+      "durationSeconds": 126,
       "checkpointVerified": false,
       "checkpointSkipped": true,
       "checkpointPolicy": "disabled-for-deployments",
@@ -48,16 +49,50 @@
   "qualification": {
     "privateReadinessEndpoints": 4,
     "allPrivateReadinessEndpointsHealthy": true,
-    "byteExactNativeMigration": true,
-    "authenticatedReadWriteDelete": true,
-    "writeSurvivesDataPlaneRestart": true,
-    "retiredRestoreStatus": 501,
     "publicPreviewGuardValid": false,
     "publicPreviewGuardTimerActive": false,
     "publicPreviewGuardNote": "Guard approval file was absent and timer disabled before deployment; existing Caddy service was restored without changing admission configuration.",
     "backupTimersActive": false,
     "mixedStorageTopology": "control-sqlite-and-service-owned-mako-rocksdb",
-    "evidence": ["docs/evidence/public-beta-mako-engine-deployment.json"]
+    "previousReleaseChecks": {
+      "releaseDigest": "55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4",
+      "scope": "Checked for the first Mako-engine release only; not repeated for the current release.",
+      "byteExactNativeMigration": true,
+      "authenticatedReadWriteDelete": true,
+      "writeSurvivesDataPlaneRestart": true,
+      "retiredRestoreStatus": 501,
+      "evidence": ["docs/evidence/public-beta-mako-engine-deployment.json"]
+    },
+    "releaseSwitchChecks": {
+      "releaseDigest": "bdaaa9b78cf69e46bf39f49aedf422e6fa25533f1591c5df53778d007f74a863",
+      "scope": "Release switch only, on the same format-2 volumes. No playbook convergence, no native migration, no authenticated CRUD or restart probe, and no soak, recovery or performance qualification. The release gate stays blocked.",
+      "tenantVolumeFormats": {
+        "data-plane": 2,
+        "edge-gateway": 2,
+        "telemetry-query": 2
+      },
+      "tenantVolumeStatesAfterSwitch": "active",
+      "runningDataPlaneBinaryMatchesManifest": true,
+      "edgeRuntimeWorkerUnchanged": true,
+      "publicIngressStoppedSeconds": 152,
+      "caddyConfigurationUnchanged": true,
+      "proxyBodyLimitProbesFromGuest": {
+        "artifactPut40MbStatus": 400,
+        "ordinaryPost40MbStatus": 413,
+        "sameAsBeforeSwitch": true
+      },
+      "proxySmokeAgainstReleaseBinaries": "crates/mako-smoke/tests/explorer_proxy.rs passed with the deployed Caddy 2.6.2 binary",
+      "serviceErrorLinesAfterSwitch": 0,
+      "observedAdmissionState": {
+        "caddyConfigurationLink": "/etc/caddy/mako-admission/Caddyfile.approved_beta",
+        "caddyActiveAndEnabled": true,
+        "previewGuardTimer": "inactive, disabled",
+        "sameBeforeAndAfterSwitch": true,
+        "note": "Observed state only. networkAdmission.mode above is carried over unchanged from the previous record and does not match this link; this switch neither changed nor approved an admission mode."
+      },
+      "proxmoxAdmissionStopChecked": false,
+      "alertsDuringWindow": "MakoServiceUnavailable (critical) fired for all four services while they were stopped and cleared afterwards; no alerts active after the switch."
+    }
   },
   "historicalQualification": {
     "scope": "Historical results retain their own release bindings. Current deployment checks are in public-beta-mako-engine-deployment.json.",
@@ -166,6 +201,13 @@
       "releaseDigest": "9322c816fbcaf44f4e198ad7588a6738cdb89e327361ecdd1dad2d229336e367",
       "summary": "The upgrade to 9322c816 failed closed at its 60-second readiness wait because opening the 8.5 GB data-plane store read every key and value to find its tenants. Commit f47587c finds them with one read per tenant: release 77c7252a upgraded in 17 seconds with the data plane listening 5 seconds after start. 77c7252a then failed only the hosted composition probe, which still expected the 503 a7fe875 had replaced with 404 (fixed in 7bc9fc0), so release e32a5ca3 superseded it.",
       "fixCommit": "f47587c"
+    },
+    {
+      "kind": "release-operation-readiness-window",
+      "status": "open",
+      "observedAt": "2026-11-30T04:56:58Z",
+      "releaseDigest": "bdaaa9b78cf69e46bf39f49aedf422e6fa25533f1591c5df53778d007f74a863",
+      "summary": "The data plane listened 56 seconds after start during this upgrade, against the release operation's 60-second readiness wait. Earlier starts on the Mako engine took 39 and 46 seconds on the same 51 GB volume. The next release switch can fail closed on this wait unless data-plane open time is reduced or the wait is lengthened."
     }
   ],
   "backupScheduling": {
