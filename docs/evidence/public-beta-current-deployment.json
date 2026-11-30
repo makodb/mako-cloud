@@ -82,7 +82,16 @@
         "sameAsBeforeSwitch": true
       },
       "proxySmokeAgainstReleaseBinaries": "crates/mako-smoke/tests/explorer_proxy.rs passed with the deployed Caddy 2.6.2 binary",
-      "serviceErrorLinesAfterSwitch": 0
+      "serviceErrorLinesAfterSwitch": 0,
+      "observedAdmissionState": {
+        "caddyConfigurationLink": "/etc/caddy/mako-admission/Caddyfile.approved_beta",
+        "caddyActiveAndEnabled": true,
+        "previewGuardTimer": "inactive, disabled",
+        "sameBeforeAndAfterSwitch": true,
+        "note": "Observed state only. networkAdmission.mode above is carried over unchanged from the previous record and does not match this link; this switch neither changed nor approved an admission mode."
+      },
+      "proxmoxAdmissionStopChecked": false,
+      "alertsDuringWindow": "MakoServiceUnavailable (critical) fired for all four services while they were stopped and cleared afterwards; no alerts active after the switch."
     }
   },
   "historicalQualification": {
