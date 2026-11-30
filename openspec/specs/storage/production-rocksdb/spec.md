@@ -6,7 +6,7 @@ Define the safe and observable contract for running Mako Cloud production data
 on exclusively owned, persistent local RocksDB databases.
 ## Requirements
 ### Requirement: Local RocksDB is the production storage backend
-Every production service whose authority is explicitly defined as RocksDB-owned SHALL store its ordered key-value state in an embedded Mako transactional database with RocksDB persistence on a dedicated persistent volume. Control-plane-owned identity and management state MUST instead use the dedicated SQLite control authority and MUST NOT open or duplicate that state in RocksDB. The platform MUST NOT accept a distributed-adapter backend, endpoint, namespace, or credential in production configuration. Each RocksDB path MUST have exactly one owning service process, while tenant separation continues to be enforced by encoded project and environment keyspaces.
+Every production service whose authority is explicitly defined as RocksDB-owned SHALL store its ordered key-value state in an embedded Mako transactional database with RocksDB persistence on a dedicated persistent volume. Control-plane-owned identity and management state MUST instead use the dedicated SQLite control authority and MUST NOT open or duplicate that state in RocksDB. The platform MUST NOT accept a distributed-adapter backend, endpoint, namespace, or credential in production configuration. Optional embedded Raft MAY replicate these local owners, as specified by storage/embedded-raft. Each RocksDB path MUST have exactly one owning service process, while tenant separation continues to be enforced by encoded project and environment keyspaces.
 
 #### Scenario: Production service starts with local storage
 - **WHEN** a production data-plane, edge, telemetry, or other explicitly RocksDB-owned service is configured with an available dedicated RocksDB volume
@@ -25,7 +25,7 @@ Every production service whose authority is explicitly defined as RocksDB-owned 
 - **THEN** the second process fails readiness and cannot serve reads or writes
 
 ### Requirement: Production writes use synchronous durability
-Production SHALL use Mako OCC+2PC with synchronous decision-log durability,
+Production SHALL use Mako OCC+2PC with synchronous local or Raft-replicated decision-log durability,
 RocksDB integrity checks and verified write-ahead-log tracking. A mutation MUST be
 acknowledged only after its atomic document, index, idempotency, change-log, and
 sequencer state satisfies that durability mode. Production configuration MUST

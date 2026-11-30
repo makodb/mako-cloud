@@ -367,6 +367,14 @@ pub trait KvTransaction: Send {
 /// Vendor-neutral semantic ordered transactional key-value boundary.
 #[async_trait]
 pub trait KvAdapter: Send + Sync {
+    /// A cheap admission hint, never a transaction authority grant.
+    fn accepts_requests(&self) -> bool {
+        true
+    }
+    fn is_replicated(&self) -> bool {
+        false
+    }
+
     async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>>;
 
     async fn scan(&self, request: ScanRequest) -> StorageResult<Vec<KeyValue>>;

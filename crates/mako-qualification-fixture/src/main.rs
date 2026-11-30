@@ -74,6 +74,7 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<(TenantScope, Coll
         return Err("disk warning reserve must exceed the critical reserve".to_owned());
     }
     let storage = block_on(ProductionRocksDb::open(ProductionRocksDbConfig {
+        replication: None,
         database_path,
         identity,
         maximum_batch_operations: NonZeroUsize::new(10_000).expect("positive batch bound"),

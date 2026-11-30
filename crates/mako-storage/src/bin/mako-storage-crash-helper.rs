@@ -24,6 +24,7 @@ fn main() -> ExitCode {
             Err(_) => return ExitCode::FAILURE,
         };
     let storage = match block_on(ProductionRocksDb::open(ProductionRocksDbConfig {
+        replication: None,
         database_path: database_path.clone(),
         identity,
         maximum_batch_operations: NonZeroUsize::new(10_000).expect("constant"),

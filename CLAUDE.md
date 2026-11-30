@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Mako Cloud is an RxDB-native application backend: project authentication, document-level policies, Supabase-style edge functions, and a cloud management plane. Production state lives in exclusively-owned local databases on a single node — MongoDB/SQL compatibility, active-active writes, and horizontal scaling of one database are explicitly out of scope.
+Mako Cloud is an RxDB-native application backend: project authentication, document-level policies, Supabase-style edge functions, and a cloud management plane. Production state lives in exclusively-owned local databases on one local owner per replica. Optional embedded Raft replicates Mako-backed services; SQLite remains single-owner. MongoDB/SQL compatibility and active-active writes are out of scope.
 
 The repo is a dual workspace: a Cargo workspace (`crates/*`, `services/*`) for the backend, and an npm workspace (`packages/*`, `apps/*`, `examples/*`) for SDKs, CLI, and the console.
 
@@ -59,7 +59,7 @@ Each service follows the same shape:
 - `graph.rs` — a `*Graph` that opens storage and dependencies, and reports `readiness()`
 - `*_http.rs` modules — each registers routes onto a shared `HttpRouter`
 - `lib.rs` — `*_router()` composes those modules
-- `main.rs` — load config → open graph → **refuse to start unless readiness passes** → serve
+- `main.rs` — load config → open graph → validate storage → serve, with dynamic readiness and request admission; replicated followers open before election
 
 Adding an endpoint means: domain logic in the crate, a route module in the service, an entry in `api/openapi/mako-cloud-v1.yaml`, regenerated types.
 
@@ -72,7 +72,7 @@ There is no tokio, hyper, or axum. `mako-service-runtime` is a bounded, fail-clo
 Two engines, deliberately, and the split is not configurable:
 
 - **Control plane → server-side SQLite** (WAL, full synchronous, one process holding an external lock). Owns developer credentials and lifecycle, wait-list, operator entitlements and sessions, organizations, projects, provisioning, control audit, idempotency, mail outbox, function metadata.
-- **Data plane, edge gateway, telemetry → Mako's Rust RocksDB-compatible API**, using OCC+2PC with a local durable log and native RocksDB rows, one process per database directory. Owns application users, tenant credentials and signing keys, documents, policies, indexes, RxDB sync state. Cargo pins the engine and patched RocksDB binding to one published Mako revision; no sibling checkout is required. Read-only snapshots retain versions but do not promise a stable cross-key boundary.
+- **Data plane, edge gateway, telemetry → Mako's Rust RocksDB-compatible API**, using OCC+2PC with a local or replicated durable log and native RocksDB rows, one process per database directory. Owns application users, tenant credentials and signing keys, documents, policies, indexes, RxDB sync state. Cargo pins the engine and patched RocksDB binding to one published Mako revision; no sibling checkout is required. Read-only snapshots retain versions but do not promise a stable cross-key boundary.
 
 Both sit behind `mako-storage`'s `KvAdapter`/`KvSnapshot` boundary over an opaque byte key/value encoding, with a deterministic `MemoryAdapter` for tests. There is intentionally no backend selector, remote connector, or storage credential in configuration — a new production backend requires a new change, not a config flag.
 

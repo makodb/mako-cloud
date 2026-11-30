@@ -99,6 +99,12 @@ impl ReadinessSnapshot {
 /// Production graphs implement this probe so `/readyz` reflects current
 /// storage and dependency state instead of a startup-only success.
 pub trait ReadinessProbe: Send + Sync {
+    /// Followers stay alive but must not dispatch application side effects.
+    /// Database operations still enforce their own term and quorum fences.
+    fn accepts_requests(&self) -> bool {
+        true
+    }
+
     fn snapshot(&self) -> ReadinessSnapshot;
 }
 
@@ -1288,6 +1294,22 @@ fn process_request(
         return send_response(request, response, &request_id, stopping);
     }
 
+    if !readiness.accepts_requests() {
+        return send_response(
+            request,
+            HttpApiError::new(
+                503,
+                ErrorCode::Unavailable,
+                "replica is not ready to serve",
+                &request_id,
+                RetryAdvice::AfterDelay { after_ms: 250 },
+            )
+            .into_response(),
+            &request_id,
+            stopping,
+        );
+    }
+
     // Headers are bounded before anything is decided from them: routing
     // does not need them, but the middleware does.
     let headers = match collect_headers(request.headers()) {
@@ -1873,6 +1895,69 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn follower_stays_live_but_does_not_dispatch_requests() {
+        use std::io::{Read, Write};
+        struct ReplicaProbe(Arc<AtomicBool>);
+        impl ReadinessProbe for ReplicaProbe {
+            fn accepts_requests(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+            fn snapshot(&self) -> ReadinessSnapshot {
+                if self.accepts_requests() {
+                    ReadinessSnapshot::ready("leader")
+                } else {
+                    ReadinessSnapshot::not_ready("follower")
+                }
+            }
+        }
+        let serving = Arc::new(AtomicBool::new(false));
+        let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        let mut router = HttpRouter::new();
+        let count = called.clone();
+        router
+            .add_route(HttpMethod::Post, "/mutation", move |request| {
+                count.fetch_add(1, Ordering::Relaxed);
+                HttpResponse::json(200, &json!({"ok":true}))
+                    .map_err(|_| internal_error(request.request_id()))
+            })
+            .unwrap();
+        let readiness: Arc<dyn ReadinessProbe> = Arc::new(ReplicaProbe(serving.clone()));
+        let worker = std::thread::spawn(move || {
+            let config = HttpTransportConfig::new(address, "test", "test");
+            for _ in 0..4 {
+                process_request(
+                    server.recv().unwrap(),
+                    &config,
+                    &router,
+                    &readiness,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .unwrap();
+            }
+        });
+        let request = |method, path| {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(stream,"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        assert!(request("GET", "/healthz").starts_with("HTTP/1.1 200"));
+        assert!(request("GET", "/readyz").starts_with("HTTP/1.1 503"));
+        assert!(request("POST", "/mutation").starts_with("HTTP/1.1 503"));
+        assert_eq!(called.load(Ordering::Relaxed), 0);
+        serving.store(true, Ordering::Release);
+        assert!(request("POST", "/mutation").starts_with("HTTP/1.1 200"));
+        assert_eq!(called.load(Ordering::Relaxed), 1);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn preserves_only_exact_private_readiness_routes() {

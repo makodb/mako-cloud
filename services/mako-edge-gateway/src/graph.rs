@@ -64,6 +64,7 @@ impl StorageOwner {
                 format!("{}-{}", config.service.name(), config.region),
             )?;
             return block_on(ProductionRocksDb::open(ProductionRocksDbConfig {
+                replication: config.rocksdb.replication.clone(),
                 database_path: config.rocksdb.path.clone(),
                 identity,
                 maximum_batch_operations: config.rocksdb.maximum_batch_operations,
@@ -77,6 +78,7 @@ impl StorageOwner {
             .map(Self::Production);
         }
         let mut rocks = RocksDbConfig::new(&config.rocksdb.path);
+        rocks.replication = config.rocksdb.replication.clone();
         rocks.minimum_durability = Durability::Sync;
         rocks.maximum_batch_operations = config.rocksdb.maximum_batch_operations;
         rocks.maximum_scan_items = config.rocksdb.maximum_scan_items;
@@ -655,7 +657,9 @@ impl EdgeGatewayGraph {
         let deployment_key = DeploymentKey::derive(secret.expose_secret())?;
         let storage = StorageOwner::open(config)?;
         let adapter: Arc<dyn KvAdapter> = Arc::new(storage.adapter());
-        if !block_on(check_storage_readiness(adapter.as_ref(), Durability::Sync)).is_ready() {
+        if !block_on(check_storage_readiness(adapter.as_ref(), Durability::Sync)).is_ready()
+            && config.rocksdb.replication.is_none()
+        {
             return Err(EdgeGatewayGraphError::StorageNotReady);
         }
         let data_client = EdgeToDataClient::new(InternalHttpClient::new(
@@ -760,6 +764,9 @@ impl EdgeGatewayGraph {
 }
 
 impl ReadinessProbe for EdgeGatewayGraph {
+    fn accepts_requests(&self) -> bool {
+        self.adapter.accepts_requests()
+    }
     fn snapshot(&self) -> ReadinessSnapshot {
         let storage = block_on(check_storage_readiness(
             self.adapter.as_ref(),

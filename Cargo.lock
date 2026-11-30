@@ -1273,7 +1273,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 [[package]]
 name = "lion-executor"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "lion-executor-spec",
  "lion-framework-spec",
@@ -1288,7 +1288,7 @@ dependencies = [
 [[package]]
 name = "lion-executor-spec"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "lion-framework-spec",
  "vstd",
@@ -1297,7 +1297,7 @@ dependencies = [
 [[package]]
 name = "lion-framework-spec"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "vstd",
 ]
@@ -1305,7 +1305,7 @@ dependencies = [
 [[package]]
 name = "lion-reactor"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "lion-framework-spec",
  "lion-reactor-spec",
@@ -1318,7 +1318,7 @@ dependencies = [
 [[package]]
 name = "lion-reactor-spec"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "lion-framework-spec",
  "lion-utility-spec",
@@ -1328,7 +1328,7 @@ dependencies = [
 [[package]]
 name = "lion-slab"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "vstd",
 ]
@@ -1336,7 +1336,7 @@ dependencies = [
 [[package]]
 name = "lion-timer-wheel"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "vstd",
 ]
@@ -1344,7 +1344,7 @@ dependencies = [
 [[package]]
 name = "lion-utility-spec"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "lion-framework-spec",
  "vstd",
@@ -1794,7 +1794,7 @@ dependencies = [
 [[package]]
 name = "mako-rocksdb"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "mako-runtime",
  "mako-storage-api",
@@ -1805,7 +1805,7 @@ dependencies = [
 [[package]]
 name = "mako-rocksdb-store"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "rocksdb",
  "self_cell",
@@ -1814,7 +1814,7 @@ dependencies = [
 [[package]]
 name = "mako-runtime"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "bincode",
  "clap",
@@ -1853,7 +1853,7 @@ dependencies = [
 [[package]]
 name = "mako-sharding"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "parking_lot",
  "rocksdb",
@@ -1882,6 +1882,7 @@ dependencies = [
  "blake3",
  "fs2",
  "futures",
+ "mako-config",
  "mako-rocksdb",
  "proptest",
  "rocksdb",
@@ -1895,7 +1896,7 @@ dependencies = [
 [[package]]
 name = "mako-storage-api"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "sto-core",
 ]
@@ -1903,7 +1904,7 @@ dependencies = [
 [[package]]
 name = "mako-storage-rocksdb"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "mako-storage-api",
  "sto-core",
@@ -1945,6 +1946,7 @@ dependencies = [
  "futures",
  "mako-api",
  "mako-audit",
+ "mako-config",
  "mako-control-plane",
  "mako-service-runtime",
  "mako-storage",
@@ -2304,7 +2306,7 @@ dependencies = [
 [[package]]
 name = "raft-core"
 version = "0.0.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "verus_builtin",
  "verus_builtin_macros",
@@ -2314,7 +2316,7 @@ dependencies = [
 [[package]]
 name = "raft-host"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "bincode",
  "parking_lot",
@@ -2329,7 +2331,7 @@ dependencies = [
 [[package]]
 name = "raft-store"
 version = "0.0.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "rocksdb",
 ]
@@ -2473,7 +2475,7 @@ dependencies = [
 [[package]]
 name = "rocksdb"
 version = "0.25.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "libc",
  "librocksdb-sys",
@@ -2709,7 +2711,7 @@ dependencies = [
 [[package]]
 name = "shard-host-core"
 version = "0.0.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "verus_builtin",
  "verus_builtin_macros",
@@ -2785,7 +2787,7 @@ dependencies = [
 [[package]]
 name = "srpc"
 version = "0.0.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "lion-executor",
  "lion-reactor",
@@ -2800,7 +2802,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "sto-core"
 version = "0.0.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "arc-swap",
  "bincode",
@@ -2815,7 +2817,7 @@ dependencies = [
 [[package]]
 name = "sto-rocksdb"
 version = "0.1.0"
-source = "git+https://github.com/makodb/mako?rev=d056dccf8f5f863959e38521fc27b55c351e068a#d056dccf8f5f863959e38521fc27b55c351e068a"
+source = "git+https://github.com/makodb/mako?rev=8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a#8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a"
 dependencies = [
  "mako-rocksdb-store",
  "sha2 0.10.9",
@@ -2895,7 +2897,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

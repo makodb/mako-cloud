@@ -80,6 +80,7 @@ impl StorageOwner {
                 format!("{}-{}", config.service.name(), config.region),
             )?;
             return block_on(ProductionRocksDb::open(ProductionRocksDbConfig {
+                replication: config.rocksdb.replication.clone(),
                 database_path: config.rocksdb.path.clone(),
                 identity,
                 maximum_batch_operations: config.rocksdb.maximum_batch_operations,
@@ -94,6 +95,7 @@ impl StorageOwner {
         }
 
         let mut rocks = RocksDbConfig::new(&config.rocksdb.path);
+        rocks.replication = config.rocksdb.replication.clone();
         rocks.minimum_durability = Durability::Sync;
         rocks.maximum_batch_operations = config.rocksdb.maximum_batch_operations;
         rocks.maximum_scan_items = config.rocksdb.maximum_scan_items;
@@ -214,6 +216,14 @@ impl CustomDomainRegistry {
     }
 
     fn load(adapter: Arc<dyn KvAdapter>) -> Result<Self, DataPlaneGraphError> {
+        if adapter.is_replicated() {
+            // Replica startup cannot read before election. Replicated lookups
+            // read the committed entry directly, avoiding stale leader caches.
+            return Ok(Self {
+                adapter,
+                hosts: RwLock::new(HashMap::new()),
+            });
+        }
         let range = TenantKeyspace::system_domain_range(CUSTOM_DOMAINS_DOMAIN)
             .map_err(|_| DataPlaneGraphError::StorageNotReady)?;
         let entries = block_on(adapter.scan(ScanRequest::new(
@@ -243,6 +253,9 @@ impl CustomDomainRegistry {
     /// Whether `hostname` is a verified custom domain of exactly `tenant`.
     #[must_use]
     pub fn permits(&self, tenant: &TenantScope, hostname: &str) -> bool {
+        if self.adapter.is_replicated() {
+            return self.hostnames(tenant).iter().any(|h| h == hostname);
+        }
         self.hosts
             .read()
             .ok()
@@ -252,6 +265,20 @@ impl CustomDomainRegistry {
     /// The hostnames installed for an environment, sorted.
     #[must_use]
     pub fn hostnames(&self, tenant: &TenantScope) -> Vec<String> {
+        if self.adapter.is_replicated() {
+            let mut names = Self::key(tenant)
+                .ok()
+                .and_then(|key| block_on(self.adapter.get(&key)).ok().flatten())
+                .and_then(|bytes| serde_json::from_slice::<CustomDomainEntry>(&bytes).ok())
+                .filter(|entry| {
+                    entry.project_id == tenant.project_id().as_str()
+                        && entry.environment_id == tenant.environment_id().as_str()
+                })
+                .map(|entry| entry.hostnames)
+                .unwrap_or_default();
+            names.sort();
+            return names;
+        }
         let mut hostnames = self.hosts.read().map_or_else(
             |_| Vec::new(),
             |hosts| {
@@ -345,6 +372,14 @@ impl AllowedOriginRegistry {
     }
 
     fn load(adapter: Arc<dyn KvAdapter>) -> Result<Self, DataPlaneGraphError> {
+        if adapter.is_replicated() {
+            // Replica startup cannot read before election. Replicated lookups
+            // read the committed entry directly, avoiding stale leader caches.
+            return Ok(Self {
+                adapter,
+                origins: RwLock::new(HashMap::new()),
+            });
+        }
         let range = TenantKeyspace::system_domain_range(ALLOWED_ORIGINS_DOMAIN)
             .map_err(|_| DataPlaneGraphError::StorageNotReady)?;
         let entries = block_on(adapter.scan(ScanRequest::new(
@@ -374,6 +409,9 @@ impl AllowedOriginRegistry {
     /// environment with none.
     #[must_use]
     pub fn allows(&self, tenant: &TenantScope, origin: &str) -> bool {
+        if self.adapter.is_replicated() {
+            return self.installed(tenant).iter().any(|o| o == origin);
+        }
         self.origins.read().ok().is_some_and(|origins| {
             origins
                 .get(tenant)
@@ -384,6 +422,18 @@ impl AllowedOriginRegistry {
     /// The list installed for an environment, in the order it was given.
     #[must_use]
     pub fn installed(&self, tenant: &TenantScope) -> Vec<String> {
+        if self.adapter.is_replicated() {
+            return Self::key(tenant)
+                .ok()
+                .and_then(|key| block_on(self.adapter.get(&key)).ok().flatten())
+                .and_then(|bytes| serde_json::from_slice::<AllowedOriginEntry>(&bytes).ok())
+                .filter(|entry| {
+                    entry.project_id == tenant.project_id().as_str()
+                        && entry.environment_id == tenant.environment_id().as_str()
+                })
+                .map(|entry| entry.origins)
+                .unwrap_or_default();
+        }
         self.origins.read().map_or_else(
             |_| Vec::new(),
             |origins| origins.get(tenant).cloned().unwrap_or_default(),
@@ -587,7 +637,7 @@ impl DataPlaneGraph {
         ));
         let storage = StorageOwner::open(config)?;
         let initial_readiness = storage.initial_readiness();
-        if !initial_readiness.is_ready() {
+        if !initial_readiness.is_ready() && config.rocksdb.replication.is_none() {
             return Err(DataPlaneGraphError::StorageNotReady);
         }
         let adapter: Arc<dyn KvAdapter> = Arc::new(storage.adapter());
@@ -1263,6 +1313,9 @@ impl DataPlaneGraph {
 }
 
 impl ReadinessProbe for DataPlaneGraph {
+    fn accepts_requests(&self) -> bool {
+        self.adapter.accepts_requests()
+    }
     fn snapshot(&self) -> ReadinessSnapshot {
         self.readiness().snapshot()
     }
@@ -2494,6 +2547,35 @@ mod tests {
                 .next()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn replicated_graph_opens_before_quorum_and_keeps_admission_closed() {
+        let directory = local_tempdir("data-plane-follower");
+        let mut config = config_for(directory.path(), DeploymentEnvironment::Local);
+        let sockets: Vec<_> = (41000..64000)
+            .filter_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .take(6)
+            .collect();
+        let ports: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+        config.rocksdb.replication = Some(mako_config::ReplicationSettings {
+            admin_socket: None,
+            group_id: 87003,
+            replica_id: 1,
+            initial_voters: vec![1, 2, 3],
+            peers: (0..3)
+                .map(|i| mako_config::ReplicaPeerSettings {
+                    id: i as u16 + 1,
+                    raft_address: ports[2 * i],
+                    transaction_address: ports[2 * i + 1],
+                })
+                .collect(),
+        });
+        drop(sockets);
+        let graph = DataPlaneGraph::open(&config).expect("follower graph");
+        assert!(!graph.accepts_requests());
+        assert!(!graph.readiness().storage.is_ready());
+        block_on(graph.shutdown()).expect("follower shutdown");
     }
 
     #[test]

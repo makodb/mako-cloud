@@ -30,7 +30,7 @@ pub struct NativeMigration {
 fn safe<T>(r: Result<T, impl std::fmt::Display>) -> Result<T, String> {
     r.map_err(|_| "native migration I/O failed; volume remains fenced".into())
 }
-fn inventory(path: &Path, adopted: bool) -> Result<NativeInventory, String> {
+pub(crate) fn inventory(path: &Path, adopted: bool) -> Result<NativeInventory, String> {
     let options = rocksdb::Options::default();
     let families = safe(rocksdb::DB::list_cf(&options, path))?;
     if !adopted && families != ["default"] {

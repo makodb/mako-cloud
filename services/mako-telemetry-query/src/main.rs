@@ -50,6 +50,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let credential = TelemetryCredential::read(&config.credential_path)?;
     let identity = ProductionVolumeIdentity::new(COMPONENT, &config.database_id)?;
     let storage = block_on(ProductionRocksDb::open(ProductionRocksDbConfig {
+        replication: config.replication.clone(),
         database_path: config.database_path.clone(),
         identity,
         maximum_batch_operations: NonZeroUsize::new(512).expect("non-zero constant"),
@@ -79,6 +80,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 #[derive(Clone, Debug)]
 struct ServiceConfig {
+    replication: Option<mako_config::ReplicationSettings>,
     bind: SocketAddr,
     region: String,
     retention: Duration,
@@ -119,7 +121,12 @@ impl ServiceConfig {
         {
             return Err(ServiceError::InvalidConfiguration);
         }
+        let replication = env::var_os("MAKO_RAFT_CONFIG_FILE")
+            .map(|path| mako_config::ReplicationSettings::read(Path::new(&path)))
+            .transpose()
+            .map_err(|_| ServiceError::InvalidConfiguration)?;
         Ok(Self {
+            replication,
             bind,
             region,
             retention: Duration::from_secs(retention_seconds),
@@ -543,6 +550,9 @@ struct TelemetryReadiness {
 }
 
 impl ReadinessProbe for TelemetryReadiness {
+    fn accepts_requests(&self) -> bool {
+        self.storage.accepts_requests()
+    }
     fn snapshot(&self) -> ReadinessSnapshot {
         telemetry_readiness(block_on(self.storage.health()).ok().as_ref())
     }

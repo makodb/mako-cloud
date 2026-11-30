@@ -1,4 +1,7 @@
 mod accounting;
+mod replica_admin;
+mod replication;
+pub use replica_admin::replica_admin_request;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,6 +43,7 @@ pub const ROCKSDB_CORRUPTION_DIAGNOSTIC: &str = "storage_corruption_detected:mut
 /// Local RocksDB settings. A configured minimum upgrades weaker call-site requests.
 #[derive(Clone, Debug)]
 pub struct RocksDbConfig {
+    pub replication: Option<mako_config::ReplicationSettings>,
     pub path: PathBuf,
     pub create_if_missing: bool,
     pub minimum_durability: Durability,
@@ -53,6 +57,7 @@ impl RocksDbConfig {
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
+            replication: None,
             path: path.into(),
             create_if_missing: true,
             minimum_durability: Durability::Sync,
@@ -87,6 +92,9 @@ impl RocksDbConfig {
 /// Mako OCC+2PC transactions over native RocksDB user rows and a durable local log.
 #[derive(Clone)]
 pub struct RocksDbAdapter {
+    replica_state: Option<Arc<replication::State>>,
+    replica_owner: Option<Arc<replication::Owner>>,
+    initializing_term: Option<u64>,
     db: Arc<OptimisticTransactionDB>,
     config: Arc<RocksDbConfig>,
     operation_lock: Arc<RwLock<()>>,
@@ -150,20 +158,53 @@ impl RocksDbAdapter {
         let mut options = Options::default();
         options.create_if_missing(config.create_if_missing);
         options.set_max_transactions(64);
+        if let Some(replication) = &config.replication {
+            replication
+                .validate()
+                .map_err(|e| StorageError::invalid("replication_config", e.to_string()))?;
+            options
+                .set_replication(mako_rocksdb::ReplicationOptions {
+                    group_id: replication.group_id,
+                    replica_id: replication.replica_id,
+                    initial_voters: replication.initial_voters.clone(),
+                    peers: replication
+                        .peers
+                        .iter()
+                        .map(|p| mako_rocksdb::ReplicaPeer {
+                            id: p.id,
+                            raft_address: p.raft_address.to_string(),
+                            transaction_address: p.transaction_address.to_string(),
+                        })
+                        .collect(),
+                })
+                .map_err(|e| map_rocks_error("replication_config", e, None))?;
+        }
 
         let db = OptimisticTransactionDB::open(&options, &config.path)
             .map_err(|error| map_rocks_error("rocksdb_open", error, None))?;
 
         let db = Arc::new(db);
-        let accounting = Arc::new(accounting::Accounting::open(db.clone(), &config.path)?);
-        Ok(Self {
+        let replicated = config.replication.is_some();
+        let accounting = Arc::new(if replicated {
+            accounting::Accounting::deferred(db.clone(), &config.path)
+        } else {
+            accounting::Accounting::open(db.clone(), &config.path)?
+        });
+        let mut adapter = Self {
+            replica_state: replicated.then(|| Arc::new(replication::State::default())),
+            replica_owner: None,
+            initializing_term: None,
             db,
             accounting,
             operation_lock: Arc::new(RwLock::new(())),
             config: Arc::new(config),
             next_snapshot_id: Arc::new(AtomicU64::new(1)),
             error_counters: Arc::new(RocksErrorCounters::default()),
-        })
+        };
+        if replicated {
+            adapter.replica_owner = Some(replication::Owner::start(&adapter)?);
+        }
+        Ok(adapter)
     }
 
     #[must_use]
@@ -277,6 +318,7 @@ impl RocksDbAdapter {
     }
 
     fn ensure_resolved(&self) -> StorageResult<()> {
+        self.ensure_replica_serving()?;
         let pending = self.db.pending_transactions();
         if pending.is_empty() {
             return Ok(());
@@ -435,7 +477,15 @@ impl RocksDbAdapter {
 
 #[async_trait]
 impl KvAdapter for RocksDbAdapter {
+    fn accepts_requests(&self) -> bool {
+        !self.error_counters.corruption_latched() && self.ensure_replica_serving().is_ok()
+    }
+    fn is_replicated(&self) -> bool {
+        RocksDbAdapter::is_replicated(self)
+    }
+
     async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+        self.ensure_replica_serving()?;
         if key.is_empty() {
             return Err(StorageError::invalid("get", "key cannot be empty"));
         }
@@ -450,11 +500,13 @@ impl KvAdapter for RocksDbAdapter {
     }
 
     async fn scan(&self, request: ScanRequest) -> StorageResult<Vec<KeyValue>> {
+        self.ensure_replica_serving()?;
         self.validate_scan(&request)?;
         scan_db(self.db.as_ref(), &request, self.error_counters.as_ref())
     }
 
     async fn snapshot(&self) -> StorageResult<Box<dyn KvSnapshot>> {
+        self.ensure_replica_serving()?;
         let id = SnapshotId(self.next_snapshot_id.fetch_add(1, Ordering::Relaxed));
         let (commands, receiver) = mpsc::channel();
         let (ready, readiness) = mpsc::sync_channel(0);
@@ -548,6 +600,7 @@ impl KvAdapter for RocksDbAdapter {
     }
 
     async fn stored_bytes(&self, range: KeyRange) -> StorageResult<u64> {
+        self.ensure_replica_serving()?;
         // get_approximate_sizes was the obvious answer and is the wrong one: it
         // reads table statistics that exclude the memtable, so it reported zero
         // for thirty-two kilobytes of freshly written data. A tenant would be
@@ -583,6 +636,7 @@ impl KvAdapter for RocksDbAdapter {
     }
 
     async fn count_keys(&self, range: KeyRange) -> StorageResult<u64> {
+        self.ensure_replica_serving()?;
         let mut options = ReadOptions::default();
         options.set_iterate_lower_bound(range.start_inclusive.clone());
         options.set_iterate_upper_bound(range.end_exclusive.clone());
@@ -607,6 +661,41 @@ impl KvAdapter for RocksDbAdapter {
 
     async fn health(&self) -> StorageResult<HealthReport> {
         let started = Instant::now();
+        if self.error_counters.corruption_latched() {
+            return Ok(HealthReport {
+                status: HealthStatus::Unavailable,
+                latency: started.elapsed(),
+                durability_verified: true,
+                safe_diagnostic: Some(ROCKSDB_CORRUPTION_DIAGNOSTIC.to_owned()),
+            });
+        }
+        if self.ensure_replica_serving().is_err() {
+            return Ok(HealthReport {
+                status: HealthStatus::Unavailable,
+                latency: started.elapsed(),
+                durability_verified: true,
+                safe_diagnostic: Some(
+                    "replica is following, recovering, or lacks leader authority".into(),
+                ),
+            });
+        }
+        // Replicated readiness observes the lifecycle's fresh-quorum result.
+        // A snapshot probe can block in election and is unnecessary here: the
+        // replica status already includes the engine/log health fence.
+        if self.is_replicated() {
+            let resolved = self.ensure_resolved().is_ok();
+            return Ok(HealthReport {
+                status: if resolved {
+                    HealthStatus::Healthy
+                } else {
+                    HealthStatus::Unavailable
+                },
+                latency: started.elapsed(),
+                durability_verified: true,
+                safe_diagnostic: (!resolved)
+                    .then(|| "replica is resolving transaction outcomes".into()),
+            });
+        }
         self.ensure_resolved()?;
         let probe = self
             .db
@@ -1286,6 +1375,9 @@ mod tests {
                 OptimisticTransactionDB::from_backend(Arc::new(Resolver(outcome))).unwrap(),
             );
             let adapter = RocksDbAdapter {
+                replica_state: None,
+                replica_owner: None,
+                initializing_term: None,
                 accounting: Arc::new(accounting::Accounting::testing(db.clone())),
                 operation_lock: Arc::new(RwLock::new(())),
                 db,

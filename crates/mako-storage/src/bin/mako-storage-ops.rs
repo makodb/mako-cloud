@@ -29,16 +29,65 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let (command, arguments) = parse_arguments()?;
     match command.as_str() {
+        "replica" => replica(&arguments),
+        "seed-replica" => seed_replica(&arguments),
         "provision" => provision(&arguments),
         "qualify-recovery" => qualify_recovery(&arguments),
         "fence" => transition(&arguments, "FENCE", VolumeState::Fenced),
         "activate" => activate(&arguments),
         "migrate-native" => migrate_native(&arguments),
         _ => Err(
-            "expected provision, qualify-recovery, fence, or activate; RocksDB backup/restore is retired"
+            "expected provision, qualify-recovery, fence, activate, migrate-native, seed-replica, or replica; RocksDB backup/restore is retired"
                 .into(),
         ),
     }
+}
+
+fn replica(arguments: &BTreeMap<String, String>) -> Result<(), String> {
+    let socket = absolute_path(arguments, "socket")?;
+    let action = required(arguments, "action")?;
+    let request = if action == "status" {
+        serde_json::json!({"action": action})
+    } else {
+        require_confirmation(arguments, "CHANGE_MEMBERSHIP")?;
+        let number = |key| {
+            required(arguments, key)?
+                .parse::<u64>()
+                .map_err(|_| "invalid integer".to_owned())
+        };
+        serde_json::json!({"action": action, "replica_id": number("replica-id")?,
+            "term": number("term")?, "membership_index": number("membership-index")?})
+    };
+    let reply = mako_storage::replica_admin_request(&socket, &request)?;
+    println!("{reply}");
+    if reply["ok"] == true {
+        Ok(())
+    } else {
+        Err("replica operation did not confirm success; inspect status".into())
+    }
+}
+
+fn seed_replica(arguments: &BTreeMap<String, String>) -> Result<(), String> {
+    let source = absolute_path(arguments, "database-path")?;
+    let destination = absolute_path(arguments, "destination-path")?;
+    if flag(arguments, "dry-run") {
+        let marker = mako_storage::read_volume_marker(&source).map_err(safe_storage_error)?;
+        if marker.identity != identity(arguments)?
+            || marker.state != VolumeState::Fenced
+            || destination.exists()
+        {
+            return Err("seed requires matching fenced source and new destination".into());
+        }
+        println!("dry-run: seed native rows from stopped local volume into new replica volume");
+        return Ok(());
+    }
+    require_confirmation(arguments, "SEED_REPLICA")?;
+    let receipt = mako_storage::seed_replica_volume(&source, &destination, &identity(arguments)?)?;
+    println!(
+        "{}",
+        serde_json::to_string(&receipt).map_err(|_| "seed receipt encoding failed")?
+    );
+    Ok(())
 }
 
 fn migrate_native(arguments: &BTreeMap<String, String>) -> Result<(), String> {
@@ -254,6 +303,7 @@ fn production_config(
     identity: ProductionVolumeIdentity,
 ) -> ProductionRocksDbConfig {
     ProductionRocksDbConfig {
+        replication: None,
         database_path,
         identity,
         maximum_batch_operations: NonZeroUsize::new(10_000).expect("constant"),

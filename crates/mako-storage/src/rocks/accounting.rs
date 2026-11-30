@@ -80,6 +80,34 @@ pub(super) struct Accounting {
 }
 
 impl Accounting {
+    pub(super) fn deferred(db: Arc<OptimisticTransactionDB>, path: &Path) -> Self {
+        Self {
+            db,
+            ranges: RwLock::new(BTreeMap::new()),
+            last_step: Mutex::new(None),
+            write_shards: std::array::from_fn(|_| Mutex::new(())),
+            active: AtomicBool::new(false),
+            fence_path: path.join(".cloud-accounting-clean"),
+        }
+    }
+    /// Derived accounting is reloaded on every leadership generation. A local
+    /// clean-close sequence is not a certificate for another replica's writes.
+    pub(super) fn reload_replica(&self, path: &Path, stopping: &AtomicBool) -> StorageResult<()> {
+        match std::fs::remove_file(&self.fence_path) {
+            Ok(()) => std::fs::File::open(path)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| invalid())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(invalid()),
+        }
+        let next = Self::open_cancellable(self.db.clone(), path, Some(stopping))?;
+        *self.ranges.write().map_err(|_| invalid())? =
+            std::mem::take(&mut *next.ranges.write().map_err(|_| invalid())?);
+        self.active
+            .store(next.active.swap(false, Ordering::AcqRel), Ordering::Release);
+        *self.last_step.lock().map_err(|_| invalid())? = None;
+        Ok(())
+    }
     #[cfg(test)]
     pub(super) fn testing(db: Arc<OptimisticTransactionDB>) -> Self {
         Self {
@@ -93,6 +121,26 @@ impl Accounting {
     }
 
     pub(super) fn open(db: Arc<OptimisticTransactionDB>, path: &Path) -> StorageResult<Self> {
+        Self::open_cancellable(db, path, None)
+    }
+    fn open_cancellable(
+        db: Arc<OptimisticTransactionDB>,
+        path: &Path,
+        stopping: Option<&AtomicBool>,
+    ) -> StorageResult<Self> {
+        let check = || {
+            if stopping.is_some_and(|s| s.load(Ordering::Acquire)) {
+                Err(StorageError::new(
+                    StorageErrorKind::Unavailable,
+                    "accounting_recovery",
+                    false,
+                    "replica is stopping",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
         let range = TenantKeyspace::system_domain_range(REGISTRY).map_err(|_| invalid())?;
         let mut options = ReadOptions::default();
         options.set_iterate_lower_bound(range.start_inclusive.clone());
@@ -101,6 +149,7 @@ impl Accounting {
         iterator.seek(&range.start_inclusive);
         let mut ranges = BTreeMap::new();
         while iterator.valid() {
+            check()?;
             if ranges.len() >= MAX_RANGES {
                 return Err(invalid());
             }
@@ -144,6 +193,7 @@ impl Accounting {
                 // Only derived metadata is reset. A crash or an old binary may
                 // have bypassed accounting; do not trust totals in that case.
                 for record in ranges.values_mut() {
+                    check()?;
                     record.cursor = None;
                     record.base = 0;
                     record.ready = false;

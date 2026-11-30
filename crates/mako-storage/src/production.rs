@@ -75,6 +75,7 @@ pub struct VolumeMarker {
 
 #[derive(Clone, Debug)]
 pub struct ProductionRocksDbConfig {
+    pub replication: Option<mako_config::ReplicationSettings>,
     pub database_path: PathBuf,
     pub identity: ProductionVolumeIdentity,
     pub maximum_batch_operations: NonZeroUsize,
@@ -207,6 +208,7 @@ impl ProductionRocksDb {
         }
         let started = Instant::now();
         let mut rocks_config = RocksDbConfig::new(config.database_path.join("data"));
+        rocks_config.replication = config.replication.clone();
         rocks_config.create_if_missing = marker.state == VolumeState::Provisioned;
         rocks_config.minimum_durability = Durability::Sync;
         rocks_config.maximum_batch_operations = config.maximum_batch_operations;
@@ -214,9 +216,14 @@ impl ProductionRocksDb {
         rocks_config.transaction_lock_timeout = config.transaction_lock_timeout;
         rocks_config.transaction_expiration = config.transaction_expiration;
         let adapter = RocksDbAdapter::open(rocks_config)?;
-        let recovery = recover_all_sequencers(&adapter).await?;
+        let replicated = adapter.is_replicated();
+        let recovery = if replicated {
+            SequencerRecoveryReport::default()
+        } else {
+            recover_all_sequencers(&adapter).await?
+        };
         let readiness = check_storage_readiness(&adapter, Durability::Sync).await;
-        if !readiness.is_ready() {
+        if !readiness.is_ready() && !replicated {
             return Err(StorageError::new(
                 StorageErrorKind::Unavailable,
                 "production_readiness",
@@ -239,7 +246,7 @@ impl ProductionRocksDb {
             synchronous_durability: true,
             wal_verification: true,
             paranoid_checks: true,
-            sequencer_recovery_complete: true,
+            sequencer_recovery_complete: !replicated,
             write_stopped: signals.write_stopped,
             delayed_write_rate: signals.delayed_write_rate,
             pending_compaction_bytes: signals.pending_compaction_bytes,
@@ -269,16 +276,19 @@ impl ProductionRocksDb {
         &self.marker
     }
 
+    /// Startup snapshot. For live replica readiness, check the adapter's health.
     #[must_use]
     pub const fn readiness(&self) -> &StorageReadiness {
         &self.readiness
     }
 
+    /// Startup facts; replicated term recovery is reported by live adapter health.
     #[must_use]
     pub const fn storage_health(&self) -> &ProductionStorageHealth {
         &self.health
     }
 
+    /// Local startup recovery report. Replicated recovery runs per term in the worker.
     #[must_use]
     pub const fn recovery_report(&self) -> &SequencerRecoveryReport {
         &self.recovery

@@ -2693,3 +2693,13 @@ When you contact support, quote the `requestId` from the error envelope (or `req
 - **Service credential** — `mako_sk.…`, a scoped secret for trusted server-side code; bypasses policy within its scope with an audit record.
 - **Tombstone** — a document delivered as `_deleted: true`; also how a document that left the caller's view is removed locally.
 - **Trusted claims / trusted metadata** — administrator-controlled per-user data that becomes the token's claims and the policy's `claims.*`.
+
+### Embedded database replication
+
+Operators can enable Raft on the Mako-backed data-plane, edge and telemetry
+services. Every replica links the database engine and owns local RocksDB files.
+Followers remain alive for replication and report unavailable for application
+requests until they become the recovered leader. Client API shapes are unchanged.
+See [Embedded Raft replicas](dev-book.md#embedded-raft-replicas) for configuration,
+cutover and membership operations. SQLite control-plane replication and automatic
+whole-site failover are outside this feature.

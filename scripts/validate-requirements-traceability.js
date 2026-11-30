@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 const root = resolve(import.meta.dirname, "..");
 const matrixPath = "docs/requirements-traceability.md";
 const capabilities = [
+  ["BR", "openspec/specs/storage/embedded-raft/spec.md"],
   ["CP", "openspec/specs/cloud/control-plane/spec.md"],
   ["BM", "openspec/specs/billing/metering/spec.md"],
   ["BP", "openspec/specs/billing/plans-and-entitlements/spec.md"],

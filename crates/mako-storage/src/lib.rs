@@ -15,6 +15,8 @@ mod error;
 mod key_codec;
 mod memory;
 mod native_migration;
+mod replica_seed;
+pub use replica_seed::seed_replica_volume;
 mod production;
 mod readiness;
 mod rocks;
@@ -50,6 +52,7 @@ pub use production::{
 pub use readiness::{ReadinessFailure, ReadinessStatus, StorageReadiness, check_storage_readiness};
 pub use rocks::{
     ROCKSDB_CORRUPTION_DIAGNOSTIC, RocksDbAdapter, RocksDbConfig, RocksDbHealthSignals,
+    replica_admin_request,
 };
 pub use sqlite::{CONTROL_SQLITE_FORMAT_VERSION, SqliteAdapter, SqliteConfig, SqliteHealthSignals};
 

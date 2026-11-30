@@ -20,6 +20,7 @@ fn identity() -> ProductionVolumeIdentity {
 
 fn config(path: impl Into<PathBuf>) -> ProductionRocksDbConfig {
     ProductionRocksDbConfig {
+        replication: None,
         database_path: path.into(),
         identity: identity(),
         maximum_batch_operations: NonZeroUsize::new(10_000).expect("constant"),

@@ -17,6 +17,8 @@ use std::{
 
 use serde::Deserialize;
 use url::Url;
+mod replication;
+pub use replication::{ReplicaPeerSettings, ReplicationSettings};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_SECRET_BYTES: u64 = 64 * 1024;
@@ -62,6 +64,7 @@ impl ServiceKind {
 /// always upgraded to synchronous by the storage crate.
 #[derive(Clone, Debug)]
 pub struct ProductionRocksDbSettings {
+    pub replication: Option<ReplicationSettings>,
     pub path: PathBuf,
     pub maximum_batch_operations: NonZeroUsize,
     pub maximum_scan_items: NonZeroUsize,
@@ -449,6 +452,7 @@ impl ConfigLoader {
 
 #[derive(Debug)]
 struct RawConfig {
+    replication: Option<ReplicationSettings>,
     environment: String,
     region: String,
     bind_address: String,
@@ -539,6 +543,7 @@ struct RawConfig {
 impl RawConfig {
     fn defaults(service: ServiceKind) -> Self {
         Self {
+            replication: None,
             environment: "local".into(),
             region: "local".into(),
             bind_address: format!("127.0.0.1:{}", service.default_port()),
@@ -649,6 +654,9 @@ impl RawConfig {
     }
 
     fn apply_overlay(&mut self, overlay: ConfigOverlay) {
+        if let Some(replication) = overlay.storage.replication {
+            self.replication = Some(replication);
+        }
         if let Some(value) = overlay.deployment.environment {
             self.environment = value;
         }
@@ -904,6 +912,9 @@ impl RawConfig {
     }
 
     fn apply_environment(&mut self, loader: &ConfigLoader) -> Result<(), ConfigDiagnostic> {
+        if let Some(path) = loader.utf8("MAKO_RAFT_CONFIG_FILE")? {
+            self.replication = Some(ReplicationSettings::read(Path::new(&path))?);
+        }
         apply_string(loader, "MAKO_ENVIRONMENT", &mut self.environment)?;
         apply_string(loader, "MAKO_REGION", &mut self.region)?;
         apply_string(loader, "MAKO_BIND_ADDR", &mut self.bind_address)?;
@@ -1260,6 +1271,15 @@ impl RawConfig {
         service: ServiceKind,
         loader: &ConfigLoader,
     ) -> Result<ServiceConfig, ConfigDiagnostic> {
+        if let Some(replication) = &self.replication {
+            replication.validate()?;
+            if service == ServiceKind::ControlPlane {
+                return Err(invalid(
+                    "storage.replication",
+                    "the SQLite control plane cannot join a Mako Raft group",
+                ));
+            }
+        }
         let environment = self.environment.parse().map_err(|()| {
             invalid(
                 "deployment.environment",
@@ -1373,6 +1393,7 @@ impl RawConfig {
             ));
         }
         let rocksdb = ProductionRocksDbSettings {
+            replication: self.replication.clone(),
             path: rocksdb_path,
             maximum_batch_operations,
             maximum_scan_items,
@@ -2102,6 +2123,7 @@ struct ServerOverlay {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct StorageOverlay {
+    replication: Option<ReplicationSettings>,
     rocksdb_path: Option<String>,
     maximum_batch_operations: Option<u64>,
     maximum_scan_items: Option<u64>,

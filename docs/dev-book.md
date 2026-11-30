@@ -1711,3 +1711,138 @@ readiness in 47.5 seconds. Treat these as observations from that test VM when
 planning another large adoption. The
 [deployment receipt](evidence/public-beta-mako-engine-deployment.json) records
 the release, hashes, authenticated CRUD and restart checks, and backup retirement.
+
+## Embedded Raft replicas
+
+Data-plane, edge-gateway and telemetry services can run as embedded Mako replicas.
+Each application process links Mako and owns a private RocksDB volume. Local mode
+remains the default. SQLite control-plane storage is unchanged.
+
+```text
+Cloud replica A             Cloud replica B             Cloud replica C
+  linked Mako                linked Mako                linked Mako
+  local RocksDB              local RocksDB              local RocksDB
+       +---------------- Raft replication -------------------+
+```
+
+Set `MAKO_RAFT_CONFIG_FILE` to an absolute JSON configuration path for each
+Mako-backed service. Data-plane and edge-gateway also accept the equivalent
+`storage.replication` object in their configuration file. The file is bounded to
+64 KiB and rejects unknown fields, conflicting addresses and invalid voters.
+For three hosts, replica 1 of a data-plane group could use:
+
+```json
+{
+  "group_id": 42,
+  "replica_id": 1,
+  "initial_voters": [1, 2, 3],
+  "admin_socket": "/run/mako-data-plane-replica/admin.sock",
+  "peers": [
+    {"id": 1, "raft_address": "10.0.0.1:9200", "transaction_address": "10.0.0.1:9300"},
+    {"id": 2, "raft_address": "10.0.0.2:9200", "transaction_address": "10.0.0.2:9300"},
+    {"id": 3, "raft_address": "10.0.0.3:9200", "transaction_address": "10.0.0.3:9300"}
+  ]
+}
+```
+
+Use a distinct group and listener ports for each database service. Peers share
+`group_id`, the endpoint directory and immutable `initial_voters`. Replica IDs
+and local volume paths identify their individual owners. Keep replication
+listeners on a trusted private network. `admin_socket` is optional; when enabled,
+its parent must exist with mode 0700. The socket has mode 0600 and serves only
+operator status and membership commands. It is not a remote database interface.
+
+Followers open without an elected leader. `/healthz` remains live, `/readyz`
+returns 503, and application requests are rejected before middleware or handlers
+run. A leader becomes ready only after a fresh quorum check, accounting reload
+and sequencer recovery for its term. Losing quorum or leadership closes admission.
+Database transactions retain their own term and quorum fences; a readiness bit
+alone never grants write authority. Unknown commits are resolved by identity
+before recovery publishes readiness.
+
+Data-plane sampling and quota checkpoint work run only while storage admission
+is open. Process-local telemetry may still flush on followers. Replicated custom
+domain and browser-origin checks read committed entries directly, so promotion
+does not expose a stale startup cache. Function invocations and other external
+side effects still need their existing durable claims and idempotency rules.
+
+### Bootstrap and cutover
+
+For a new empty group, provision each service volume normally, supply the same
+bootstrap configuration and start all replicas. A majority must be reachable.
+Do not enable replication over a pre-existing local Mako journal.
+
+For an existing local Cloud database, stop and fence its owner. Resolve any
+outstanding application commit outcomes before cutover. Export a new seed for
+each replica, using a fresh destination path with an existing parent:
+
+```sh
+mako-storage-ops fence --database-path=/srv/local-data \
+  --service=mako-data-plane --database-id=orders --confirm=FENCE
+mako-storage-ops seed-replica --database-path=/srv/local-data \
+  --destination-path=/srv/replica-1 --service=mako-data-plane \
+  --database-id=orders --confirm=SEED_REPLICA
+```
+
+The seed command takes the source engine lock, recovers committed local rows,
+and writes a fresh native RocksDB image with a new provisioned volume marker.
+It preserves the fenced source and its journal. A failed export leaves its new
+destination fenced; discard that destination and retry into a new path. Compare
+all seed receipts' row count, byte count and BLAKE3 digest before starting the
+group. Transfer each complete fresh seed while stopped. Keep the original seed
+available for replacement learners; each member must start with the same original
+row image. Never seed a replacement from a divergent current row export.
+
+Start replicas with separate local directories and route traffic only after
+serving readiness passes. Cutover creates a new transaction-log history. Keep
+traffic stopped during the switch; do not run the old local writer concurrently.
+This offline migration utility does not restore a Cloud backup/checkpoint API.
+
+### Status and membership
+
+Query the process that already owns the linked database:
+
+```sh
+mako-storage-ops replica --socket=/run/mako-data-plane-replica/admin.sock --action=status
+```
+
+The response includes group/replica/leader IDs, term, serving readiness, committed
+and applied positions, apply lag, membership index, voters, learners and retired
+IDs. It exposes no keys or values. Followers can answer status. A separate admin worker keeps status responsive
+while application recovery scans tenants. Unexpected recovery-worker exit revokes
+admission; shutdown cancels recovery between database operations.
+
+To replace a voter, deploy the planned learner's endpoint to every peer directory,
+start it from the original seed and ask the current serving leader to add it:
+
+```sh
+mako-storage-ops replica --socket=/run/mako-data-plane-replica/admin.sock \
+  --action=add_learner --replica-id=4 --term=7 --membership-index=12 \
+  --confirm=CHANGE_MEMBERSHIP
+```
+
+Read fresh status before each operation. Use `--action=promote` after catch-up,
+then `--action=remove` for the old voter, supplying the current term and membership
+index each time. Promotion is refused until Raft's catch-up requirements hold.
+Removed IDs cannot be reused. An incomplete result may already have committed;
+inspect membership before retrying. An obsolete term or membership index cannot
+silently overwrite a newer change.
+
+### Routing and validation scope
+
+Leadership is per database group, not per Cloud site. Route each service's traffic
+to its own ready leader. Existing private HTTP clients remain loopback-oriented;
+a deployment spanning hosts needs local routing proxies or tunnels to the elected
+service leaders. This change supplies the linked replication lifecycle, not a
+cross-site service discovery system or SQLite failover. It does not deploy a
+replicated topology automatically.
+
+Development coverage includes independently linked Cloud application processes,
+local-to-Raft seeding, follower startup, sequencer recovery, leader and quorum loss,
+restart and learner promotion/removal through the operator API. The data-plane
+follower graph and HTTP admission gate also have separate tests. Run native cases
+with Mako's fresh-process runner. These results do not replace the outstanding
+Mako-engine production qualification gate or weekly performance/soak measurements.
+
+The [development validation record](evidence/embedded-raft/README.md) contains the
+published engine revision, exact test scope and compressed logs.

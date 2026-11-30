@@ -439,3 +439,13 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 | DS-05 | A series is shown | `examples/rational/test/design-system.spec.ts::a chart names what it shows and explains the point under the pointer` (mocked backend) | Automated |
 | DS-06 | A chart comes to rest | `examples/rational/test/design-system.spec.ts::a chart settles instead of redrawing itself forever` (mocked backend) | Automated |
 | DS-07 | Independent application sources are protected from retired exports | `scripts/test/export-rational-app.test.js::local checkout contents remain untouched, including independently maintained files` | Automated |
+
+## Storage / embedded Raft
+
+| ID | Scenario | Primary automated evidence | Status |
+| --- | --- | --- | --- |
+| BR-01 | Replica configuration is validated | `crates/mako-config/src/replication.rs::replica_configuration_checks_identity_membership_and_endpoint_collisions` | Automated |
+| BR-02 | Follower HTTP requests are fenced | `crates/mako-service-runtime/src/lib.rs::follower_stays_live_but_does_not_dispatch_requests` | Automated |
+| BR-03 | Data-plane graph starts before quorum | `services/mako-data-plane/src/graph.rs::replicated_graph_opens_before_quorum_and_keeps_admission_closed` | Automated |
+| BR-04 | Seeded application replicas fail over and replace a voter | `crates/mako-storage/tests/embedded_replication.rs::seeded_cloud_replicas_recover_application_state_and_replace_a_voter` | Automated |
+| BR-05 | Recovery worker exits unexpectedly | `crates/mako-storage/src/rocks/replication.rs::unwinding_recovery_revokes_admission` | Automated |

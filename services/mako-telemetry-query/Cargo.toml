@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 base64.workspace = true
 futures.workspace = true
+mako-config = { path = "../../crates/mako-config" }
 mako-api = { path = "../../crates/mako-api" }
 mako-audit = { path = "../../crates/mako-audit" }
 mako-control-plane = { path = "../../crates/mako-control-plane" }
