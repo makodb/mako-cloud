@@ -17,4 +17,3 @@ The platform SHALL recover SQLite from its intact owned database and WAL. Physic
 ### Requirement: SQLite backup and recovery are independent
 **Reason**: Physical database backup/restore is retired.
 **Migration**: Preserve the intact owned volume; legacy commands and jobs are disabled.
-

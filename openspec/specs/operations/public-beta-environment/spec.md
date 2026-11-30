@@ -4,9 +4,7 @@
 
 Define the safety, security, persistence, HTTPS, operational, and release
 contract for Mako Cloud's internet-reachable single-VM beta environment.
-
 ## Requirements
-
 ### Requirement: Provisioning uses discovered Proxmox values
 The provisioning workflow SHALL discover the authoritative Proxmox node,
 network bridge, address prefix, gateway, DNS servers, VM storage, image source,
@@ -58,13 +56,21 @@ reinitialization MUST require an explicit operator confirmation.
 - **THEN** the workflow stops and requires a specific destructive confirmation rather than proceeding automatically
 
 ### Requirement: Public traffic uses trusted HTTPS
-The only supported public beta origin SHALL be
-`https://cloud-test.makodb.com`. The deployment MUST obtain a publicly trusted
-certificate only after DNS and reachability preflight succeeds, MUST redirect
-plain HTTP to HTTPS except for required certificate validation traffic, and
-MUST renew the certificate automatically before expiry. Certificate issuance or
-renewal failure MUST be observable and MUST NOT expose an unencrypted Mako API
-fallback.
+The platform's own public beta origin SHALL be exactly
+`https://cloud-test.makodb.com`, and it SHALL be the only origin that serves
+the console, the management API and the operator API. For that origin the
+deployment MUST obtain a publicly trusted certificate only after DNS and
+reachability preflight succeeds, MUST redirect plain HTTP to HTTPS except for
+required certificate validation traffic, and MUST renew the certificate
+automatically before expiry.
+
+Developers' verified custom domains are additional hostnames. They SHALL serve
+only what `operations/custom-domains` allows, and a certificate for one SHALL
+be requested on demand and only after the control plane confirms that the
+hostname is verified.
+
+Certificate issuance or renewal failure MUST be observable and MUST NOT expose
+an unencrypted Mako API fallback on any hostname.
 
 #### Scenario: Initial certificate issuance succeeds
 - **WHEN** the VM owns `130.245.173.11`, DNS resolves correctly, and the certificate authority can validate the hostname
@@ -282,6 +288,10 @@ may expose their plaintext.
 ### Requirement: Intact-volume recovery and rollback are qualified
 The beta environment SHALL provide no physical database backup or restore. Operators SHALL qualify intact-volume restart, acknowledged high water, tenant isolation and format-compatible rollback for the exact Mako release. Loss of the original volume MUST remain unavailable without an empty fallback.
 
+#### Scenario: Backups fall behind
+- **WHEN** backups fail or the newest successful backup exceeds its age objective
+- **THEN** operators are alerted, and public admission is not changed by the backup state
+
 #### Scenario: Operator performs the beta recovery drill
 - **WHEN** an operator restarts a fenced owner on its complete volume and executes the rollback matrix
 - **THEN** readiness, tenant-boundary, audit and rollback evidence are recorded without destroying the original volume
@@ -316,42 +326,52 @@ because the release switch succeeded.
 - **THEN** the operation refuses to select another release and does not create a backup or record a successful deployment
 
 ### Requirement: Public admission follows the single-region beta gate
-Qualified public beta traffic SHALL be admitted only after the exact VM,
-release digest, configuration, persistent storage, runtime, and public HTTPS
-route satisfy the single-region beta thresholds for durability, recovery,
-security, latency, capacity, cost, and operator drills. Pre-gate qualification
-access MUST be limited to authorized testers unless an authorized operator
-activates the distinct risk-accepted public-preview mode. Neither preview mode,
-a reachable VM, nor a valid certificate changes the release decision or permits
-the deployment to be represented as a passing or qualified beta release.
+Qualified public beta traffic SHALL be admitted only after the exact release
+and deployment pass the single-region beta gate decided by the hosted
+benchmark. Pre-gate qualification access MUST be limited to authorized testers
+unless an authorized operator activates the distinct risk-accepted
+public-preview mode. Neither preview mode, a reachable VM, nor a valid
+certificate changes the release decision or permits the deployment to be
+represented as a passing or qualified beta release.
 
-Risk-accepted public preview MUST retain publicly trusted HTTPS and verified
-HSTS, the exact public route allowlist, application authentication,
-document-policy enforcement, quotas, rate limits, audit, verified backup and
-recovery, zero acknowledged-write loss and integrity failures for the exact
-release, and a tested emergency admission stop. Those safeguards are
-non-waivable. An operator MAY accept named latency, alert-delivery, cost, and
-incomplete observation-window blockers only through a retained approval record
-that identifies the operator, exact plan hash, active blockers, acceptance
-time, and the release digest those safeguards were measured on. That record
-persists until an operator pauses it rather than expiring on a calendar.
+Risk-accepted public preview MUST retain all of the following non-waivable
+safeguards:
 
-Backup scheduling, deployment checkpoints, and the live backup-age check MAY be suspended only under
-the explicit test-preview exception below. Retained-backup verification and
-recorded recovery evidence remain required; this exception MUST NOT waive
-any other preview safeguard or any qualified-beta requirement.
+- publicly trusted HTTPS and verified HSTS;
+- the exact public route allowlist;
+- application authentication;
+- document-policy enforcement;
+- quotas and rate limits;
+- audit;
+- a passing recovery drill;
+- zero acknowledged-write loss and zero integrity failures for the exact
+  release;
+- readiness of every service;
+- a tested emergency admission stop.
+
+An operator MAY accept named benchmark-latency and alert-delivery blockers only
+through a retained approval record. The record identifies the operator, the
+exact plan hash, the active blockers, the acceptance time, and the release
+digest those safeguards were measured on. It persists until an operator pauses
+it, rather than expiring on a calendar.
+
+Backup age, backup schedule state and the outcome of an individual scheduled
+backup MUST NOT open or close public admission in any mode. They are reported
+through operator alerts.
 
 The preview approval MUST fail closed to source-restricted pre-gate admission
 when its plan binding no longer matches, the recorded blocker set changes, or
 any non-waivable safeguard fails. Deploying a different release MUST NOT by
 itself close admission, and the deployed release MUST NOT be compared against
-the approval to decide admission. Re-enabling preview
-requires a new approval record. Preview changes only the ingress source
-allowlist; it MUST NOT bypass authentication, authorization, policy, quota,
-rate-limit, audit, route, or private-listener controls.
+the approval to decide admission. Re-enabling preview requires a new approval
+record.
+
+Preview changes only the ingress source allowlist. It MUST NOT bypass
+authentication, authorization, policy, quota, rate-limit, audit, route or
+private-listener controls.
 
 #### Scenario: Qualification evidence is incomplete
-- **WHEN** any required beta observation is missing, exceeds its threshold, or retains a blocker and no valid risk-accepted preview approval exists
+- **WHEN** the hosted benchmark has not passed for the deployed release and no valid risk-accepted preview approval exists
 - **THEN** unrestricted public admission remains disabled while authorized qualification traffic may continue
 
 #### Scenario: Operator accepts bounded public-preview risk
@@ -362,8 +382,12 @@ rate-limit, audit, route, or private-listener controls.
 - **WHEN** the preview approval's plan binding changes, the active blocker set differs, or a non-waivable safeguard fails
 - **THEN** unrestricted ingress fails closed to source-restricted pre-gate admission and requires a new valid approval before preview can resume
 
+#### Scenario: A scheduled backup fails during preview
+- **WHEN** a backup fails or backups fall behind while preview admission is active
+- **THEN** admission is unchanged and operators are alerted
+
 #### Scenario: The beta gate passes
-- **WHEN** all measurements and operator drills pass for the exact deployed candidate with no exception
+- **WHEN** the hosted benchmark passes for the exact deployed release and the retained qualifications remain valid
 - **THEN** an authorized operator may enable rate-limited public beta admission and records the approval and release digest
 
 ### Requirement: Retired backup automation stays disabled
@@ -385,8 +409,91 @@ VM or persistent data.
 
 #### Scenario: A critical readiness dependency fails
 - **WHEN** storage, certificate, reverse-proxy, identity, policy, or gateway readiness becomes unhealthy
-- **THEN** public application admission fails closed and operators receive a correlation-aware alert
+- **THEN** operators receive a correlation-aware alert, a risk-accepted preview fails closed to source-restricted pre-gate admission, and approved beta admission stays as the operator selected it
 
 #### Scenario: Teardown is requested
 - **WHEN** an operator requests removal of the beta environment
 - **THEN** the workflow presents retained data, backup, credential, DNS, and certificate consequences and waits for explicit confirmation before destructive action
+
+### Requirement: The single-region beta gate is decided by the hosted benchmark
+The single-region beta gate SHALL pass for a release exactly when the hosted
+benchmark run against that release on the beta deployment meets every
+threshold, and the deployment's trusted-HTTPS, route-allowlist,
+application-security and recovery-drill qualifications remain valid. The
+benchmark thresholds are:
+
+- p95 latency within the recorded budgets for auth, RxDB pull, RxDB push, live
+  delivery, warm functions and cold functions;
+- the required capacity headroom at target load;
+- no failed requests at target and headroom concurrency;
+- zero acknowledged-write loss;
+- zero integrity failures.
+
+Each gated latency MUST be computed from at least 100 steady-state samples of
+that path. A path with fewer samples is unmeasured and MUST block the gate.
+
+The gate MUST NOT require a calendar measurement window, a backup-age or
+recovery-point objective, or cost observations. Those MAY be recorded as
+informational evidence. Thresholds MUST NOT be changed to make a run pass. A
+gate result applies only to the release and plan it measured.
+
+#### Scenario: The benchmark meets every threshold
+- **WHEN** a benchmark run on the deployed release meets every threshold with enough samples
+- **THEN** the gate records the release as passed, and an authorized operator may approve rate-limited public beta admission for that release
+
+#### Scenario: A path exceeds its budget
+- **WHEN** any gated p95 exceeds its budget, or the run records a failed request, lost write or integrity failure
+- **THEN** the gate is blocked, and each blocker names the failing path and its measured value
+
+#### Scenario: A path has too few samples
+- **WHEN** a gated path has fewer than 100 steady-state samples
+- **THEN** that path is reported as unmeasured and the gate is blocked
+
+#### Scenario: Informational observations are incomplete
+- **WHEN** no 30-day window, backup age or cost observation has been recorded
+- **THEN** none of them is a blocker, and the gate result depends only on the benchmark and the retained qualifications
+
+#### Scenario: A new release is deployed after a passing run
+- **WHEN** a release operation selects a different release
+- **THEN** admission is not changed by the deployment, and that release's own benchmark run decides its gate result
+
+### Requirement: Public admission has four explicit modes
+The deployment SHALL select public admission from exactly four modes, and
+convergence MUST refuse any other value:
+
+- `disabled`, the default: no public application traffic is served. The
+  disabled configuration MUST stay closed even if the reverse proxy is started
+  by hand, and the reverse proxy MUST NOT be enabled in this mode.
+- `pre_gate`: admission is restricted by source address to the configured
+  management and tester networks. Convergence MUST refuse this mode when no
+  such network is configured.
+- `risk_accepted_preview`: unrestricted admission under a valid preview
+  approval. Convergence SHALL start in `pre_gate`, and a recurring guard SHALL
+  select the preview configuration only while the approval and every
+  non-waivable safeguard hold, falling back to `pre_gate` otherwise.
+- `approved_beta`: unrestricted admission for a release whose single-region
+  beta gate passed. Convergence MUST refuse this mode unless the recorded
+  approval names the selected release digest. This mode has no preview guard:
+  a failed safeguard SHALL raise an operator alert and MUST NOT by itself
+  close admission.
+
+The emergency admission stop SHALL remain authoritative in every mode.
+Convergence SHALL render the reverse-proxy configuration of all four modes and
+activate the selected one atomically. A rendered configuration or its selector
+MUST NOT be edited by hand.
+
+#### Scenario: Admission is disabled
+- **WHEN** the admission mode is `disabled`
+- **THEN** no public application traffic is served, including when the reverse proxy is started by hand
+
+#### Scenario: Pre-gate admission names no authorized source
+- **WHEN** `pre_gate` is selected and no management or tester network is configured
+- **THEN** convergence refuses the configuration and admission is unchanged
+
+#### Scenario: Approved beta is selected without a matching approval
+- **WHEN** `approved_beta` is selected and the recorded approval does not name the selected release digest
+- **THEN** convergence refuses the configuration and admission is unchanged
+
+#### Scenario: A safeguard fails in approved beta
+- **WHEN** a readiness, certificate or backup problem occurs while the admission mode is `approved_beta`
+- **THEN** operators are alerted, admission is not closed automatically, and the emergency admission stop remains available to the operator

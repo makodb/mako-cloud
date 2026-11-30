@@ -119,8 +119,10 @@ validateFirewalls({ guestFirewall, hostFirewall, emergencyFirewall });
 validateUnits({ serviceUnit, healthUnit });
 validateMixedStorageReleaseOperation(releaseOperation, runtimeTasks);
 validateReleaseRetention(releaseOperation, releaseManager);
-assert(backupRetirement.includes("masked: true") && backupRetirement.includes("state: stopped"),
-  "retired backup automation must stay stopped and masked");
+assert(
+  backupRetirement.includes("masked: true") && backupRetirement.includes("state: stopped"),
+  "retired backup automation must stay stopped and masked",
+);
 assert(
   healthCollector.includes("mako_certificate_expiry_unixtime_seconds"),
   "health collector omits the public certificate expiry metric",
@@ -285,9 +287,7 @@ function validateUnits({ serviceUnit, healthUnit }) {
     "SocketBindAllow=ipv4:tcp:{{ item.port }}",
   ])
     assert(serviceUnit.includes(required), `application unit omits ${required}`);
-  for (const [name, source] of [
-    ["health collector", healthUnit],
-  ]) {
+  for (const [name, source] of [["health collector", healthUnit]]) {
     for (const required of [
       "NoNewPrivileges=yes",
       "CapabilityBoundingSet=",
@@ -687,14 +687,21 @@ function validateEvidence({
     "deployed release differs from manifest",
   );
   assert(
-    ["disabled", "pre_gate", "restricted-pre-gate", "risk_accepted_preview"].includes(
-      deploymentEvidence.networkAdmission?.mode,
-    ),
+    [
+      "disabled",
+      "pre_gate",
+      "restricted-pre-gate",
+      "risk_accepted_preview",
+      "approved_beta",
+    ].includes(deploymentEvidence.networkAdmission?.mode),
     "deployment evidence has an unsupported admission mode",
   );
+  // Only an approved beta admits unrestricted public traffic, and only for the
+  // exact release its passing gate measured (see validate-release-gates.js).
   assert(
-    deploymentEvidence.networkAdmission?.unrestrictedPublicAdmissionApproved === false,
-    "deployment evidence claims public approval",
+    deploymentEvidence.networkAdmission?.unrestrictedPublicAdmissionApproved ===
+      (deploymentEvidence.networkAdmission?.mode === "approved_beta"),
+    "deployment evidence claims public approval outside approved beta admission",
   );
   assert(admissionEvidence.status === "passed", "emergency admission stop has not passed");
   assert(admissionEvidence.proxmoxGate?.active === true, "Proxmox admission stop is inactive");

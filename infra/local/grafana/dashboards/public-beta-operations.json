@@ -52,7 +52,9 @@
       "fieldConfig": { "defaults": {}, "overrides": [] },
       "gridPos": { "h": 6, "w": 8, "x": 8, "y": 0 },
       "id": 2,
-      "targets": [{ "expr": "mako_service_restart_count", "legendFormat": "{{service}}", "refId": "A" }],
+      "targets": [
+        { "expr": "mako_service_restart_count", "legendFormat": "{{service}}", "refId": "A" }
+      ],
       "title": "Process restarts",
       "type": "timeseries"
     },

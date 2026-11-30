@@ -31,9 +31,9 @@ webpki-roots = "1.0.9"
 lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "rustls", "ring", "webpki-roots"] }
 proptest = "1"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
-mako-rocksdb = { path = "../mako/crates/mako-rocksdb", features = ["rocksdb-engine"] }
+mako-rocksdb = { git = "https://github.com/makodb/mako", rev = "d056dccf8f5f863959e38521fc27b55c351e068a", features = ["rocksdb-engine"] }
 rocksdb = { version = "=0.25.0", default-features = false, features = ["bindgen-runtime", "multi-threaded-cf", "snappy"] }
-rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
+rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"
@@ -51,3 +51,7 @@ strip = "symbols"
 # SRPC and the distributed core must share one Verus runtime.
 [patch."https://github.com/verus-lang/verus"]
 vstd = { version = "=0.0.0-2026-08-02-0125" }
+
+# Share the engine's upstream RocksDB error-path cleanup fix.
+[patch.crates-io]
+rocksdb = { git = "https://github.com/makodb/mako", rev = "d056dccf8f5f863959e38521fc27b55c351e068a" }

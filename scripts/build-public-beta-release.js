@@ -111,8 +111,8 @@ async function collectSourceFiles() {
     else if (stat.isDirectory()) await walkSource(absolute, files);
     else throw new Error(`source input is not a regular file or directory: ${sourceRoot}`);
   }
-  // Cargo.lock alone cannot identify local path dependency contents. Include
-  // the exact sibling-engine packages that this Cargo graph compiles.
+  // Cargo.lock pins Git dependencies. For local development overrides it
+  // cannot identify contents, so also hash the selected sibling packages.
   const { stdout } = await execFileAsync("cargo", ["metadata", "--locked", "--format-version=1"], {
     cwd: repositoryRoot,
     maxBuffer: 32 * 1024 * 1024,

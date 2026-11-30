@@ -57,9 +57,7 @@
     "publicPreviewGuardNote": "Guard approval file was absent and timer disabled before deployment; existing Caddy service was restored without changing admission configuration.",
     "backupTimersActive": false,
     "mixedStorageTopology": "control-sqlite-and-service-owned-mako-rocksdb",
-    "evidence": [
-      "docs/evidence/public-beta-mako-engine-deployment.json"
-    ]
+    "evidence": ["docs/evidence/public-beta-mako-engine-deployment.json"]
   },
   "historicalQualification": {
     "scope": "Historical results retain their own release bindings. Current deployment checks are in public-beta-mako-engine-deployment.json.",

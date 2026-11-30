@@ -17,4 +17,3 @@ Physical restore requests SHALL be rejected without creating a job. Authenticate
 #### Scenario: Developer requests in-place restore
 - **WHEN** a developer attempts to overwrite an existing environment from a physical backup
 - **THEN** the system rejects the request without touching stored data
-

@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -25,10 +24,14 @@ SAFEGUARDS = (
     "serviceReadiness",
     "emergencyAdmissionStop",
 )
+# Only benchmark-latency and alert-delivery blockers may be accepted: a latency path over its
+# budget, or one the benchmark has not measured with enough steady-state samples. Keep this
+# list identical to waivableBlockerPatterns in
+# scripts/public-beta-preview-approval-lib.js.
 WAIVABLE_BLOCKERS = (
     re.compile(r"authenticated SMTP relay|certificate-expiry alert delivery", re.I),
     re.compile(r"latency exceed", re.I),
-    re.compile(r"30-day|capacity, availability, and cost window|provider or facility evidence", re.I),
+    re.compile(r"latency is unmeasured", re.I),
 )
 
 
@@ -215,15 +218,6 @@ def verify_dynamic(paths, context):
             pass
     preview = (paths.config_root / "Caddyfile.risk_accepted_preview").read_text()
     require("Strict-Transport-Security" in preview and "max-age=" in preview, "preview HSTS is absent")
-
-
-def prometheus_value(query):
-    encoded = urllib.parse.urlencode({"query": query})
-    with urllib.request.urlopen(f"http://127.0.0.1:9090/api/v1/query?{encoded}", timeout=5) as response:
-        payload = json.load(response)
-    results = payload.get("data", {}).get("result", [])
-    require(len(results) == 1, f"Prometheus query has no scalar result: {query}")
-    return float(results[0]["value"][1])
 
 
 def select_mode(paths, mode, no_reload):

@@ -72,7 +72,7 @@ There is no tokio, hyper, or axum. `mako-service-runtime` is a bounded, fail-clo
 Two engines, deliberately, and the split is not configurable:
 
 - **Control plane → server-side SQLite** (WAL, full synchronous, one process holding an external lock). Owns developer credentials and lifecycle, wait-list, operator entitlements and sessions, organizations, projects, provisioning, control audit, idempotency, mail outbox, function metadata.
-- **Data plane, edge gateway, telemetry → local RocksDB** `OptimisticTransactionDB`, one process per database directory. Owns application users, tenant credentials and signing keys, documents, policies, indexes, RxDB sync state.
+- **Data plane, edge gateway, telemetry → Mako's Rust RocksDB-compatible API**, using OCC+2PC with a local durable log and native RocksDB rows, one process per database directory. Owns application users, tenant credentials and signing keys, documents, policies, indexes, RxDB sync state. Cargo pins the engine and patched RocksDB binding to one published Mako revision; no sibling checkout is required. Read-only snapshots retain versions but do not promise a stable cross-key boundary.
 
 Both sit behind `mako-storage`'s `KvAdapter`/`KvSnapshot` boundary over an opaque byte key/value encoding, with a deterministic `MemoryAdapter` for tests. There is intentionally no backend selector, remote connector, or storage credential in configuration — a new production backend requires a new change, not a config flag.
 
@@ -98,4 +98,4 @@ Proposing is planning-only — the propose workflow does not touch project code,
 - **Docs are part of the change.** `docs/README.md` indexes the two books — `docs/user-book.md` for people building on the platform, `docs/dev-book.md` for people changing it — and `npm run validate:docs` checks the index, the books' required sections, and every link. Runbooks, the threat model, and the rollback procedures are chapters of the Dev Book, and validators read them there. Qualification reports state the host and scope they exercised — do not generalize a passing local report to another environment, and do not relax a release gate in `docs/release-gates.json` as a side effect.
 - Rust tests are predominantly inline `#[cfg(test)]` next to the code, with `crates/*/tests/` reserved for conformance, fault-injection, crash/recovery, and property suites (`mako-storage`, `mako-documents`, `mako-sync`, `mako-audit`).
 - Biome formats JS/TS/JSON at 100 columns, double quotes, semicolons, trailing commas. TypeScript is strict with `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, and `verbatimModuleSyntax`.
-- Node >= 24, npm >= 11, Rust 1.97 (edition 2024).
+- Node >= 24, npm >= 11, Rust 1.97.1 (edition 2024).

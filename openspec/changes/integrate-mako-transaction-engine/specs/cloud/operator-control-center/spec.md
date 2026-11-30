@@ -10,4 +10,3 @@ Physical database backup/restore SHALL be retired for RocksDB and SQLite. Operat
 #### Scenario: Selected backup is not verified
 - **WHEN** an operator selects historical backup evidence
 - **THEN** inspection grants no authority to restore or promote it
-

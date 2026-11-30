@@ -24,4 +24,3 @@ Both RocksDB and SQLite physical backup schedules SHALL remain stopped and disab
 ### Requirement: Approved test preview can suspend scheduled backups
 **Reason**: Physical database backup/restore is retired.
 **Migration**: Preserve the intact owned volume; legacy commands and jobs are disabled.
-

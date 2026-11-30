@@ -83,4 +83,3 @@ while the supported production topology remains local RocksDB.
 ### Requirement: Restore proves high water and tenant isolation
 **Reason**: Physical RocksDB backup/restore is retired by explicit product decision.
 **Migration**: Keep the original volume and its transaction log. Removed commands must fail before touching files; no replacement checkpoint export is provided.
-

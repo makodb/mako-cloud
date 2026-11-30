@@ -23,9 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.97.0 --profile minimal --component clippy,rustfmt --no-self-update
+        run: rustup toolchain install 1.97.1 --profile minimal --component clippy,rustfmt --no-self-update
       - name: Use Rust toolchain
-        run: rustup default 1.97.0
+        run: rustup default 1.97.1
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -60,9 +60,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+        run: rustup toolchain install 1.97.1 --profile minimal --no-self-update
       - name: Use Rust toolchain
-        run: rustup default 1.97.0
+        run: rustup default 1.97.1
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -81,9 +81,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+        run: rustup toolchain install 1.97.1 --profile minimal --no-self-update
       - name: Use Rust toolchain
-        run: rustup default 1.97.0
+        run: rustup default 1.97.1
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -104,9 +104,9 @@ jobs:
       - name: Reclaim runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+        run: rustup toolchain install 1.97.1 --profile minimal --no-self-update
       - name: Use Rust toolchain
-        run: rustup default 1.97.0
+        run: rustup default 1.97.1
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -131,9 +131,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+        run: rustup toolchain install 1.97.1 --profile minimal --no-self-update
       - name: Use Rust toolchain
-        run: rustup default 1.97.0
+        run: rustup default 1.97.1
       - name: Drive the application happy path against the real services
         run: bash scripts/run-e2e-smoke-qualification.sh
       - uses: actions/setup-node@v5
@@ -167,9 +167,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+        run: rustup toolchain install 1.97.1 --profile minimal --no-self-update
       - name: Use Rust toolchain
-        run: rustup default 1.97.0
+        run: rustup default 1.97.1
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -242,9 +242,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+        run: rustup toolchain install 1.97.1 --profile minimal --no-self-update
       - name: Use Rust toolchain
-        run: rustup default 1.97.0
+        run: rustup default 1.97.1
       - uses: actions/setup-node@v5
         with:
           node-version: 24

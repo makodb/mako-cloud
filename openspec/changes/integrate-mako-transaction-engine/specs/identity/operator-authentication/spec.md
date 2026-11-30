@@ -14,4 +14,3 @@ Operator entitlements, authorization epochs, revocations, password-verification 
 #### Scenario: Operator signs in while tenant storage is down
 - **WHEN** the control database is healthy and one or more tenant RocksDB services are unavailable
 - **THEN** an eligible operator can establish and step up a cookie-backed operator session without bypassing normal password, entitlement, throttling, or audit controls
-

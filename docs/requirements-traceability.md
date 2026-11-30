@@ -81,13 +81,14 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 | BI-08 | Use accrues beyond any credit | `apps/console/test-e2e/management-workflows.spec.ts` (mocked backend) -- asserts the negative balance is shown and marked, never clamped | Automated |
 | BI-09 | A balance is explained | `crates/mako-smoke/tests/telemetry_pipeline.rs::observed_events_and_usage_reach_the_management_api` (end-to-end; live bill and period queries) | Automated |
 | BI-10 | An operator grants credit | `crates/mako-control-plane/src/operator.rs::a_credit_is_granted_exactly_once_and_totals_are_the_sum_of_grants` | Automated |
-| BI-11 | A bill is displayed | `crates/mako-smoke/tests/telemetry_pipeline.rs::observed_events_and_usage_reach_the_management_api` (end-to-end) and `apps/console/test-e2e/management-workflows.spec.ts` (mocked backend) | Automated |
-| BI-12 | A tenant's balance is deeply negative | `scripts/validate-no-collection.js` (proves no enforcement path reads the balance) | Automated |
-| BI-13 | A component attempts collection | `scripts/validate-no-collection.js` | Automated |
-| BI-14 | The beta ends | `scripts/validate-no-collection.js` (no conversion mechanism exists to find) | Automated |
-| BI-15 | Usage exceeds sixteen thousand records | `crates/mako-smoke/tests/telemetry_pipeline.rs::observed_events_and_usage_reach_the_management_api` (end-to-end) and `services/mako-control-plane/src/management_http.rs::billing_pages_large_histories_with_exact_segment_totals_and_averages` | Automated |
-| BI-16 | A later usage page fails | `services/mako-control-plane/src/management_http.rs::billing_never_returns_partial_totals_after_a_late_page_failure` | Automated |
-| BI-17 | A billing period has expired from retention | `services/mako-control-plane/src/management_http.rs::billing_reports_partial_retention_and_skips_fully_expired_periods` | Automated |
+| BI-11 | A closed period is read during a month with use | `services/mako-control-plane/src/management_http.rs::a_closed_period_and_the_live_bill_report_the_same_balance` and `services/mako-control-plane/src/management_http.rs::the_balance_is_credits_minus_closed_and_live_charges_unclamped` | Automated |
+| BI-12 | A bill is displayed | `crates/mako-smoke/tests/telemetry_pipeline.rs::observed_events_and_usage_reach_the_management_api` (end-to-end) and `apps/console/test-e2e/management-workflows.spec.ts` (mocked backend) | Automated |
+| BI-13 | A tenant's balance is deeply negative | `scripts/validate-no-collection.js` (proves no enforcement path reads the balance) | Automated |
+| BI-14 | A component attempts collection | `scripts/validate-no-collection.js` | Automated |
+| BI-15 | The beta ends | `scripts/validate-no-collection.js` (no conversion mechanism exists to find) | Automated |
+| BI-16 | Usage exceeds sixteen thousand records | `crates/mako-smoke/tests/telemetry_pipeline.rs::observed_events_and_usage_reach_the_management_api` (end-to-end) and `services/mako-control-plane/src/management_http.rs::billing_pages_large_histories_with_exact_segment_totals_and_averages` | Automated |
+| BI-17 | A later usage page fails | `services/mako-control-plane/src/management_http.rs::billing_never_returns_partial_totals_after_a_late_page_failure` | Automated |
+| BI-18 | A billing period has expired from retention | `services/mako-control-plane/src/management_http.rs::billing_reports_partial_retention_and_skips_fully_expired_periods` | Automated |
 
 
 ## Developer registration and wait list
@@ -97,35 +98,37 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 | DR-01 | New visitor registers | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
 | DR-02 | Existing email is submitted again | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
 | DR-03 | Registration is abusive or over limit | `crates/mako-control-plane/src/developer_workflow.rs::registration_is_disabled_without_mail_and_password_work_is_bounded` | Automated |
-| DR-04 | Applicant verifies within the token lifetime | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
-| DR-05 | Verification token is invalid, expired, or replayed | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
-| DR-06 | Applicant requests another verification message | `crates/mako-control-plane/src/developer_registration.rs::cleanup_is_bounded_and_removes_only_expired_records` | Automated |
-| DR-07 | Wait-listed applicant signs in | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
-| DR-08 | Wait-listed session calls a product route | `crates/mako-control-plane/src/developer_identity.rs::persistent_authority_rejects_stale_active_claims_and_epochs` and `services/mako-control-plane/src/graph.rs::hosted_registration_reaches_the_product_through_the_public_and_operator_routes` | Automated |
-| DR-09 | Applicant inspects wait-list status | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
-| DR-10 | Active developer signs in after approval | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
-| DR-11 | Stale token claims active status | `crates/mako-control-plane/src/developer_identity.rs::persistent_authority_rejects_stale_active_claims_and_epochs` | Automated |
-| DR-12 | Password recovery completes | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
-| DR-13 | Operator reviews pending applicants | `services/mako-control-plane/src/graph.rs::hosted_registration_reaches_the_product_through_the_public_and_operator_routes` and `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
-| DR-14 | Operator approves an applicant | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` and `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
-| DR-15 | Operator rejects an applicant | `services/mako-control-plane/src/graph.rs::hosted_registration_reaches_the_product_through_the_public_and_operator_routes` and `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
-| DR-16 | Two operators decide concurrently | `crates/mako-control-plane/src/developer_registration.rs::concurrent_decisions_have_one_winner_and_stable_indexes` | Automated |
-| DR-17 | Unauthorized actor calls a review route | `services/mako-control-plane/src/graph.rs::local_graph_composes_all_dependencies_and_probes_data_plane` | Automated |
-| DR-18 | Approved identity has an old wait-list session | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
-| DR-19 | Active identity is disabled | `crates/mako-control-plane/src/developer_registration.rs::account_lifecycle_is_explicit_and_advances_authority` | Automated |
-| DR-20 | Newly active developer enters the product | `services/mako-control-plane/src/graph.rs::hosted_registration_reaches_the_product_through_the_public_and_operator_routes` and `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
-| DR-21 | Hosted mail is not configured | `crates/mako-config/src/lib.rs::developer_registration_is_deny_by_default_and_requires_protected_mail` | Automated |
-| DR-22 | Approval notice delivery fails temporarily | `crates/mako-control-plane/src/developer_workflow.rs::durable_worker_claims_and_delivers_each_outbox_record_once` | Automated |
-| DR-23 | Control plane restarts with pending applicants | `crates/mako-control-plane/src/developer_registration.rs::registration_is_atomic_unique_and_recovers_from_restart` | Automated |
-| DR-24 | Existing deployment is migrated | `crates/mako-control-plane/src/developer_registration.rs::legacy_migration_is_resumable_and_refuses_email_collisions` | Automated |
-| DR-25 | Tenant RocksDB is unavailable | `crates/mako-smoke/tests/control_outage.rs::control_operations_continue_while_the_data_plane_is_unavailable` (end-to-end) | Automated |
-| DR-26 | Visitor opens the hosted sign-in page | `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
-| DR-27 | Operator approves from the console | `services/mako-control-plane/src/graph.rs::hosted_registration_reaches_the_product_through_the_public_and_operator_routes` and `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
-| DR-28 | Public caller probes a private identity route | `services/mako-control-plane/src/graph.rs::local_graph_composes_all_dependencies_and_probes_data_plane` and `scripts/validate-public-beta-caddy.js` | Automated |
-| DR-29 | Operator monitors wait-list health | `services/mako-control-plane/src/developer_metrics.rs::rendered_metrics_have_only_bounded_aggregate_labels` and `scripts/validate-observability-assets.js` | Automated |
-| DR-30 | Accepted preview remains open over time | `scripts/test/public-beta-preview-admission-guard.test.js` | Automated |
-| DR-31 | Operator manually pauses public preview | `scripts/test/public-beta-preview-admission-guard.test.js` | Automated |
-| DR-32 | Persistent preview safety binding drifts | `scripts/test/public-beta-preview-admission-guard.test.js` | Automated |
+| DR-04 | Password does not satisfy the policy | `crates/mako-control-plane/src/developer_workflow.rs::a_weak_password_is_refused_alike_for_known_and_unknown_addresses` and `services/mako-control-plane/src/graph.rs::hosted_registration_reaches_the_product_through_the_public_and_operator_routes` | Automated |
+| DR-05 | Applicant verifies within the token lifetime | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
+| DR-06 | Verification token is invalid, expired, or replayed | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
+| DR-07 | Applicant requests another verification message | `crates/mako-control-plane/src/developer_registration.rs::cleanup_is_bounded_and_removes_only_expired_records` | Automated |
+| DR-08 | Wait-listed applicant signs in | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
+| DR-09 | Wait-listed session calls a product route | `crates/mako-control-plane/src/developer_identity.rs::persistent_authority_rejects_stale_active_claims_and_epochs` and `services/mako-control-plane/src/graph.rs::hosted_registration_reaches_the_product_through_the_public_and_operator_routes` | Automated |
+| DR-10 | Applicant inspects wait-list status | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
+| DR-11 | Active developer signs in after approval | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
+| DR-12 | Stale token claims active status | `crates/mako-control-plane/src/developer_identity.rs::persistent_authority_rejects_stale_active_claims_and_epochs` | Automated |
+| DR-13 | Password recovery completes | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
+| DR-14 | Recovery password does not satisfy the policy | `crates/mako-control-plane/src/developer_workflow.rs::recovery_refuses_a_weak_password_without_spending_the_token` | Automated |
+| DR-15 | Operator reviews pending applicants | `services/mako-control-plane/src/graph.rs::hosted_registration_reaches_the_product_through_the_public_and_operator_routes` and `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
+| DR-16 | Operator approves an applicant | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` and `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
+| DR-17 | Operator rejects an applicant | `services/mako-control-plane/src/graph.rs::hosted_registration_reaches_the_product_through_the_public_and_operator_routes` and `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
+| DR-18 | Two operators decide concurrently | `crates/mako-control-plane/src/developer_registration.rs::concurrent_decisions_have_one_winner_and_stable_indexes` | Automated |
+| DR-19 | Unauthorized actor calls a review route | `services/mako-control-plane/src/graph.rs::local_graph_composes_all_dependencies_and_probes_data_plane` | Automated |
+| DR-20 | Approved identity has an old wait-list session | `crates/mako-control-plane/src/developer_workflow.rs::hosted_registration_waitlist_approval_and_recovery_are_isolated` | Automated |
+| DR-21 | Active identity is disabled | `crates/mako-control-plane/src/developer_registration.rs::account_lifecycle_is_explicit_and_advances_authority` | Automated |
+| DR-22 | Newly active developer enters the product | `services/mako-control-plane/src/graph.rs::hosted_registration_reaches_the_product_through_the_public_and_operator_routes` and `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
+| DR-23 | Hosted mail is not configured | `crates/mako-config/src/lib.rs::developer_registration_is_deny_by_default_and_requires_protected_mail` | Automated |
+| DR-24 | Approval notice delivery fails temporarily | `crates/mako-control-plane/src/developer_workflow.rs::durable_worker_claims_and_delivers_each_outbox_record_once` | Automated |
+| DR-25 | Control plane restarts with pending applicants | `crates/mako-control-plane/src/developer_registration.rs::registration_is_atomic_unique_and_recovers_from_restart` | Automated |
+| DR-26 | Existing deployment is migrated | `crates/mako-control-plane/src/developer_registration.rs::legacy_migration_is_resumable_and_refuses_email_collisions` | Automated |
+| DR-27 | Tenant RocksDB is unavailable | `crates/mako-smoke/tests/control_outage.rs::control_operations_continue_while_the_data_plane_is_unavailable` (end-to-end) | Automated |
+| DR-28 | Visitor opens the hosted sign-in page | `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
+| DR-29 | Operator approves from the console | `services/mako-control-plane/src/graph.rs::hosted_registration_reaches_the_product_through_the_public_and_operator_routes` and `apps/console/test-e2e/developer-registration-waitlist.spec.ts` (mocked backend) | Automated |
+| DR-30 | Public caller probes a private identity route | `services/mako-control-plane/src/graph.rs::local_graph_composes_all_dependencies_and_probes_data_plane` and `scripts/validate-public-beta-caddy.js` | Automated |
+| DR-31 | Operator monitors wait-list health | `services/mako-control-plane/src/developer_metrics.rs::rendered_metrics_have_only_bounded_aggregate_labels` and `scripts/validate-observability-assets.js` | Automated |
+| DR-32 | Accepted preview remains open over time | `scripts/test/public-beta-preview-admission-guard.test.js` | Automated |
+| DR-33 | Operator manually pauses public preview | `scripts/test/public-beta-preview-admission-guard.test.js` | Automated |
+| DR-34 | Persistent preview safety binding drifts | `scripts/test/public-beta-preview-admission-guard.test.js` | Automated |
 
 ## Functions / edge runtime
 
@@ -163,18 +166,24 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 | PA-03 | Password recovery is requested | `crates/mako-identity/src/recovery.rs::recovery_is_enumeration_safe_single_use_and_revokes_sessions` | Automated |
 | PA-04 | Valid access token is presented | `crates/mako-identity/src/access_token.rs::issued_token_contains_every_required_scoped_claim_and_valid_signature` | Automated |
 | PA-05 | Token targets another project | `crates/mako-gateway/src/token_verifier.rs::verifies_every_boundary_and_rejects_cross_project_tokens` | Automated |
-| PA-06 | Session refresh succeeds | `crates/mako-identity/src/refresh.rs::rotates_hashes_allows_bounded_concurrency_and_revokes_on_replay` | Automated |
-| PA-07 | Rotated token is replayed | `crates/mako-identity/src/refresh.rs::rotates_hashes_allows_bounded_concurrency_and_revokes_on_replay` | Automated |
-| PA-08 | Administrator disables a user | `crates/mako-identity/src/lifecycle.rs::lifecycle_changes_revoke_sessions_and_publish_one_ordered_stream` | Automated |
-| PA-09 | User edits profile metadata | `crates/mako-identity/src/records.rs::records_retain_project_environment_scope_and_separate_metadata` | Automated |
-| PA-10 | A function sets app metadata under a service credential | `services/mako-data-plane/src/service_user_http.rs::a_read_composes_the_next_claim_and_the_epoch_it_read_guards_the_write` and `crates/mako-smoke/tests/rational.rs::rationals_own_model_serves_a_household_over_http` (end-to-end) | Automated |
-| PA-11 | Public credential is used without a user session | `crates/mako-gateway/src/replication.rs::authorizes_public_user_context_and_returns_retryable_quota_errors` | Automated |
-| PA-12 | Service credential is rotated | `crates/mako-identity/src/project_credentials.rs::credentials_are_one_time_scoped_rotatable_and_public_keys_never_bypass` | Automated |
-| PA-13 | Developer without user-admin permission attempts deletion | `crates/mako-identity/src/admin.rs::admin_surface_checks_permissions_audits_and_exposes_no_credentials` | Automated |
-| PA-14 | Repeated failed sign-ins occur | `crates/mako-identity/src/rate_limit.rs::limiter_reserves_admission_fails_closed_and_reports_retry_window` | Automated |
-| PA-15 | Authentication fails | `crates/mako-identity/src/signin.rs::wrong_absent_and_unverified_accounts_share_one_failure_response` | Automated |
-| PA-16 | An application on a listed origin calls its project | `crates/mako-smoke/tests/custom_domains.rs::a_domain_is_served_only_while_its_dns_proof_stands` (end-to-end) | Automated |
-| PA-17 | An unlisted origin and a management route | `crates/mako-smoke/tests/custom_domains.rs::a_domain_is_served_only_while_its_dns_proof_stands` (end-to-end) | Automated |
+| PA-06 | Session refresh succeeds | `crates/mako-identity/src/session_store.rs::refresh_state_persists_rotates_and_revokes_on_replay` | Automated |
+| PA-07 | Rotated token is replayed | `crates/mako-identity/src/session_store.rs::a_credential_consumed_two_rotations_ago_revokes_the_family` and `crates/mako-identity/src/session_store.rs::refresh_state_persists_rotates_and_revokes_on_replay` | Automated |
+| PA-08 | Refresh races its own rotation | `crates/mako-identity/src/session_store.rs::refresh_state_persists_rotates_and_revokes_on_replay` | Automated |
+| PA-09 | An older consumed credential is presented | `crates/mako-identity/src/session_store.rs::an_older_consumed_credential_is_a_replay_even_inside_the_grace_window` and `crates/mako-identity/src/session_store.rs::a_credential_consumed_two_rotations_ago_revokes_the_family` | Automated |
+| PA-10 | An unknown credential is presented | `crates/mako-identity/src/session_store.rs::a_credential_no_family_issued_is_invalid_and_revokes_nothing` | Automated |
+| PA-11 | Administrator disables a user | `crates/mako-identity/src/lifecycle.rs::lifecycle_changes_revoke_sessions_and_publish_one_ordered_stream` | Automated |
+| PA-12 | User edits profile metadata | `crates/mako-identity/src/records.rs::records_retain_project_environment_scope_and_separate_metadata` | Automated |
+| PA-13 | A function sets app metadata under a service credential | `services/mako-data-plane/src/service_user_http.rs::a_read_composes_the_next_claim_and_the_epoch_it_read_guards_the_write` and `crates/mako-smoke/tests/rational.rs::rationals_own_model_serves_a_household_over_http` (end-to-end) | Automated |
+| PA-14 | Public credential is used without a user session | `crates/mako-gateway/src/replication.rs::authorizes_public_user_context_and_returns_retryable_quota_errors` | Automated |
+| PA-15 | Service credential is rotated | `crates/mako-identity/src/project_credentials.rs::credentials_are_one_time_scoped_rotatable_and_public_keys_never_bypass` | Automated |
+| PA-16 | Developer without user-admin permission attempts deletion | `crates/mako-identity/src/admin.rs::admin_surface_checks_permissions_audits_and_exposes_no_credentials` | Automated |
+| PA-17 | Repeated failed sign-ins occur | `crates/mako-identity/src/rate_limit.rs::limiter_reserves_admission_fails_closed_and_reports_retry_window` | Automated |
+| PA-18 | Authentication fails | `crates/mako-identity/src/signin.rs::wrong_absent_and_unverified_accounts_share_one_failure_response` | Automated |
+| PA-19 | An application on a listed origin calls its project | `crates/mako-smoke/tests/custom_domains.rs::a_domain_is_served_only_while_its_dns_proof_stands` (end-to-end) | Automated |
+| PA-20 | An unlisted origin and a management route | `crates/mako-smoke/tests/custom_domains.rs::a_domain_is_served_only_while_its_dns_proof_stands` (end-to-end) | Automated |
+| PA-21 | A pending user proves the address | `crates/mako-identity/src/store.rs::magic_links_are_single_use_and_activate_pending_users` and `crates/mako-identity/src/store.rs::a_verification_link_does_not_reactivate_a_disabled_or_deleted_user` | Automated |
+| PA-22 | A provider sign-in matches a pending user | `crates/mako-smoke/tests/auth_providers.rs::applications_sign_users_in_through_providers_and_magic_links` (end-to-end) and `crates/mako-identity/src/store.rs::a_pending_user_reached_through_a_provider_is_activated` | Automated |
+| PA-23 | A disabled or deleted user presents a proof | `crates/mako-identity/src/store.rs::a_verification_link_does_not_reactivate_a_disabled_or_deleted_user` and `crates/mako-identity/src/store.rs::a_pending_user_reached_through_a_provider_is_activated` | Automated |
 
 ## Security / document policies
 
@@ -246,8 +255,9 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 | RR-16 | User membership is revoked | `packages/rxdb-client/test/security-reset.test.mjs::pauses, securely clears, notifies, and restarts under a new identifier` | Automated |
 | RR-17 | Client schema is outdated | `packages/rxdb-client/test/recovery.test.mjs::surfaces migration and full-resync states through application hooks` | Automated |
 | RR-18 | Access token expires during live sync | `packages/rxdb-client/test/refresh.test.mjs::automatically rotates an expiring access token once for concurrent callers` | Automated |
-| RR-19 | Refresh session is revoked | `packages/rxdb-client/test/refresh.test.mjs::clears revoked or unavailable refresh state and requires authentication` | Automated |
-| RR-20 | Client exceeds a transient rate limit | `crates/mako-gateway/src/replication.rs::authorizes_public_user_context_and_returns_retryable_quota_errors` | Automated |
+| RR-19 | Refresh session is revoked | `packages/rxdb-client/test/refresh.test.mjs::clears revoked or unavailable refresh state and requires authentication` and `packages/rxdb-client/test/live.test.mjs::renews once on a refused stream and ends it rather than reconnecting forever` | Automated |
+| RR-20 | Renewal cannot reach the service | `packages/rxdb-client/test/refresh.test.mjs::keeps the persisted session when a refresh cannot reach the service` and `packages/rxdb-client/test/pull.test.mjs::retries rather than signing out when the session refresh is unavailable` | Automated |
+| RR-21 | Client exceeds a transient rate limit | `crates/mako-gateway/src/replication.rs::authorizes_public_user_context_and_returns_retryable_quota_errors` | Automated |
 
 ## Operations / local bootstrap and smoke verification
 
@@ -297,16 +307,19 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 | --- | --- | --- | --- |
 | AP-01 | An application user signs in with a provider | `crates/mako-smoke/tests/auth_providers.rs::applications_sign_users_in_through_providers_and_magic_links` (end-to-end) | Automated |
 | AP-02 | A disabled provider is used | `crates/mako-smoke/tests/auth_providers.rs::applications_sign_users_in_through_providers_and_magic_links` (end-to-end) | Automated |
-| AP-03 | A user signs in by magic link | `crates/mako-smoke/tests/auth_providers.rs::applications_sign_users_in_through_providers_and_magic_links` (end-to-end) | Automated |
-| AP-04 | A developer customizes the verification email | `crates/mako-control-plane/src/email_template.rs::rendering_substitutes_only_allowlisted_values_and_sanitizes_them` and `crates/mako-control-plane/src/email_template.rs::preview_renders_placeholder_data_with_the_real_names` | Automated |
+| AP-03 | A client secret is saved and never returned | `services/mako-control-plane/src/auth_settings_http.rs::a_supplied_secret_is_sealed_for_the_tenant_and_the_version_follows_the_installed_one` and `services/mako-control-plane/src/auth_settings_http.rs::the_data_plane_view_renders_on_the_management_wire_without_secrets` | Automated |
+| AP-04 | A provider is saved without its client secret | `services/mako-control-plane/src/auth_settings_http.rs::an_omitted_secret_keeps_the_installed_one_as_an_empty_seal` and `services/mako-control-plane/src/auth_settings_http.rs::a_provider_without_an_installed_secret_needs_one` | Automated |
+| AP-05 | A user signs in by magic link | `crates/mako-smoke/tests/auth_providers.rs::applications_sign_users_in_through_providers_and_magic_links` (end-to-end) | Automated |
+| AP-06 | A developer customizes the verification email | `crates/mako-control-plane/src/email_template.rs::rendering_substitutes_only_allowlisted_values_and_sanitizes_them` and `crates/mako-control-plane/src/email_template.rs::preview_renders_placeholder_data_with_the_real_names` | Automated |
 
 ## Sync / database webhooks
 
 | ID | Scenario | Primary automated evidence | Status |
 | --- | --- | --- | --- |
 | DW-01 | A document change is delivered | `crates/mako-smoke/tests/webhooks.rs::document_changes_reach_a_registered_endpoint_signed_and_durably` (end-to-end) | Automated |
-| DW-02 | An endpoint is temporarily down | `crates/mako-control-plane/src/webhook.rs::an_endpoint_down_for_a_while_receives_every_change_after_recovery_in_order` and `crates/mako-smoke/tests/webhooks.rs::document_changes_reach_a_registered_endpoint_signed_and_durably` (end-to-end) | Automated |
-| DW-03 | A developer redelivers a failed event | `crates/mako-control-plane/src/webhook.rs::redelivery_logs_a_new_delivery_and_lists_newest_first` and `crates/mako-smoke/tests/webhooks.rs::document_changes_reach_a_registered_endpoint_signed_and_durably` (end-to-end) | Automated |
+| DW-02 | The signing secret is rotated | `crates/mako-control-plane/src/webhook.rs::subscriptions_change_cursors_and_rotation_changes_the_signing_key` and `crates/mako-control-plane/src/webhook.rs::secrets_never_appear_in_debug_output_and_ids_follow_the_public_pattern` | Automated |
+| DW-03 | An endpoint is temporarily down | `crates/mako-control-plane/src/webhook.rs::an_endpoint_down_for_a_while_receives_every_change_after_recovery_in_order` and `crates/mako-smoke/tests/webhooks.rs::document_changes_reach_a_registered_endpoint_signed_and_durably` (end-to-end) | Automated |
+| DW-04 | A developer redelivers a failed event | `crates/mako-control-plane/src/webhook.rs::redelivery_logs_a_new_delivery_and_lists_newest_first` and `crates/mako-smoke/tests/webhooks.rs::document_changes_reach_a_registered_endpoint_signed_and_durably` (end-to-end) | Automated |
 
 ## Functions / scheduled functions
 
@@ -315,6 +328,7 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 | SF-01 | A developer schedules a nightly function | `crates/mako-control-plane/src/function_schedule.rs::a_due_schedule_is_invoked_with_its_request_and_the_run_recorded` and `crates/mako-smoke/tests/edge_function.rs::deployed_function_is_served_through_the_edge_gateway` (end-to-end) | Automated |
 | SF-02 | A public caller claims to be a schedule | `crates/mako-edge-gateway/src/lib.rs::a_public_caller_cannot_claim_to_be_a_schedule` | Automated |
 | SF-03 | A run overlaps the next due time | `crates/mako-control-plane/src/function_schedule.rs::a_held_lease_skips_the_next_due_time_and_the_schedule_continues` | Automated |
+| SF-04 | Run history is pruned | `crates/mako-control-plane/src/function_schedule.rs::retention_prunes_old_and_excess_runs_but_never_a_queued_one` | Automated |
 
 ## Operations / custom domains
 

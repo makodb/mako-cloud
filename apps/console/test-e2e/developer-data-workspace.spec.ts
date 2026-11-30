@@ -794,7 +794,9 @@ test("Connect uses live metadata and renders safe compatibility remediation", as
   });
 });
 
-test("sync filters remain tenant scoped and physical restore controls are retired", async ({ page }) => {
+test("sync filters remain tenant scoped and physical restore controls are retired", async ({
+  page,
+}) => {
   const syncQueries: URLSearchParams[] = [];
   let restoreInput: Record<string, unknown> | undefined;
   await page.route("**/v1/**", async (route) => {
