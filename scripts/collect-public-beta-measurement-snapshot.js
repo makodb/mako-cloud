@@ -63,8 +63,6 @@ import urllib.request
 queries = {
   "servicesReady": "sum(mako_service_readiness)",
   "dependenciesActive": "sum(mako_podman_dependency_active)",
-  "backupVerified": "min(mako_storage_backup_remote_verified)",
-  "backupAgeMaximumSeconds": "max(time() - mako_storage_backup_last_success_unixtime)",
   "cpuBusyRatio": '1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m]))',
   "memoryUsedRatio": "1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes",
 }

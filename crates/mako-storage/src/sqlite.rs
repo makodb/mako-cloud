@@ -264,6 +264,27 @@ impl SqliteAdapter {
             ));
         }
 
+        // Root can bypass mode bits. Honor an explicitly read-only database or
+        // lock even in administrative containers before SQLite opens its WAL.
+        for path in [&config.database_path, &config.lock_path] {
+            match fs::metadata(path) {
+                Ok(metadata) if metadata.permissions().readonly() => {
+                    return Err(sqlite_io_error(
+                        "sqlite_open",
+                        "control storage is read-only",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(sqlite_io_error(
+                        "sqlite_open",
+                        "control storage metadata is unavailable",
+                    ));
+                }
+            }
+        }
+
         let lock_file = OpenOptions::new()
             .create(true)
             .truncate(false)

@@ -117,7 +117,7 @@ fn format_compatible_previous_binary_rollback_uses_the_same_nonempty_volume() {
             .expect("current write");
         current.graceful_shutdown().await.expect("shutdown");
 
-        let mut previous_config = RocksDbConfig::new(&path);
+        let mut previous_config = RocksDbConfig::new(path.join("data"));
         previous_config.create_if_missing = false;
         previous_config.minimum_durability = Durability::Sync;
         let previous = RocksDbAdapter::open(previous_config).expect("previous compatible binary");
@@ -149,7 +149,7 @@ fn format_compatible_previous_binary_rollback_uses_the_same_nonempty_volume() {
         let mut no_fallback = RocksDbConfig::new(&missing);
         no_fallback.create_if_missing = false;
         assert!(RocksDbAdapter::open(no_fallback).is_err());
-        assert!(!missing.join("CURRENT").exists());
+        assert!(!missing.join("data/CURRENT").exists());
     });
 }
 
@@ -220,7 +220,8 @@ fn lock_contention_and_corrupt_database_fail_closed() {
         ));
         drop(first);
 
-        fs::write(path.join("CURRENT"), b"MANIFEST-does-not-exist\n").expect("corrupt CURRENT");
+        fs::write(path.join("data/CURRENT"), b"MANIFEST-does-not-exist\n")
+            .expect("corrupt CURRENT");
         let error = ProductionRocksDb::open(config(&path, owner))
             .await
             .expect_err("corrupt database must fail");
@@ -311,5 +312,48 @@ fn read_only_provisioned_path_does_not_create_a_database() {
 }
 
 fn has_rocksdb_current(path: &Path) -> bool {
-    path.join("CURRENT").exists()
+    path.join("data/CURRENT").exists()
+}
+
+#[test]
+fn active_volume_requires_data_and_recovery_directories_on_the_same_volume() {
+    block_on(async {
+        let (_directory, path) = empty_volume();
+        let owner = identity("mako-data-plane");
+        provision_production_volume(&path, owner.clone()).unwrap();
+        let storage = ProductionRocksDb::open(config(&path, owner.clone()))
+            .await
+            .unwrap();
+        assert!(path.join("data/CURRENT").is_file());
+        assert!(path.join("data.mako/node/log/FORMAT").is_file());
+        storage.graceful_shutdown().await.unwrap();
+        fs::rename(path.join("data.mako"), path.join("lost-recovery-state")).unwrap();
+        let error = ProductionRocksDb::open(config(&path, owner))
+            .await
+            .unwrap_err();
+        assert_eq!(error.operation, "production_open");
+        assert!(!path.join("data.mako").exists());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn engine_directories_cannot_escape_the_owned_volume() {
+    block_on(async {
+        let (directory, path) = empty_volume();
+        let owner = identity("mako-data-plane");
+        provision_production_volume(&path, owner.clone()).unwrap();
+        let outside = directory.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, path.join("data.mako")).unwrap();
+        let error = ProductionRocksDb::open(config(&path, owner))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, StorageErrorKind::InvalidRequest);
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+        assert_eq!(
+            read_volume_marker(&path).unwrap().state,
+            VolumeState::Provisioned
+        );
+    });
 }

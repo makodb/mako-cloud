@@ -1,51 +1,62 @@
 ---
-- name: Install the signed checkpoint backup runner
-  ansible.builtin.template:
-    src: mako-checkpoint-backup.j2
-    dest: /usr/local/sbin/mako-checkpoint-backup
-    owner: root
-    group: root
-    mode: "0755"
-
-- name: Install the root-only backup availability orchestrator
-  ansible.builtin.copy:
-    src: mako-checkpoint-backup-orchestrate
-    dest: /usr/local/sbin/mako-checkpoint-backup-orchestrate
-    owner: root
-    group: root
-    mode: "0755"
-
-- name: Install the bounded control SQLite offline restore runner
-  ansible.builtin.template:
-    src: mako-control-sqlite-restore.j2
-    dest: /usr/local/sbin/mako-control-sqlite-restore
-    owner: root
-    group: root
-    mode: "0755"
-
-- name: Install hardened checkpoint backup template units
-  ansible.builtin.copy:
-    src: "{{ item }}"
-    dest: "/etc/systemd/system/{{ item }}"
-    owner: root
-    group: root
-    mode: "0644"
+- name: Inspect legacy backup and restore templates
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ item.template }}"
+  register: backup_retired_templates
   loop:
-    - mako-checkpoint-backup@.service
-    - mako-checkpoint-backup-orchestrator@.service
-    - mako-checkpoint-backup@.timer
-    - mako-control-sqlite-restore@.service
-  notify: Reload systemd
+    - { name: mako-checkpoint-backup@data-plane.timer, template: mako-checkpoint-backup@.timer }
+    - { name: mako-checkpoint-backup@control-plane.timer, template: mako-checkpoint-backup@.timer }
+    - { name: mako-checkpoint-backup@data-plane.service, template: mako-checkpoint-backup@.service }
+    - { name: mako-checkpoint-backup@control-plane.service, template: mako-checkpoint-backup@.service }
+    - { name: mako-checkpoint-backup-orchestrator@data-plane.service, template: mako-checkpoint-backup-orchestrator@.service }
+    - { name: mako-checkpoint-backup-orchestrator@control-plane.service, template: mako-checkpoint-backup-orchestrator@.service }
+    - { name: mako-control-sqlite-restore@control-plane.service, template: mako-control-sqlite-restore@.service }
 
-- name: Reload systemd before controlling checkpoint backup timers
-  ansible.builtin.meta: flush_handlers
-
-- name: Keep backup scheduling disabled until backup qualification enables it
+- name: Stop and mask retired backup and restore units
   ansible.builtin.systemd_service:
-    name: "mako-checkpoint-backup@{{ item }}.timer"
-    enabled: "{{ mako_backup_enabled | bool }}"
-    state: "{{ 'started' if mako_backup_enabled | bool else 'stopped' }}"
+    name: "{{ item.item.name }}"
+    enabled: false
+    state: stopped
+    masked: true
+  loop: "{{ backup_retired_templates.results }}"
+  when: not ansible_check_mode and item.stat.exists
+
+- name: Remove retired backup executables
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
   loop:
-    - data-plane
-    - control-plane
-  when: not ansible_check_mode
+    - /usr/local/sbin/mako-checkpoint-backup
+    - /usr/local/sbin/mako-checkpoint-backup-orchestrate
+    - /usr/local/sbin/mako-control-sqlite-restore
+
+- name: Inspect early untemplated backup units
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ item }}"
+  register: backup_retired_early_units
+  loop:
+    - mako-checkpoint-backup.timer
+    - mako-checkpoint-backup.service
+
+- name: Stop early backup units before removing their definitions
+  ansible.builtin.systemd_service:
+    name: "{{ item.item }}"
+    enabled: false
+    state: stopped
+  loop: "{{ backup_retired_early_units.results }}"
+  when: not ansible_check_mode and item.stat.exists and not item.stat.islnk
+
+- name: Remove early backup unit definitions
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item.item }}"
+    state: absent
+  loop: "{{ backup_retired_early_units.results }}"
+  when: not ansible_check_mode and item.stat.exists and not item.stat.islnk
+
+- name: Mask early backup units
+  ansible.builtin.systemd_service:
+    name: "{{ item.item }}"
+    masked: true
+    daemon_reload: true
+  loop: "{{ backup_retired_early_units.results }}"
+  when: not ansible_check_mode and item.stat.exists

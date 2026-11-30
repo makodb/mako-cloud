@@ -9,6 +9,10 @@ import { requireMarkdownTarget } from "./markdown-anchors-lib.js";
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const gates = await readJson("docs/release-gates.json");
 const storage = await readJson(gates.sources?.storageQualification);
+assert(
+  storage.topology === "single-node-mako-rocksdb",
+  "Mako engine requires new release qualification",
+);
 const performance = await readJson(gates.sources?.performanceBaseline);
 const betaPlan = await readJson(gates.sources?.publicBetaPlan);
 const betaManifest = await readJson(gates.sources?.publicBetaReleaseManifest);
@@ -53,26 +57,13 @@ assert(
 for (const evidence of internal.securityEvidence ?? []) {
   await requireMarkdownTarget(root, evidence, "internal security evidence");
 }
-assertAtMost(
-  internalObserved.backupAgeSeconds,
-  internalThresholds.maximumBackupAgeSeconds,
-  "backup age",
-);
-assertAtMost(
-  internalObserved.recoveryPointExposureSeconds,
-  internalThresholds.maximumRecoveryPointExposureSeconds,
-  "recovery-point exposure",
-);
+
 assertAtMost(
   internalObserved.sameVolumeRecoverySeconds,
   internalThresholds.maximumSameVolumeRecoverySeconds,
   "same-volume recovery",
 );
-assertAtMost(
-  internalObserved.replacementRestoreSeconds,
-  internalThresholds.maximumReplacementRestoreSeconds,
-  "replacement restore",
-);
+
 assert(
   internalObserved.availableStorageBytes === storage.storage.availableBytes &&
     internalObserved.availableStorageBytes >= internalThresholds.minimumAvailableStorageBytes,
@@ -217,15 +208,6 @@ assert(
 assert(
   betaStorage.storageContract?.durability === "synchronous-fsync",
   "beta storage durability evidence is wrong",
-);
-assert(
-  betaStorage.backup?.authenticatedWriteVerified === true,
-  "off-VM backup write is unverified",
-);
-assert(
-  betaStorage.backup?.controlSqlite?.remotelyReverified === true &&
-    betaStorage.backup?.tenantRocksDb?.remotelyReverified === true,
-  "mixed storage backup evidence is incomplete",
 );
 assert(
   betaObserved.deploymentStorageQualification?.passed === true,

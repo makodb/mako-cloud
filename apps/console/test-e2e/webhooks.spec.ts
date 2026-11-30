@@ -28,7 +28,6 @@ declare global {
       developerExplorerAdminEnabled?: boolean;
       developerDataJobsEnabled?: boolean;
       developerSyncDetailsEnabled?: boolean;
-      developerRestoreEnabled?: boolean;
     };
   }
 }

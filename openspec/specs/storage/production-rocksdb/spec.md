@@ -8,7 +8,7 @@ on exclusively owned, persistent local RocksDB databases.
 ## Requirements
 
 ### Requirement: Local RocksDB is the production storage backend
-Every production service whose authority is explicitly defined as RocksDB-owned SHALL store its ordered key-value state in a local RocksDB optimistic transactional database on a dedicated persistent volume. Control-plane-owned identity and management state MUST instead use the dedicated SQLite control authority and MUST NOT open or duplicate that state in RocksDB. The platform MUST NOT accept a distributed-adapter backend, endpoint, namespace, or credential in production configuration. Each RocksDB path MUST have exactly one owning service process, while tenant separation continues to be enforced by encoded project and environment keyspaces.
+Every production service whose authority is explicitly defined as RocksDB-owned SHALL store its ordered key-value state in an embedded Mako transactional database with RocksDB persistence on a dedicated persistent volume. Control-plane-owned identity and management state MUST instead use the dedicated SQLite control authority and MUST NOT open or duplicate that state in RocksDB. The platform MUST NOT accept a distributed-adapter backend, endpoint, namespace, or credential in production configuration. Each RocksDB path MUST have exactly one owning service process, while tenant separation continues to be enforced by encoded project and environment keyspaces.
 
 #### Scenario: Production service starts with local storage
 - **WHEN** a production data-plane, edge, telemetry, or other explicitly RocksDB-owned service is configured with an available dedicated RocksDB volume
@@ -27,8 +27,8 @@ Every production service whose authority is explicitly defined as RocksDB-owned 
 - **THEN** the second process fails readiness and cannot serve reads or writes
 
 ### Requirement: Production writes use synchronous durability
-Production SHALL configure RocksDB for synchronous durable writes, paranoid
-integrity checks, and verified write-ahead-log tracking. A mutation MUST be
+Production SHALL use Mako OCC+2PC with synchronous decision-log durability,
+RocksDB integrity checks and verified write-ahead-log tracking. A mutation MUST be
 acknowledged only after its atomic document, index, idempotency, change-log, and
 sequencer state satisfies that durability mode. Production configuration MUST
 NOT downgrade the minimum durability below synchronous.
@@ -71,46 +71,10 @@ triggered by an ordinary restart or failed open.
 - **WHEN** a replacement process cannot mount the volume containing acknowledged state
 - **THEN** it remains unready rather than initializing an empty production database
 
-### Requirement: Consistent backup artifacts are verifiable
-The platform SHALL create RocksDB backups from consistent checkpoints and SHALL
-record a manifest containing the service identity, database format version,
-creation time, file digests, tenant-scope inventory, and acknowledged commit
-high-water evidence. Backup storage MUST be access controlled, encrypted by the
-deployment environment, retained according to policy, and monitored for age and
-failure.
-
-#### Scenario: Scheduled backup succeeds
-- **WHEN** a scheduled backup captures a healthy production database
-- **THEN** the backup and manifest are durably stored and their file digests and high-water evidence validate before the backup is reported successful
-
-#### Scenario: Backup is incomplete or stale
-- **WHEN** a backup file, manifest entry, digest, or required recent backup is missing
-- **THEN** the backup is not eligible for restore and an operator-visible alert is raised
-
-### Requirement: Restore proves high water and tenant isolation
-A restore SHALL target an empty, offline RocksDB path and MUST validate the
-backup manifest, file digests, database format, tenant keyspace boundaries, and
-acknowledged commit high water before the restored service can become ready.
-Restore verification MUST prove that no acknowledged position is missing and no
-tenant data is placed outside its encoded project and environment keyspace.
-
-#### Scenario: Valid backup is restored
-- **WHEN** an operator restores a verified backup to an empty replacement volume
-- **THEN** recovery reconstructs the database, verifies its acknowledged high water and tenant boundaries, and only then allows the replacement service to become ready
-
-#### Scenario: Restore loses acknowledged state
-- **WHEN** restored data cannot prove every position through the backup's recorded acknowledged high water
-- **THEN** verification fails and the restored service remains unavailable
-
-#### Scenario: Restore contains a tenant-boundary violation
-- **WHEN** restored keys or manifest inventory do not agree on project and environment scope
-- **THEN** verification fails without exposing the mismatched tenant data
-
 ### Requirement: Recovery is single-node and operator controlled
 Crash recovery on the same volume SHALL use RocksDB recovery followed by Mako
-sequencer and acknowledged-high-water recovery. Node replacement SHALL use a
-verified backup restore or an operator-approved transfer of the fenced original
-volume. The platform MUST NOT advertise automatic failover, active-active
+sequencer and acknowledged-high-water recovery. Node replacement SHALL use an operator-approved transfer of the complete fenced original volume,
+including the Mako transaction log. The platform MUST NOT advertise automatic failover, active-active
 writes, shared-database multi-process access, or zero-downtime storage-node
 replacement.
 
@@ -120,14 +84,13 @@ replacement.
 
 #### Scenario: Storage node is permanently lost
 - **WHEN** the original volume is unavailable after node loss
-- **THEN** writes remain unavailable until an operator restores a verified backup and explicitly promotes the replacement
+- **THEN** writes remain unavailable because this release provides no physical backup restore or automatic replacement
 
 ### Requirement: Local storage health and capacity are observable
 Production SHALL expose non-sensitive metrics and alerts for database open
 state, lock failures, disk capacity, write stalls, compaction pressure, I/O
-errors, corruption signals, backup success and age, restore verification, and
-sequencer recovery. Operators SHALL have tested procedures for capacity
-expansion, graceful shutdown, backup, restore, and corruption response.
+errors, corruption signals, transaction-log readiness and sequencer recovery. Operators SHALL have tested procedures for capacity
+expansion, graceful shutdown, intact-volume recovery and corruption response.
 
 #### Scenario: Disk approaches the configured safety threshold
 - **WHEN** free capacity falls below the warning or critical threshold
@@ -139,12 +102,11 @@ expansion, graceful shutdown, backup, restore, and corruption response.
 
 ### Requirement: Release qualification targets the supported topology
 Release qualification SHALL exercise local RocksDB conformance, synchronous
-acknowledgement durability, crash and restart recovery, backup and restore,
-corrupt and incomplete backups, disk and I/O failures, compaction and retention,
+acknowledgement durability, crash and restart recovery, refusal of retired backup commands, disk and I/O failures, compaction and retention,
 load, and acknowledged-high-water verification. A production distributed
 adapter and distributed-network fault suite SHALL NOT be release prerequisites
 while the supported production topology remains local RocksDB.
 
 #### Scenario: Production release candidate is evaluated
 - **WHEN** a release candidate completes the local RocksDB production qualification suite on representative persistent storage
-- **THEN** its measured durability, recovery, integrity, capacity, latency, and backup/restore results determine release eligibility without a distributed-adapter result
+- **THEN** its measured durability, recovery, integrity, capacity and latency results determine release eligibility without a distributed-adapter result

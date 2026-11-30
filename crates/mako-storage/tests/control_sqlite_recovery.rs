@@ -1,12 +1,9 @@
-use std::{io::Write, num::NonZeroU32, path::Path, process::Command, time::Duration};
+use std::{path::Path, process::Command};
 
-use futures::executor::block_on;
 use mako_storage::{
-    CONTROL_MIGRATION_FORMAT_VERSION, ControlBackupSigningKey, ControlMigrationPlan, Durability,
-    KvAdapter, RocksDbAdapter, RocksDbConfig, SequencerKeyKind, SqliteAdapter, SqliteConfig,
-    StorageErrorKind, TenantKeyspace, WriteBatch, create_control_sqlite_backup,
-    inspect_control_sqlite, inspect_control_sqlite_backup, migrate_control_rocks_to_sqlite,
-    promote_control_sqlite_restore, restore_control_sqlite_backup, write_control_checkpoint_fence,
+    CONTROL_MIGRATION_FORMAT_VERSION, ControlMigrationPlan, SequencerKeyKind, StorageErrorKind,
+    TenantKeyspace, WriteBatch, WriteOperation, inspect_control_sqlite,
+    migrate_control_rocks_to_sqlite, write_control_checkpoint_fence,
 };
 use tempfile::TempDir;
 
@@ -63,7 +60,7 @@ fn operations_cli_accepts_shell_safe_equals_arguments_and_writes_a_bound_plan() 
 fn fenced_rocks_checkpoint_migrates_byte_exactly_and_publishes_once() {
     let directory = TempDir::new().expect("temporary directory");
     let source = directory.path().join("source-rocks");
-    let rocks = RocksDbAdapter::open(RocksDbConfig::new(&source)).expect("open source");
+    let rocks = native_source(&source).expect("open source");
     let entries = [
         (
             "control/authentication-identities/v1",
@@ -166,7 +163,7 @@ fn fenced_rocks_checkpoint_migrates_byte_exactly_and_publishes_once() {
     for (key, value) in &tenant_entries {
         batch.put(key, *value);
     }
-    block_on(rocks.write(batch, Durability::Sync)).expect("seed source");
+    native_write(&rocks, batch).expect("seed source");
     drop(rocks);
     write_control_checkpoint_fence(&source, DIGEST_C).expect("fence checkpoint");
 
@@ -219,7 +216,7 @@ fn fenced_rocks_checkpoint_migrates_byte_exactly_and_publishes_once() {
 fn unfenced_or_empty_source_is_never_selected() {
     let directory = TempDir::new().expect("temporary directory");
     let source = directory.path().join("source-rocks");
-    drop(RocksDbAdapter::open(RocksDbConfig::new(&source)).expect("empty source"));
+    drop(native_source(&source).expect("empty source"));
     let plan = ControlMigrationPlan {
         format_version: CONTROL_MIGRATION_FORMAT_VERSION,
         source_checkpoint: source.clone(),
@@ -244,10 +241,10 @@ fn unfenced_or_empty_source_is_never_selected() {
 fn migration_refuses_non_control_keys_incomplete_targets_and_receipt_drift() {
     let directory = TempDir::new().expect("temporary directory");
     let source = directory.path().join("source-rocks");
-    let rocks = RocksDbAdapter::open(RocksDbConfig::new(&source)).expect("open source");
+    let rocks = native_source(&source).expect("open source");
     let mut batch = WriteBatch::new();
     batch.put(b"not-a-control-key", b"must-not-migrate");
-    block_on(rocks.write(batch, Durability::Sync)).expect("seed invalid source");
+    native_write(&rocks, batch).expect("seed invalid source");
     drop(rocks);
     write_control_checkpoint_fence(&source, DIGEST_C).expect("fence checkpoint");
     let mut plan = ControlMigrationPlan {
@@ -267,13 +264,13 @@ fn migration_refuses_non_control_keys_incomplete_targets_and_receipt_drift() {
     assert!(!plan.final_target.exists());
 
     let source = directory.path().join("valid-source-rocks");
-    let rocks = RocksDbAdapter::open(RocksDbConfig::new(&source)).expect("open valid source");
+    let rocks = native_source(&source).expect("open valid source");
     let mut batch = WriteBatch::new();
     batch.put(
         TenantKeyspace::system_key("control/projects", "prj_01").expect("control key"),
         br#"{"state":"active"}"#,
     );
-    block_on(rocks.write(batch, Durability::Sync)).expect("seed valid source");
+    native_write(&rocks, batch).expect("seed valid source");
     drop(rocks);
     write_control_checkpoint_fence(&source, DIGEST_C).expect("fence valid checkpoint");
     plan.source_checkpoint = source;
@@ -302,273 +299,20 @@ fn migration_refuses_non_control_keys_incomplete_targets_and_receipt_drift() {
     assert_eq!(error.kind, StorageErrorKind::Conflict);
 }
 
-#[test]
-fn online_backup_restore_and_explicit_promotion_preserve_control_state() {
-    block_on(async {
-        let directory = TempDir::new().expect("temporary directory");
-        let live = directory.path().join("live/control.sqlite3");
-        let identity = "mako-control-backup-test";
-        let adapter = open_sqlite(&live, identity);
-        let mut batch = WriteBatch::new();
-        let recovery_fixture = [
-            (
-                "control/authentication-identities/v1",
-                "pending",
-                br#"{"state":"security-active"}"#.as_slice(),
-            ),
-            (
-                "control/developer-roles/v1",
-                "pending",
-                br#"{"state":"waitlisted"}"#.as_slice(),
-            ),
-            (
-                "control/authentication-identities/v1",
-                "active",
-                br#"{"state":"security-active"}"#.as_slice(),
-            ),
-            (
-                "control/developer-roles/v1",
-                "active",
-                br#"{"state":"active"}"#.as_slice(),
-            ),
-            (
-                "control/operator-auth/v1/entitlements",
-                "active",
-                br#"{"epoch":9}"#.as_slice(),
-            ),
-            (
-                "control/operator-auth/v1/sessions",
-                "revoked",
-                br#"{"revoked":true}"#.as_slice(),
-            ),
-            (
-                "control/organizations",
-                "org_01",
-                br#"{"state":"active"}"#.as_slice(),
-            ),
-            (
-                "control/projects",
-                "prj_01",
-                br#"{"state":"active"}"#.as_slice(),
-            ),
-            (
-                "control/provisioning",
-                "workflow_01",
-                br#"{"state":"running"}"#.as_slice(),
-            ),
-            (
-                "control/audit",
-                "00000000000000000042",
-                br#"{"sequence":42}"#.as_slice(),
-            ),
-            (
-                "control/developer-mail-outbox",
-                "mail_01",
-                br#"{"state":"pending"}"#.as_slice(),
-            ),
-        ];
-        for (domain, item, value) in recovery_fixture {
-            batch.put(
-                TenantKeyspace::system_key(domain, item).expect("control key"),
-                value,
-            );
-        }
-        adapter
-            .write(batch, Durability::Sync)
-            .await
-            .expect("seed control");
-
-        let key = ControlBackupSigningKey::new([7_u8; 32]).expect("signing key");
-        let manifest = create_control_sqlite_backup(
-            &live,
-            identity,
-            &directory.path().join("staging"),
-            &directory.path().join("published"),
-            "backup-0001",
-            DIGEST_A,
-            100,
-            NonZeroU32::new(3).expect("non-zero"),
-            &key,
-        )
-        .expect("create backup");
-        assert!(manifest.integrity_verified);
-        assert_eq!(
-            manifest.inventory.record_count,
-            recovery_fixture.len() as u64
-        );
-        let artifact = directory.path().join("published/backup-0001");
-        assert_eq!(
-            inspect_control_sqlite_backup(&artifact, &key)
-                .expect("inspect backup")
-                .inventory,
-            manifest.inventory
-        );
-
-        let restored = directory.path().join("restore/control.sqlite3");
-        let report = restore_control_sqlite_backup(
-            &artifact,
-            &restored,
-            identity,
-            DIGEST_A,
-            120,
-            Duration::from_secs(60),
-            &key,
-        )
-        .expect("restore backup");
-        assert!(report.promotable);
-        assert_eq!(report.inventory, manifest.inventory);
-        let promoted = directory.path().join("promoted/control.sqlite3");
-        let inventory = promote_control_sqlite_restore(&restored, &promoted, identity)
-            .expect("promote restore");
-        assert_eq!(inventory, manifest.inventory);
-        assert!(!restored.exists());
-        assert!(promoted.exists());
-        let recovered = open_sqlite(&promoted, identity);
-        for (domain, item, value) in recovery_fixture {
-            let key = TenantKeyspace::system_key(domain, item).expect("control key");
-            assert_eq!(
-                recovered.get(&key).await.expect("read recovered record"),
-                Some(value.to_vec())
-            );
-        }
-        recovered.shutdown().expect("shutdown recovered database");
-        adapter.shutdown().expect("shutdown live");
-    });
+fn native_source(path: &Path) -> Result<rocksdb::DB, rocksdb::Error> {
+    let mut options = rocksdb::Options::default();
+    options.create_if_missing(true);
+    rocksdb::DB::open(&options, path)
 }
-
-#[test]
-fn backup_authentication_staleness_and_live_overwrite_fail_closed() {
-    let directory = TempDir::new().expect("temporary directory");
-    let live = directory.path().join("live/control.sqlite3");
-    let identity = "mako-control-negative-backup-test";
-    let adapter = open_sqlite(&live, identity);
-    let key = ControlBackupSigningKey::new([8_u8; 32]).expect("key");
-    create_control_sqlite_backup(
-        &live,
-        identity,
-        &directory.path().join("staging"),
-        &directory.path().join("published"),
-        "backup-0001",
-        DIGEST_A,
-        100,
-        NonZeroU32::new(3).expect("non-zero"),
-        &key,
-    )
-    .expect("backup");
-    let artifact = directory.path().join("published/backup-0001");
-    let wrong_key = ControlBackupSigningKey::new([9_u8; 32]).expect("wrong key");
-    let error = inspect_control_sqlite_backup(&artifact, &wrong_key).expect_err("wrong key");
-    assert_eq!(error.kind, StorageErrorKind::Corruption);
-
-    let error = restore_control_sqlite_backup(
-        &artifact,
-        &directory.path().join("restore/wrong-identity.sqlite3"),
-        "another-control-authority",
-        DIGEST_A,
-        120,
-        Duration::from_secs(60),
-        &key,
-    )
-    .expect_err("wrong identity");
-    assert_eq!(error.kind, StorageErrorKind::Conflict);
-    let error = restore_control_sqlite_backup(
-        &artifact,
-        &directory.path().join("restore/wrong-release.sqlite3"),
-        identity,
-        DIGEST_B,
-        120,
-        Duration::from_secs(60),
-        &key,
-    )
-    .expect_err("wrong release");
-    assert_eq!(error.kind, StorageErrorKind::Conflict);
-
-    let stale_target = directory.path().join("restore/stale.sqlite3");
-    let error = restore_control_sqlite_backup(
-        &artifact,
-        &stale_target,
-        identity,
-        DIGEST_A,
-        1_000,
-        Duration::from_secs(60),
-        &key,
-    )
-    .expect_err("stale backup");
-    assert_eq!(error.kind, StorageErrorKind::Unavailable);
-
-    let restored = directory.path().join("restore/good.sqlite3");
-    restore_control_sqlite_backup(
-        &artifact,
-        &restored,
-        identity,
-        DIGEST_A,
-        120,
-        Duration::from_secs(60),
-        &key,
-    )
-    .expect("restore");
-    let existing_live = directory.path().join("existing/control.sqlite3");
-    std::fs::create_dir_all(existing_live.parent().expect("parent")).expect("parent");
-    std::fs::write(&existing_live, b"do-not-overwrite").expect("existing live");
-    let error = promote_control_sqlite_restore(&restored, &existing_live, identity)
-        .expect_err("live overwrite");
-    assert_eq!(error.kind, StorageErrorKind::Conflict);
-    assert_eq!(
-        std::fs::read(&existing_live).expect("existing live"),
-        b"do-not-overwrite"
-    );
-    let error = promote_control_sqlite_restore(&restored, &existing_live, identity)
-        .expect_err("repeated promotion remains refused");
-    assert_eq!(error.kind, StorageErrorKind::Conflict);
-
-    let incomplete = directory.path().join("published/incomplete");
-    std::fs::create_dir_all(&incomplete).expect("incomplete artifact");
-    let error = inspect_control_sqlite_backup(&incomplete, &key).expect_err("missing manifest");
-    assert_eq!(error.kind, StorageErrorKind::Corruption);
-
-    let corrupt_artifact = directory.path().join("published/corrupt");
-    copy_directory(&artifact, &corrupt_artifact);
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(corrupt_artifact.join("control.sqlite3"))
-        .expect("open backup database")
-        .write_all(b"corruption")
-        .expect("corrupt backup database");
-    let error = inspect_control_sqlite_backup(&corrupt_artifact, &key)
-        .expect_err("corrupt backup database");
-    assert_eq!(error.kind, StorageErrorKind::Corruption);
-
-    let interrupted_target = directory.path().join("restore/interrupted.sqlite3");
-    let interrupted_staging = interrupted_target
-        .parent()
-        .expect("restore parent")
-        .join(".interrupted.sqlite3.restore.incomplete");
-    std::fs::write(&interrupted_staging, b"partial restore").expect("interrupted restore");
-    let error = restore_control_sqlite_backup(
-        &artifact,
-        &interrupted_target,
-        identity,
-        DIGEST_A,
-        120,
-        Duration::from_secs(60),
-        &key,
-    )
-    .expect_err("interrupted restore staging");
-    assert_eq!(error.kind, StorageErrorKind::Conflict);
-    adapter.shutdown().expect("shutdown");
-}
-
-fn copy_directory(source: &Path, target: &Path) {
-    std::fs::create_dir_all(target).expect("copy target");
-    for entry in std::fs::read_dir(source).expect("list source") {
-        let entry = entry.expect("source entry");
-        std::fs::copy(entry.path(), target.join(entry.file_name())).expect("copy artifact file");
+fn native_write(db: &rocksdb::DB, batch: WriteBatch) -> Result<(), rocksdb::Error> {
+    let mut native = rocksdb::WriteBatch::default();
+    for operation in batch.operations() {
+        match operation {
+            WriteOperation::Put { key, value } => native.put(key, value),
+            WriteOperation::Delete { key } => native.delete(key),
+        }
     }
-}
-
-fn open_sqlite(path: &Path, identity: &str) -> SqliteAdapter {
-    let mut config = SqliteConfig::new(path, identity);
-    config.disk_warning_free_bytes = 2;
-    config.disk_critical_free_bytes = 1;
-    SqliteAdapter::open(config).expect("open SQLite")
+    let mut options = rocksdb::WriteOptions::default();
+    options.set_sync(true);
+    db.write_opt(native, &options)
 }

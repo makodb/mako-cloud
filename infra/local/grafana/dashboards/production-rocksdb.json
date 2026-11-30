@@ -63,24 +63,6 @@
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
-      "id": 6,
-      "targets": [{ "expr": "mako_storage_backup_age_seconds", "refId": "A" }],
-      "title": "Verified backup age",
-      "type": "timeseries"
-    },
-    {
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "fieldConfig": { "defaults": {}, "overrides": [] },
-      "gridPos": { "h": 8, "w": 4, "x": 16, "y": 8 },
-      "id": 7,
-      "targets": [{ "expr": "mako_storage_restore_verification_success", "refId": "A" }],
-      "title": "Restore verification",
-      "type": "stat"
-    },
-    {
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
-      "gridPos": { "h": 8, "w": 4, "x": 20, "y": 8 },
       "id": 8,
       "targets": [{ "expr": "mako_storage_recovery_duration_seconds", "refId": "A" }],
       "title": "Recovery duration",
@@ -94,5 +76,5 @@
   "time": { "from": "now-6h", "to": "now" },
   "title": "Mako Production RocksDB",
   "uid": "mako-production-rocksdb",
-  "version": 1
+  "version": 2
 }

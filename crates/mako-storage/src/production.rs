@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     fs::{self, OpenOptions},
     io::Write,
     num::NonZeroUsize,
@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub const MARKER_VERSION: u32 = 1;
-pub const DATABASE_FORMAT_VERSION: u32 = 1;
+pub const DATABASE_FORMAT_VERSION: u32 = 2;
 pub const MARKER_FILE_NAME: &str = "mako-volume.json";
 const MARKER_TEMP_FILE_NAME: &str = ".mako-volume.json.tmp";
 
@@ -143,6 +143,17 @@ impl ProductionRocksDb {
             ));
         }
 
+        if fs::metadata(&config.database_path)
+            .map_err(|_| safe_io("production_open", false, "volume metadata is unavailable"))?
+            .permissions()
+            .readonly()
+        {
+            return Err(safe_io(
+                "production_open",
+                false,
+                "volume is configured read-only",
+            ));
+        }
         let available_bytes = fs2::available_space(&config.database_path)
             .map_err(|_| safe_io("capacity_check", true, "filesystem capacity is unavailable"))?;
         let total_bytes = fs2::total_space(&config.database_path)
@@ -156,8 +167,46 @@ impl ProductionRocksDb {
             ));
         }
 
+        // The volume owns both directories. Never put durable recovery state
+        // next to the mount, and never recreate it for an active database.
+        let volume_root = fs::canonicalize(&config.database_path)
+            .map_err(|_| safe_io("production_open", false, "volume cannot be resolved"))?;
+        // Mako publishes data as a relative symlink to a generation inside
+        // data.mako. Permit that link, but reject any escape from the volume.
+        for name in ["data", "data.mako"] {
+            let path = config.database_path.join(name);
+            if path.symlink_metadata().is_ok() {
+                let resolved = fs::canonicalize(path).map_err(|_| {
+                    safe_io(
+                        "production_open",
+                        false,
+                        "engine directory cannot be resolved",
+                    )
+                })?;
+                if !resolved.starts_with(&volume_root) {
+                    return Err(StorageError::invalid(
+                        "production_open",
+                        "engine directory escapes its volume",
+                    ));
+                }
+            }
+        }
+        if marker.state == VolumeState::Active
+            && (!config.database_path.join("data/CURRENT").is_file()
+                || !config
+                    .database_path
+                    .join("data.mako/node/log/FORMAT")
+                    .is_file())
+        {
+            return Err(StorageError::new(
+                StorageErrorKind::Unavailable,
+                "production_open",
+                false,
+                "active volume is missing its RocksDB image or Mako transaction log",
+            ));
+        }
         let started = Instant::now();
-        let mut rocks_config = RocksDbConfig::new(&config.database_path);
+        let mut rocks_config = RocksDbConfig::new(config.database_path.join("data"));
         rocks_config.create_if_missing = marker.state == VolumeState::Provisioned;
         rocks_config.minimum_durability = Durability::Sync;
         rocks_config.maximum_batch_operations = config.maximum_batch_operations;
@@ -256,7 +305,8 @@ pub(crate) async fn recover_all_sequencers(
                 "tenant key prefix is invalid",
             )
         })?;
-        let acknowledged_high_water = recover_tenant_sequencer(adapter, &keyspace).await?;
+        let acknowledged_high_water =
+            recover_tenant_sequencer(adapter, &keyspace, adapter.recovery_scan_limit()).await?;
         report.tenants.push(TenantRecoveryEvidence {
             project,
             environment,
@@ -312,8 +362,9 @@ fn corrupt_tenant_prefix() -> StorageError {
 }
 
 async fn recover_tenant_sequencer(
-    adapter: &RocksDbAdapter,
+    adapter: &dyn KvAdapter,
     keyspace: &TenantKeyspace,
+    page_limit: NonZeroUsize,
 ) -> StorageResult<u64> {
     let lease_key = keyspace.sequencer_key(SequencerKeyKind::Lease);
     let high_water_key = keyspace.sequencer_key(SequencerKeyKind::HighWater);
@@ -338,42 +389,8 @@ async fn recover_tenant_sequencer(
                 "acknowledged high water exceeds allocated positions",
             ));
         }
-        for position in 1..=current {
-            let committed = adapter
-                .get(&keyspace.sequencer_position_key(SequencerKeyKind::Committed, position))
-                .await?
-                .is_some();
-            let aborted = adapter
-                .get(&keyspace.sequencer_position_key(SequencerKeyKind::Aborted, position))
-                .await?
-                .is_some();
-            if !matches!((committed, aborted), (true, false) | (false, true)) {
-                return Err(corrupt_recovery(
-                    "acknowledged sequencer position lacks one terminal state",
-                ));
-            }
-        }
-        let mut advanced = current;
-        while advanced < highest_allocated {
-            let candidate = advanced + 1;
-            let committed = adapter
-                .get(&keyspace.sequencer_position_key(SequencerKeyKind::Committed, candidate))
-                .await?
-                .is_some();
-            let aborted = adapter
-                .get(&keyspace.sequencer_position_key(SequencerKeyKind::Aborted, candidate))
-                .await?
-                .is_some();
-            match (committed, aborted) {
-                (true, false) | (false, true) => advanced = candidate,
-                (false, false) => break,
-                (true, true) => {
-                    return Err(corrupt_recovery(
-                        "sequencer position has conflicting terminal states",
-                    ));
-                }
-            }
-        }
+        let advanced =
+            terminal_prefix(adapter, keyspace, highest_allocated, current, page_limit).await?;
         if advanced == current {
             return Ok(current);
         }
@@ -399,6 +416,103 @@ async fn recover_tenant_sequencer(
         {
             return Ok(advanced);
         }
+    }
+}
+
+async fn terminal_prefix(
+    adapter: &dyn KvAdapter,
+    keyspace: &TenantKeyspace,
+    highest_allocated: u64,
+    current: u64,
+    page_limit: NonZeroUsize,
+) -> StorageResult<u64> {
+    let next_unallocated = highest_allocated
+        .checked_add(1)
+        .ok_or_else(|| corrupt_recovery("sequencer lease overflows"))?;
+    let mut committed =
+        TerminalCursor::new(keyspace, SequencerKeyKind::Committed, next_unallocated);
+    let mut aborted = TerminalCursor::new(keyspace, SequencerKeyKind::Aborted, next_unallocated);
+    let mut advanced = 0;
+    while advanced < highest_allocated {
+        let position = advanced + 1;
+        let commit = committed.peek(adapter, page_limit).await? == Some(position);
+        let abort = aborted.peek(adapter, page_limit).await? == Some(position);
+        match (commit, abort) {
+            (true, true) => {
+                return Err(corrupt_recovery(
+                    "sequencer position has conflicting terminal states",
+                ));
+            }
+            (false, false) if position <= current => {
+                return Err(corrupt_recovery(
+                    "acknowledged sequencer position lacks one terminal state",
+                ));
+            }
+            (false, false) => break,
+            (true, false) => {
+                committed.positions.pop_front();
+            }
+            (false, true) => {
+                aborted.positions.pop_front();
+            }
+        }
+        advanced = position;
+    }
+    Ok(advanced)
+}
+
+// Merge two bounded ordered streams. Startup still proves every acknowledged
+// position has exactly one terminal record, without two RPC reads per position.
+struct TerminalCursor {
+    prefix: Vec<u8>,
+    next: u64,
+    end: u64,
+    positions: VecDeque<u64>,
+}
+impl TerminalCursor {
+    fn new(space: &TenantKeyspace, kind: SequencerKeyKind, end: u64) -> Self {
+        Self {
+            prefix: space.sequencer_key(kind),
+            next: 1,
+            end,
+            positions: VecDeque::new(),
+        }
+    }
+    fn key(&self, position: u64) -> Vec<u8> {
+        let mut key = self.prefix.clone();
+        key.extend_from_slice(&position.to_be_bytes());
+        key
+    }
+    async fn peek(
+        &mut self,
+        adapter: &dyn KvAdapter,
+        limit: NonZeroUsize,
+    ) -> StorageResult<Option<u64>> {
+        if self.positions.is_empty() && self.next < self.end {
+            let rows = adapter
+                .scan(ScanRequest::new(
+                    KeyRange::new(self.key(self.next), self.key(self.end))?,
+                    ScanDirection::Forward,
+                    limit,
+                ))
+                .await?;
+            if rows.is_empty() {
+                self.next = self.end;
+            }
+            for row in rows {
+                let suffix = row
+                    .key
+                    .strip_prefix(self.prefix.as_slice())
+                    .ok_or_else(|| corrupt_recovery("invalid terminal key"))?;
+                let position = decode_u64(suffix, "terminal position")?;
+                if position < self.next || position >= self.end {
+                    return Err(corrupt_recovery("terminal positions are not ordered"));
+                }
+                self.positions.push_back(position);
+                self.next = position + 1;
+            }
+        }
+        Ok(self.positions.front().copied())
     }
 }
 
@@ -505,18 +619,6 @@ pub fn fence_production_volume(
         expected_identity,
         &[VolumeState::Provisioned, VolumeState::Active],
         VolumeState::Fenced,
-    )
-}
-
-pub fn promote_restored_volume(
-    database_path: &Path,
-    expected_identity: &ProductionVolumeIdentity,
-) -> StorageResult<VolumeMarker> {
-    transition_volume_state(
-        database_path,
-        expected_identity,
-        &[VolumeState::Promotable],
-        VolumeState::Active,
     )
 }
 
@@ -682,15 +784,19 @@ mod tests {
     struct CountingAdapter {
         inner: MemoryAdapter,
         scanned: AtomicUsize,
+        gets: AtomicUsize,
+        scan_calls: AtomicUsize,
     }
 
     #[async_trait]
     impl KvAdapter for CountingAdapter {
         async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+            self.gets.fetch_add(1, Ordering::Relaxed);
             self.inner.get(key).await
         }
 
         async fn scan(&self, request: ScanRequest) -> StorageResult<Vec<KeyValue>> {
+            self.scan_calls.fetch_add(1, Ordering::Relaxed);
             let entries = self.inner.scan(request).await?;
             self.scanned.fetch_add(entries.len(), Ordering::Relaxed);
             Ok(entries)
@@ -751,7 +857,107 @@ mod tests {
         CountingAdapter {
             inner,
             scanned: AtomicUsize::new(0),
+            gets: AtomicUsize::new(0),
+            scan_calls: AtomicUsize::new(0),
         }
+    }
+
+    #[test]
+    fn sequencer_recovery_checks_all_terminal_combinations() {
+        block_on(async {
+            let space = TenantKeyspace::new("recovery", "test").unwrap();
+            for encoding in 0..64u32 {
+                for current in 0..=3u64 {
+                    let adapter = MemoryAdapter::new();
+                    let mut batch = WriteBatch::new();
+                    batch.put(
+                        space.sequencer_key(SequencerKeyKind::Lease),
+                        4u64.to_be_bytes(),
+                    );
+                    batch.put(
+                        space.sequencer_key(SequencerKeyKind::HighWater),
+                        current.to_be_bytes(),
+                    );
+                    let mut states = [0; 3];
+                    for (i, state) in states.iter_mut().enumerate() {
+                        *state = (encoding >> (2 * i)) & 3;
+                        for (mask, kind) in [
+                            (1, SequencerKeyKind::Committed),
+                            (2, SequencerKeyKind::Aborted),
+                        ] {
+                            if *state & mask != 0 {
+                                batch.put(space.sequencer_position_key(kind, i as u64 + 1), b"v1");
+                            }
+                        }
+                    }
+                    adapter.write(batch, Durability::Memory).await.unwrap();
+                    let mut expected = Ok(current);
+                    for position in 1..=current {
+                        if !matches!(states[position as usize - 1], 1 | 2) {
+                            expected = Err(());
+                        }
+                    }
+                    if expected.is_ok() {
+                        for position in current + 1..=3 {
+                            match states[position as usize - 1] {
+                                0 => break,
+                                3 => {
+                                    expected = Err(());
+                                    break;
+                                }
+                                _ => expected = Ok(position),
+                            }
+                        }
+                    }
+                    let actual = terminal_prefix(&adapter, &space, 3, current, NonZeroUsize::MIN)
+                        .await
+                        .map_err(|_| ());
+                    assert_eq!(actual, expected, "states={states:?} current={current}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn sequencer_recovery_uses_pages_and_constant_point_reads() {
+        let space = TenantKeyspace::new("recovery", "large").unwrap();
+        let adapter = store((1..=10_000).map(|i| {
+            space.sequencer_position_key(
+                if i % 2 == 0 {
+                    SequencerKeyKind::Committed
+                } else {
+                    SequencerKeyKind::Aborted
+                },
+                i,
+            )
+        }));
+        block_on(async {
+            let mut batch = WriteBatch::new();
+            batch.put(
+                space.sequencer_key(SequencerKeyKind::Lease),
+                10_001u64.to_be_bytes(),
+            );
+            batch.put(
+                space.sequencer_key(SequencerKeyKind::HighWater),
+                9_500u64.to_be_bytes(),
+            );
+            adapter.write(batch, Durability::Memory).await.unwrap();
+            assert_eq!(
+                terminal_prefix(
+                    &adapter,
+                    &space,
+                    10_000,
+                    9_500,
+                    NonZeroUsize::new(256).unwrap()
+                )
+                .await
+                .unwrap(),
+                10_000
+            );
+            assert_eq!(adapter.scanned.load(Ordering::Relaxed), 10_000);
+            assert_eq!(adapter.gets.load(Ordering::Relaxed), 0);
+            assert!(adapter.scan_calls.load(Ordering::Relaxed) <= 42);
+        });
     }
 
     fn tenant(project: &[u8], environment: &[u8]) -> TenantKeyspace {

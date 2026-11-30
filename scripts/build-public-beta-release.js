@@ -49,7 +49,7 @@ const identity = {
   schemaVersion: 1,
   storageCompatibility: {
     controlSqlite: [1],
-    tenantRocksDb: [1],
+    tenantRocksDb: [2],
   },
   planHash: plan.planHash,
   source,
@@ -111,13 +111,29 @@ async function collectSourceFiles() {
     else if (stat.isDirectory()) await walkSource(absolute, files);
     else throw new Error(`source input is not a regular file or directory: ${sourceRoot}`);
   }
-  return files.sort();
+  // Cargo.lock alone cannot identify local path dependency contents. Include
+  // the exact sibling-engine packages that this Cargo graph compiles.
+  const { stdout } = await execFileAsync("cargo", ["metadata", "--locked", "--format-version=1"], {
+    cwd: repositoryRoot,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  const engineRoot = resolve(repositoryRoot, "../mako");
+  for (const pkg of JSON.parse(stdout).packages) {
+    if (pkg.source !== null) continue;
+    const directory = dirname(pkg.manifest_path);
+    if (directory === repositoryRoot || directory.startsWith(`${repositoryRoot}${sep}`)) continue;
+    if (!directory.startsWith(`${engineRoot}${sep}`))
+      throw new Error(`unrecorded path dependency: ${pkg.name}`);
+    await walkSource(directory, files);
+  }
+  return [...new Set(files)].sort();
 }
 
 async function walkSource(directory, files) {
   const entries = await readdir(directory, { withFileTypes: true });
   entries.sort((left, right) => left.name.localeCompare(right.name));
   for (const entry of entries) {
+    if (entry.name === ".git") continue;
     const absolute = join(directory, entry.name);
     const repositoryPath = toRepositoryPath(absolute);
     if (entry.isDirectory()) {
@@ -138,6 +154,10 @@ function isGeneratedDirectory(name) {
     "node_modules",
     "playwright-report",
     "target",
+    "target-docker",
+    "target-mako",
+    "build",
+    "build_docker",
     "test-results",
     "web-dist",
   ]).has(name);
@@ -150,7 +170,7 @@ async function collectArtifacts() {
   // contain the sources it claimed to, and a stale console bundle would
   // ship a UI calling routes the services no longer serve.
   for (const [command, args] of [
-    ["cargo", ["build", "--release", "--workspace", "--bins"]],
+    ["cargo", ["build", "--locked", "--release", "--workspace", "--bins"]],
     ["npm", ["run", "build", "--workspace", "@mako-cloud/console"]],
   ]) {
     await new Promise((resolvePromise, rejectPromise) => {
@@ -180,7 +200,10 @@ async function collectArtifacts() {
     "mako-storage-ops",
     "mako-control-storage-ops",
   ]) {
-    const sourcePath = `target/release/${binary}`;
+    const targetDirectory = process.env.CARGO_TARGET_DIR ?? "target";
+    const sourcePath = toRepositoryPath(
+      resolve(repositoryRoot, targetDirectory, "release", binary),
+    );
     const stat = await requireRegularFile(sourcePath);
     if ((stat.mode & 0o111) === 0)
       throw new Error(`candidate binary is not executable: ${sourcePath}`);
@@ -383,6 +406,7 @@ async function validateStagedCandidate(directory, releaseManifest) {
 function releaseIdentity(manifestValue) {
   return {
     schemaVersion: manifestValue.schemaVersion,
+    storageCompatibility: manifestValue.storageCompatibility,
     planHash: manifestValue.planHash,
     source: manifestValue.source,
     runtime: manifestValue.runtime,

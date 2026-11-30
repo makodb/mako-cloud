@@ -106,15 +106,15 @@ Every state-changing operator workflow SHALL require explicit confirmation, a re
 - **THEN** the system returns the original outcome without performing the mutation twice
 
 ### Requirement: Backup and recovery control
-The system SHALL list backup inventory, age, integrity or remote-verification evidence, restore-drill history, recovery-objective status, and in-progress recovery jobs by protected service and volume. Recovery actions MUST require a verified backup, a selected target, an impact preview, step-up authorization, progress reporting, and post-restore verification before promotion.
+Physical database backup/restore SHALL be retired for RocksDB and SQLite. Operator recovery creation and promotion SHALL remain disabled regardless of legacy environment flags. Historical evidence MAY be inspected but MUST NOT be presented as a current recovery guarantee. Intact-volume log recovery and service restart remain supported.
 
 #### Scenario: Operator starts a restore workflow
-- **WHEN** an entitled and stepped-up operator selects a verified backup and confirms the target and impact
-- **THEN** the system creates an auditable recovery job, exposes its progress, and prevents promotion until verification succeeds
+- **WHEN** an entitled operator attempts physical restore creation or promotion
+- **THEN** the system rejects the retired workflow without executing a storage operation
 
 #### Scenario: Selected backup is not verified
-- **WHEN** an operator attempts to restore from a backup without valid integrity evidence
-- **THEN** the system refuses to start the restore and identifies the missing verification requirement
+- **WHEN** an operator selects historical backup evidence
+- **THEN** inspection grants no authority to restore or promote it
 
 ### Requirement: RxDB synchronization operations
 The system SHALL report global and tenant-scoped RxDB synchronization health including connected live streams, pull and push outcomes, replication lag, conflicts, policy denials, checkpoint expiration, and forced resynchronization. The view MUST use bounded metadata and MUST NOT expose document bodies, selectors, or unbounded client identifiers.

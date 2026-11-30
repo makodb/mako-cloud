@@ -166,7 +166,7 @@ Every service exposes `/readyz`; the control plane additionally serves `/metrics
 | `mako-config` | Typed, layered service configuration with safe, field-addressed startup diagnostics |
 | `mako-service-runtime` | The bounded, fail-closed HTTP transport shared by every service ([below](#no-async-runtime-the-service-transport)) |
 | `mako-internal-rpc` | Authenticated, versioned, loopback-only service-to-service protocol with replay guards and an encrypted response journal ([below](#internal-rpc)) |
-| `mako-storage` | The semantic ordered key-value boundary (`KvAdapter`, `KvSnapshot`), the deterministic `MemoryAdapter`, the RocksDB and SQLite adapters, readiness, backup/restore, and the `mako-storage-ops` / `mako-control-storage-ops` binaries |
+| `mako-storage` | The semantic ordered key-value boundary (`KvAdapter`, `KvSnapshot`), the deterministic `MemoryAdapter`, the RocksDB and SQLite adapters, readiness and the `mako-storage-ops` / `mako-control-storage-ops` binaries |
 | `mako-documents` | Versioned JSON document, schema, index, change-log, sequencer, and query engine |
 | `mako-policy` | Deterministic document-policy compilation and evaluation |
 | `mako-identity` | Application-user identity, Argon2id passwords, sessions, refresh families, signing keys, project credentials, administration |
@@ -304,7 +304,7 @@ Protocol v1's `outboundNetwork` allowlist variant carries `hosts` and nothing el
 Two engines, deliberately:
 
 - **Control plane → server-side SQLite** (WAL, full synchronous durability, one process holding an external lock). It owns developer credentials and lifecycle, wait list, operator entitlements and sessions, teams, projects, provisioning, control audit, idempotency, mail outbox, function metadata, and every control-plane worker's records.
-- **Data plane, edge gateway, telemetry → local RocksDB `OptimisticTransactionDB`**, one process per database directory. The data plane's owns application users, tenant credentials and signing keys, documents, policies, indexes, RxDB sync state, buckets and object metadata, and mail intents.
+- **Data plane, edge gateway, telemetry → embedded Mako `OptimisticTransactionDB` with RocksDB persistence**, one process per database directory. The data plane's owns application users, tenant credentials and signing keys, documents, policies, indexes, RxDB sync state, buckets and object metadata, and mail intents.
 
 Both sit behind `mako-storage`'s `KvAdapter`/`KvSnapshot` boundary over an opaque byte key/value encoding, with a deterministic `MemoryAdapter` for tests. There is intentionally **no backend selector, remote connector, or storage credential in configuration** — a new production backend requires a new change, not a config flag. The 2026-08-06 audit found one dormant vendor-facing surface (`crates/mako-storage/src/distributed.rs`) that nothing called; it was removed rather than kept as an unsupported choice. Production startup constructs the RocksDB or SQLite implementation directly.
 
@@ -312,11 +312,13 @@ Engine separation prevents a tenant RocksDB outage from becoming the control aut
 
 ### The adapter contract
 
-The document engine requires point reads, lexicographically ordered bounded scans, stable snapshots, atomic batches, atomic conditional writes, and durable restart behavior. `KvAdapter` exposes exactly those (`get`, `scan` with `KeyRange`/`ScanDirection`/bounded items, `snapshot`, `write` of a `WriteBatch`, `compare_and_write` with `KeyCondition`s), plus `health` and capability reporting; `Durability` names the strongest acknowledgement the adapter makes. Batch and scan sizes are bounded by configuration (`maximum_batch_operations`, `maximum_scan_items`); transactions have a lock timeout and an expiration.
+The document engine requires point reads, lexicographically ordered bounded scans, retained-version read views, atomic batches, atomic conditional writes, and durable restart behavior. `KvAdapter` exposes exactly those (`get`, `scan` with `KeyRange`/`ScanDirection`/bounded items, `snapshot`, `write` of a `WriteBatch`, `compare_and_write` with `KeyCondition`s), plus `health` and capability reporting; `Durability` names the strongest acknowledgement the adapter makes. Batch and scan sizes are bounded by configuration. Mako accepts up to 10,000 operations and 32 MiB of key/value bytes per batch, with 1 MiB keys and 16 MiB values; encoded prepare overhead can reduce the usable byte budget. Raw iterators page through larger ranges without a total row/byte cap. Standalone point reads use fresh HLC views without write certification. Writes retry definite OCC aborts, bounded by 64 retries and `transaction_lock_timeout`. Unknown commits are resolved by their original identity and never blindly replayed. The legacy expiration field remains a validated configuration compatibility field.
 
-Optimistic transactions use snapshot-based `get_for_update` conflict detection and pass the shared atomic conditional-race suite. The optimistic binding was selected because its safe native checkpoint API captures the live synchronous database; the pessimistic wrapper does not expose it.
+Conditional writes use Mako OCC+2PC. Every condition read and staged effect belongs to one certified transaction. Definite aborts may retry; an uncertain commit is resolved using its saved transaction ID. An unresolved outcome is nonretryable and prevents new writes. No transactional snapshot flag is used.
 
-The shared conformance suite (`crates/mako-storage/tests/adapter_conformance.rs`) runs every adapter — memory, RocksDB, SQLite — through the same semantics, including conditional races and stable snapshots. `sqlite_differential.rs` checks SQLite against the memory adapter operation by operation.
+Read-only `snapshot()` views retain old versions under an HLC boundary. Later updates/deletes with newer timestamps are excluded, but a late publication below the boundary may appear on a later read. Mako advertises `RetainedSnapshots`, not `StableSnapshots`; callers cannot assume an atomic cross-key snapshot. Memory and SQLite still provide the stronger capability. Historical reads are read-only.
+
+The shared conformance suite (`crates/mako-storage/tests/adapter_conformance.rs`) runs every adapter — memory, RocksDB, SQLite — through the same semantics, including conditional races and retained-version reads. `sqlite_differential.rs` checks SQLite against the memory adapter operation by operation.
 
 ### The readiness contract
 
@@ -334,6 +336,17 @@ The SQLite adapter maps the model to `BEGIN IMMEDIATE`, guarded reads, mutations
 
 ### Production RocksDB
 
+Cloud's workspace depends on `../mako/crates/mako-rocksdb`. Check out the matching Mako revision beside `mako-cloud`, with its Lion submodule initialized, and build with the pinned Rust toolchain. The production adapter uses the Mako facade; native `rocksdb` remains only for offline migration and native-format test tooling. Both use rocksdb 0.25.0 to share one native library.
+
+Run `scripts/run-mako-compatibility.sh` inside the build container with both
+checkouts mounted as siblings. The [development qualification](evidence/mako-engine-compatibility.json)
+records the storage/domain/service, CLI/browser, proof and validator results.
+The release builder hashes the local engine packages as well as Cloud sources
+and uses Cargo's selected target directory. Weekly performance and soak checks
+remain separate; this report grants no production release eligibility.
+
+Volume format 2 stores the native database at `VOLUME/data` and the Mako log/recovery state at `VOLUME/data.mako`. Both must live on the persistent volume. An active marker requires both to exist. Format-1 volumes are rejected rather than recreated. An existing native database can be opened through the low-level adapter, but moving a production format-1 volume into this layout requires a stopped-owner offline transition and explicit marker review. Do not merely change an active marker version. Old binaries cannot open the new format.
+
 Each stateful service database is opened by exactly one process from one explicitly provisioned persistent volume (`ProductionRocksDb::open` with a `ProductionVolumeIdentity` naming the service and database id). Startup verifies ownership and format markers, the exclusive lock, capacity reserve (warning and critical free-byte thresholds), synchronous durability, engine health, the semantic contract, and the acknowledged high water; it never creates a database on a failed open or initializes a fallback. Stateless gateways may scale; a RocksDB owner may not be replicated or share its directory.
 
 The **sequencer** allocates commit positions; a position that is neither committed nor aborted is a *gap* that holds committed high water back (readers, pulls, and live streams see only proven high water). Lease expiry classifies a gap from durable transaction evidence — abort only when the mutation transaction is proven absent, commit only when every atomic artifact is present. `production_crash.rs` and the soak suite exercise this recovery.
@@ -344,9 +357,9 @@ The adapter preserves the opaque byte-key/value encoding in `mako_kv(key BLOB PR
 
 Production startup requires an **existing** database — a blank fallback is never created — and refuses an unexpected application identity, a missing or mismatched deployment identity, an older or newer schema, symlinked or unsafe paths, an integrity failure, critical capacity pressure, or an incomplete migration. Live, lock, migration, backup staging, backup publish, restore, and reserve paths are mutually non-overlapping and reject symlink components.
 
-**Migration** is offline from a stopped, fenced RocksDB checkpoint: `mako-control-storage-ops migrate` inventories the entire keyspace in byte order using framed key/value lengths and BLAKE3, copies into a temporary SQLite database, verifies the same count, checksum, and prefix inventory plus SQLite integrity, synchronizes, and atomically publishes. The protected receipt binds source checkpoint, release, configuration, identities, formats, counts, checksums, and timestamps. An existing live target, an unfenced or empty source, an incomplete target, or a mismatched result is refused. Once SQLite has accepted a production write, release selection accepts only binaries that declare support for its format ([release operations](#release-operations-on-the-vm)).
+**Migration** is offline from a stopped, fenced native RocksDB directory. The legacy CLI calls this input a checkpoint, but does not create or require a checkpoint export: `mako-control-storage-ops migrate` inventories the entire keyspace in byte order using framed key/value lengths and BLAKE3, copies into a temporary SQLite database, verifies the same count, checksum, and prefix inventory plus SQLite integrity, synchronizes, and atomically publishes. The protected receipt binds source directory, release, configuration, identities, formats, counts, checksums, and timestamps. An existing live target, an unfenced or empty source, an incomplete target, or a mismatched result is refused. Once SQLite has accepted a production write, release selection accepts only binaries that declare support for its format ([release operations](#release-operations-on-the-vm)).
 
-**Backup** uses the online backup API into an offline database, verifies identity, schema, integrity, inventory, high water, and SHA-256, authenticates the manifest, publishes atomically, copies off the VM, and verifies again. **Restore** requires a nonexistent offline target, matching identity and release, permitted age, a valid manifest, digest, inventory, and high water, and explicit no-overwrite promotion ([procedures](#control-plane-sqlite-operations)).
+SQLite physical backup and restore are retired along with RocksDB backup and restore. SQLite continues to use WAL recovery and internal WAL checkpointing for normal operation.
 
 ### Retention and compaction
 
@@ -356,7 +369,7 @@ Invariants: audit and log id digest guards remain after detail expires, so an ol
 
 ### Where this is tested
 
-`crates/mako-storage/tests/`: `adapter_conformance.rs`, `fault_injection.rs`, `key_codec_properties.rs` (Proptest, 1 792 cases per run), `production_startup.rs`, `production_backup_restore.rs`, `production_crash.rs`, `sqlite_adapter.rs`, `sqlite_differential.rs`, `control_sqlite_recovery.rs`, `ops_cli.rs`. The soak and production qualifications ([Release engineering](#storage-soak-qualification)) run these for 25 consecutive cycles.
+`crates/mako-storage/tests/`: `adapter_conformance.rs`, `fault_injection.rs`, `key_codec_properties.rs` (Proptest, 1 792 cases per run), `production_startup.rs`, `production_crash.rs`, `sqlite_adapter.rs`, `sqlite_differential.rs`, `control_sqlite_recovery.rs`, `ops_cli.rs`. The soak and production qualifications ([Release engineering](#storage-soak-qualification)) run these for 25 consecutive cycles.
 
 ---
 
@@ -637,7 +650,7 @@ These are evidence-producing suites run before a release, not part of the normal
 | `npm run test:tenant-boundaries` | Property-tested key encoding and every tenant boundary (≥ 3 968 generated cases) |
 | `MAKO_RUN_EDGE_RUNTIME_TESTS=1 npm run test:edge-security` | The real pinned image: isolation, secrets, limits, egress, compatibility, supply chain |
 | `npm run test:storage-soak` | 25 complete storage and document cycles on the storage class under test (`MAKO_STORAGE_TMPDIR`, `MAKO_STORAGE_SOAK_ITERATIONS`) |
-| `bash scripts/run-production-rocksdb-qualification.sh` | The production topology's durability, recovery, backup, and performance thresholds |
+| `bash scripts/run-production-rocksdb-qualification.sh` | The production topology's durability, intact-volume recovery, and performance thresholds |
 | `npm run test:rollback` | The six rollback drills (`scripts/run-rollback-qualification.sh`) |
 | `npm run benchmark` | The component performance baseline (`scripts/run-performance-benchmarks.sh`) |
 | `npm run test:operator-auth` | Operator password authentication |
@@ -724,7 +737,7 @@ Hosted developer registration adds an untrusted signup/mail boundary and a disti
 
 Cloud and persistent-volume providers are assumed to enforce their documented physical and account isolation. Neither storage engine is trusted merely because it opens: control-plane SQLite must prove private path ownership, exclusive locking, database identity, schema and integrity, capacity, synchronous durability, and the required adapter semantics; tenant RocksDB must prove its ownership and semantic readiness independently. End-user devices, networks, tenant-authored documents, queries, policies, schemas, and function code are untrusted. A valid identity does not imply authorization to another project, environment, document, management action, or function secret.
 
-The control plane is the sole owner of the local SQLite file and its WAL, lock, migration, restore, and backup staging paths. The browser is presentation only: it creates no SQLite, IndexedDB, Dexie, RxDB, or local-storage authority. Availability against provider-wide catastrophe and malicious cloud-provider administrators is outside the MVP guarantee; these remain deployment risks and do not weaken tenant isolation or fail-closed requirements.
+The control plane is the sole owner of the local SQLite file and its WAL, lock and migration paths. The browser is presentation only: it creates no SQLite, IndexedDB, Dexie, RxDB, or local-storage authority. Availability against provider-wide catastrophe and malicious cloud-provider administrators is outside the MVP guarantee; these remain deployment risks and do not weaken tenant isolation or fail-closed requirements.
 
 ### Security invariants
 
@@ -839,7 +852,7 @@ Policy preview uses the selected application user's current trusted claims and a
 
 The operator control center is a metadata-only administrative surface. Global reads use signed, scope-bound cursors and bounded storage scans. `tenant_read` remains a compatibility grant for new read-only views, while incident management, recovery, security administration, and activity export use separate permissions. Missing or stale provider data is visibly `unknown`, `stale`, or `unavailable`; absence is never interpreted as healthy.
 
-High-impact workflows require a password verification no older than five minutes plus an action binding over the action, target, and reviewed resource version. Requests also carry an idempotency key, explicit confirmation, reason, and optional case reference. Recovery creation and promotion have independent feature gates. Promotion requires verified backup evidence and successful post-restore verification; provider and executor interfaces do not accept arbitrary commands or paths. Routine operator routes cannot return customer document bodies. Diagnostic links must use a configured HTTPS origin allowlist and safe identifiers. Activity exports require a distinct permission, preserve their filter digest and integrity checksum, are bounded by the retained projection, and expire after one hour.
+High-impact workflows require a password verification no older than five minutes plus an action binding over the action, target, and reviewed resource version. Requests also carry an idempotency key, explicit confirmation, reason, and optional case reference. Physical recovery creation and promotion are retired and disabled in production. Historical provider records confer no restore authority. Routine operator routes cannot return customer document bodies. Diagnostic links must use a configured HTTPS origin allowlist and safe identifiers. Activity exports require a distinct permission, preserve their filter digest and integrity checksum, are bounded by the retained projection, and expire after one hour.
 
 #### Control SQLite boundary and correlated failures
 
@@ -883,7 +896,7 @@ Password change or recovery advances the shared credential epoch and invalidates
 
 Registration, resend, and recovery-request responses are generic. Password work has bounded concurrency. Global, source-digest, normalized-email-digest, and token-attempt limits have finite retention. Applicant values do not become metric labels or ordinary log fields. The public status response contains only the caller's developer id and `waitlisted`. Verification, recovery, approval, and rejection mail is encrypted at rest in the control-plane outbox; the worker uses authenticated SMTP with verified TLS, deterministic delivery ids, leases, bounded retries, dead letters, and terminal-record retention. Registration fails closed if mail is missing, unready, or the pending outbox reaches its configured bound. A notification failure after an operator decision does not roll the committed lifecycle back.
 
-The account/role authority split is recorded field by field: the shared identity owns `normalized_email`, the password hash, verification, and the credential epoch; the developer role owns `status`, review summary, and the developer epoch; the operator entitlement owns `operator_epoch` and permissions. Password recovery advances the credential epoch and invalidates both kinds of session; developer approval/rejection/disable advances the developer epoch and invalidates only developer sessions; operator replacement/revocation advances the operator epoch only. SQLite backup, restore, and compatible rollback capture every one of those keyspaces, and a RocksDB-only binary is never a rollback target after SQLite writes.
+The account/role authority split is recorded field by field: the shared identity owns `normalized_email`, the password hash, verification, and the credential epoch; the developer role owns `status`, review summary, and the developer epoch; the operator entitlement owns `operator_epoch` and permissions. Password recovery advances the credential epoch and invalidates both kinds of session; developer approval/rejection/disable advances the developer epoch and invalidates only developer sessions; operator replacement/revocation advances the operator epoch only. SQLite intact-volume recovery and compatible rollback preserve every one of those keyspaces, and a RocksDB-only binary is never a rollback target after SQLite writes.
 
 ### Operator identity
 
@@ -891,7 +904,7 @@ The hosted console serves the control center at `/operator` as the canonical ope
 
 Read permissions are `overview_read`, `tenant_read`, `operations_read`, `incident_read`, `backup_read`, `fleet_read`, `security_read`, and `activity_read`; mutation permissions are `incident_manage`, `recovery_manage`, `security_manage`, and `activity_export`, alongside `provisioning_repair`, `quota_override`, `abuse_response`, `support_access`, and `waitlist_review`. The observer role is read-only; responder adds incident management; security-administrator manages operator security; recovery-administrator manages recovery; administrator holds the complete bundle. The last entitlement holding `security_manage` cannot remove that permission. Entitlements are bootstrapped and changed only through the protected loopback plan/apply flow ([operator runbook](#runbook-operator-password-authentication)); break-glass bearer tokens are incident-only, read-only, and fail closed by default.
 
-Guarded workflows carry an operation key, reviewed resource version, reason, optional case reference, confirmation, and an action binding (SHA-256 over the action, target, and reviewed version), so proof for one operation or a stale page cannot authorize another. Recovery creation and promotion are independently disabled by default (`MAKO_OPERATOR_RECOVERY_CREATE_ENABLED`, `MAKO_OPERATOR_RECOVERY_PROMOTE_ENABLED`); recovery jobs accept a verified backup reference and protected logical target, use an explicit state machine, and call only typed executor methods. Activity exports expire after one hour and contain no document bodies or secrets. Projection rebuilds are idempotent and record source count, projected count, and checksum evidence; offline backfill uses `mako-operator-projection` against an explicit snapshot copy.
+Guarded workflows carry an operation key, reviewed resource version, reason, optional case reference, confirmation, and an action binding (SHA-256 over the action, target, and reviewed version), so proof for one operation or a stale page cannot authorize another. Physical recovery creation and promotion are retired. Legacy `MAKO_OPERATOR_RECOVERY_CREATE_ENABLED` and `MAKO_OPERATOR_RECOVERY_PROMOTE_ENABLED` flags cannot enable them. Existing job records remain inspectable. Activity exports expire after one hour and contain no document bodies or secrets. Projection rebuilds are idempotent and record source count, projected count, and checksum evidence; offline backfill uses `mako-operator-projection` against an explicit snapshot copy.
 
 ---
 
@@ -903,7 +916,7 @@ Mako Cloud separates the control plane, data plane, edge-function plane, and tel
 
 This topology has a single storage writer and no automatic failover, active-active writes, shared RocksDB directory, replicated durability, or zero-downtime storage-node replacement. A process restart on an intact volume causes a brief write outage. A lost node or volume causes a write outage until an operator restores and explicitly promotes a verified checkpoint. Never scale a stateful owner above one replica or mount its database claim in two pods.
 
-The recovery objectives are release thresholds, not claims of replication: recovery point — newest eligible verified backup no more than 15 minutes old; same-volume recovery — ready within 5 minutes; replacement-volume restore and explicit promotion — ready within 30 minutes. A restored environment can lose acknowledged writes newer than the selected backup's manifest high water. Qualification reports must record measured RPO and RTO.
+The intact-volume recovery objective is readiness within five minutes, measured for the exact engine and release. Physical backup, replacement-volume restore and promotion are retired. There is no backup RPO guarantee or supported recovery after permanent loss of the owned volume.
 
 ### Prerequisites
 
@@ -923,7 +936,7 @@ The recovery objectives are release thresholds, not claims of replication: recov
 2. Mount the database and backup paths at the absolute paths in typed service configuration. Never select a memory backend or create a database on failed open.
 3. Start exactly one replica. Readiness remains false until the ownership and format markers, exclusive lock, capacity reserve, synchronous durability, engine health, semantic contract, and acknowledged high water are verified. SQLite additionally requires its application/database identity, supported schema, integrity, WAL/capacity limits, and exclusive lock.
 4. Admit traffic only after the service and gateway readiness checks pass.
-5. Take and verify a checkpoint backup before and after a storage-affecting rollout.
+5. Stop and fence the owner before a storage-affecting rollout. Preserve the complete volume and require the candidate to support its recorded format.
 
 Use a graceful termination window long enough to stop admission, drain bounded work, checkpoint SQLite or flush RocksDB, and close the engine. Keep the volume claim when a StatefulSet is deleted or scaled.
 
@@ -939,7 +952,7 @@ Developer-registration releases are installed with registration disabled. Apply 
 
 ### The public beta VM
 
-The current beta target is the single Ubuntu 24.04 VM `124` at `130.245.173.11` on a Proxmox host, with the exact public origin `https://cloud-test.makodb.com`. It uses a service-owned control SQLite path and distinct service-owned tenant RocksDB paths on the VM data disk (`/srv/mako-data`). Authenticated SQLite backups and signed RocksDB checkpoints are copied to a destination outside the VM failure domain every five minutes. This deployment is not a Kubernetes or distributed-KV deployment and does not provide HA.
+The current beta target is the single Ubuntu 24.04 VM `124` at `130.245.173.11` on a Proxmox host, with the exact public origin `https://cloud-test.makodb.com`. It uses a service-owned control SQLite path and distinct service-owned tenant RocksDB paths on the VM data disk (`/srv/mako-data`). Physical database backup and restore are retired for both storage engines. No scheduled recovery points are produced. This deployment is not a Kubernetes or distributed-KV deployment and does not provide HA.
 
 The pieces:
 
@@ -996,7 +1009,7 @@ Use `--dry-run` first. `--accept-matching-marker` makes deployment initializatio
 
 #### Capacity expansion
 
-Alert on the configured warning reserve and stop discretionary writes before the critical reserve. Check pending compaction bytes, delayed write rate, and backup headroom together, and measure each btrfs subvolume separately (`du -x` stops at subvolume boundaries): the backup staging and publish roots are on the same disk as the databases, and a leak there starves the data plane exactly as data growth would. Expand the existing retained claim through the CSI provider; do not replace its path. Confirm the filesystem sees the expansion, the critical alert clears, compaction pressure drains, and a new verified backup completes. Do not delete SST or WAL files manually.
+Alert on the configured warning reserve and stop discretionary writes before the critical reserve. Check pending compaction bytes, delayed write rate, and free space together, and measure each btrfs subvolume separately (`du -x` stops at subvolume boundaries): the backup staging and publish roots are on the same disk as the databases, and a leak there starves the data plane exactly as data growth would. Expand the existing retained claim through the CSI provider; do not replace its path. Confirm the filesystem sees the expansion, the critical alert clears, compaction pressure drains, and readiness passes. Do not delete SST or WAL files manually.
 
 #### Graceful shutdown and same-volume restart
 
@@ -1004,73 +1017,21 @@ Remove the owner from routing and wait for in-flight mutations. Let the service 
 
 #### Checkpoint backup
 
-The deployment supplies at least 32 bytes of signing material in a protected file and encryption/access control for the backup destination. The key is not a command argument and never appears in manifests or diagnostics.
-
-```bash
-mako-storage-ops backup \
-  --database-path=/var/lib/mako/rocksdb \
-  --service=mako-data-plane \
-  --database-id=mako-data-plane-us-east-1 \
-  --backup-id=dp-20260806T120000Z \
-  --staging-root=/var/lib/mako-backup-staging \
-  --destination=/var/lib/mako-backups/data-plane \
-  --retention=14 \
-  --signing-key-file=/run/secrets/mako-backup-signing-key
-```
-
-Success means the immutable uploaded copy was read back, authenticated, and all file digests verified. The checkpoint is staged under `--staging-root` as `{backup-id}.incomplete`, copied into the destination, and the staging copy is **removed once the published artifact verifies**; the next backup also sweeps any `*.incomplete` leftover a crashed run left behind, so the staging root holds at most one checkpoint. (Before 2026-09-19 nothing removed the staging copy: every five-minute checkpoint on the beta left one behind, 11 492 of them filled the 256 GiB data disk, and the data plane failed closed at its critical reserve — see the [public beta runbook](#runbook-public-beta-environment).) Monitor backup failures, age, and the data disk's free bytes together. Inspect or verify without opening a database:
-
-```bash
-mako-storage-ops inspect --artifact=/var/lib/mako-backups/data-plane/DP_ID --signing-key-file=/run/secrets/mako-backup-signing-key
-mako-storage-ops verify  --artifact=/var/lib/mako-backups/data-plane/DP_ID --signing-key-file=/run/secrets/mako-backup-signing-key
-```
-
-The test preview has both backup schedules disabled. Deployment does not create checkpoints or restart those schedules. When backups are separately authorized and enabled for qualification, the timers run every five minutes and remotely verify their artifacts. Qualified beta operation requires successful verification and an age below 900 seconds.
+Physical backups are retired for both RocksDB and SQLite. The storage CLIs reject `backup`, backup verification, `restore`, and `promote` before filesystem work. Deployment stops and masks legacy jobs and removes their executables. Retained old artifacts are historical; this release cannot restore them. Mako does not expose the RocksDB Checkpoint API.
 
 #### Empty-target restore and node replacement
 
-Fence and stop the original owner. Provision an offline, existing, empty target; never restore in place. Run a dry run and then confirm:
-
-```bash
-mako-storage-ops restore \
-  --artifact=/var/lib/mako-backups/data-plane/DP_ID \
-  --target=/var/lib/mako/replacement-rocksdb \
-  --service=mako-data-plane \
-  --database-id=mako-data-plane-us-east-1 \
-  --maximum-age-seconds=900 \
-  --signing-key-file=/run/secrets/mako-backup-signing-key \
-  --dry-run
-
-mako-storage-ops restore ...same-options... --confirm=RESTORE
-```
-
-Restore authenticates the manifest, validates every file, opens a private staged database, checks tenant inventory, and recovers each sequencer through the manifest high water. It then writes a `Promotable` marker. It cannot serve until the old owner is fenced and an operator runs:
-
-```bash
-mako-storage-ops promote \
-  --database-path=/var/lib/mako/replacement-rocksdb \
-  --service=mako-data-plane \
-  --database-id=mako-data-plane-us-east-1 \
-  --confirm=PROMOTE
-```
-
-(`mako-storage-ops fence … --confirm=FENCE` marks a volume fenced.) Attach the replacement to one process and wait for full readiness. Preserve the old volume and failed staging paths for investigation; never point traffic at a blank replacement merely because RocksDB can create it.
+There is no empty-target physical restore. Stop and fence the sole owner before moving its complete intact volume to a replacement. Keep `mako-volume.json`, `data/`, and `data.mako/` together. Loss of that volume has no supported backup recovery path in this release.
 
 #### Corruption response and binary rollback
 
-On a corruption or repeated I/O signal, stop routing and mutations, fence the owner, preserve logs and the volume, and do not run repair commands against the only copy. Verify the newest backup and restore into an isolated empty volume. Escalate possible tenant-boundary mismatches as a security incident.
+On a corruption or repeated I/O signal, stop routing and mutations, fence the owner, preserve logs and the volume, and do not run repair commands against the only copy. Preserve the complete volume for diagnosis; this release has no backup restore or automatic repair path. Escalate possible tenant-boundary mismatches as a security incident.
 
-For binary rollback, stop writes and confirm the previous binary supports the recorded database format. The test deployment takes no checkpoint during rollback. Restart it against the same fenced volume and require readiness before traffic. If the volume cannot be used, restore a backup produced by the compatible format, verify, and explicitly promote. Never roll back by selecting memory storage or an empty database.
+For binary rollback, stop writes and confirm the previous binary supports the recorded database format. The test deployment takes no checkpoint during rollback. Restart it against the same fenced volume and require readiness before traffic. If the volume cannot be used, preserve it for diagnosis; this release has no physical backup restore or promotion path. Never roll back by selecting memory storage or an empty database.
 
 ### Control-plane SQLite operations
 
-**Readiness, contention, WAL, and capacity.** Keep the control service stopped if identity, schema, integrity, migration, or capacity checks fail. Inspect with `mako-control-storage-ops inspect-sqlite --database … --identity …`; do not copy, edit, vacuum, or recreate the live file. Busy failures are retryable only within the caller's bounded policy; investigate long transactions before changing timeouts. On WAL pressure, stop new mutations, allow graceful shutdown and checkpoint, and verify integrity. On critical capacity, preserve the root reserve for recovery, stop mutation traffic, and add space before restarting.
-
-**Offline migration and cutover.** Pause public control mutations; checkpoint the old control RocksDB; verify and copy it off the VM; stop and fence the control plane; calculate the immutable checkpoint digest; write the fence marker; create a plan bound to the exact source, temporary/live target, lock, database identity, release digest, and configuration digest; inspect the source; then run the confirmed `mako-control-storage-ops migrate --plan …`. Require matching byte count, framed BLAKE3 checksum, prefix inventory, SQLite integrity, receipt digest, and domain probes before selecting SQLite. Never allow an empty fallback. The beta's cutover evidence is `docs/evidence/public-beta-control-sqlite-cutover.json`.
-
-**Backup and restore.** Run `mako-control-storage-ops backup` with the live database, dedicated staging and publish directories, the exact release digest, a safe backup id, retention, and the protected signing-key file. Verify the locally published and off-VM copies. `restore` only to a nonexistent offline target with matching identity/release and maximum age; inspect it before `promote`, which refuses any existing live target.
-
-**Corruption and rollback.** Stop the service, preserve database/WAL/SHM and logs read-only, identify the newest authenticated backup meeting high-water and age policy, restore to an empty target, verify domain invariants, and explicitly promote during a maintenance window. After SQLite accepts any production write, select only releases that declare support for the current SQLite format; a RocksDB-only release is not a rollback target, and returning to RocksDB requires a separately designed and verified reverse migration.
+Use `mako-control-storage-ops inspect-sqlite --database=PATH --identity=IDENTITY` to inspect an offline control database. Existing offline RocksDB-to-SQLite migration commands remain available. Their input is a fenced existing native RocksDB directory; they do not create a RocksDB checkpoint. Backup, verification, restore and promotion commands are retired. Normal SQLite startup, WAL recovery, integrity checks and shutdown checkpointing remain required.
 
 ### Release operations on the VM
 
@@ -1123,7 +1084,42 @@ Worker counters on the control plane's `/metrics`: `mako_webhook_deliveries_tota
 
 Prometheus loads the release-blocking alert inventory from `infra/local/prometheus-rules/mako-cloud-alerts.yaml`. Every rule links to a runbook in this book, and `validate:observability` checks each link resolves to a heading here.
 
-Production storage is *specified* to export bounded service/volume gauges and counters for open/readiness and lock state, available and threshold bytes, write stops and delayed rate, compaction and flush work, background/I/O/corruption errors, backup result and age, restore verification, and recovery duration. **None of those `mako_storage_*` series is published yet.** Only the control plane serves `/metrics`; the data plane, edge gateway, and telemetry-query expose none, and the deployment's textfile collectors publish backup and health series only. Fifteen of the checked alert rules therefore watch metrics with no producer, ten of them critical, covering tenant isolation, audit write failure, corruption, sequencer gaps, and restore verification. A Prometheus expression over an absent series does not error: a threshold comparison never fires, and an `unless on()` absence check fires forever.
+Production storage is specified to export engine readiness, write stalls, compaction, flush work, I/O and corruption errors, and recovery duration. These engine-level metrics still lack exporters. The host collector publishes service readiness, process state, restart counts, free disk space and reserve thresholds. Only the control plane serves `/metrics` directly. Thirteen alert rules still watch unproduced metrics, eight of them critical, including tenant isolation, audit write failure, corruption and sequencer gaps. The producer gate tracks these gaps; healthy ping results do not establish coverage for those deeper signals.
+
+#### Lightweight health checks
+
+Each service provides private `GET /healthz` for process liveness and `GET /readyz`
+for dependency readiness. Ports are 8080 for data, 8081 for control, 8082 for edge,
+and 9465 for telemetry. Both return small JSON responses; readiness returns 503
+when a required dependency is unavailable. These endpoints remain private.
+
+`mako-health-collect.timer` checks readiness roughly every minute with a two-second
+timeout per service. It writes `/var/lib/mako-health/health.json` and `health.prom`.
+Node exporter exposes the metrics on loopback port 9100; Prometheus scrapes them
+every ten seconds. `mako_service_active`, `mako_service_readiness` and
+`mako_service_restart_count` describe each service. `node_textfile_mtime_seconds`
+records the sample's freshness.
+
+The **Service Health** and **Public Beta Operations** Grafana dashboards use those
+live metrics. Health cards show Healthy, Not ready or Unavailable. Missing data,
+a failed exporter or an unreadable collection suppresses the health value; a
+sample aged 180 seconds is also unknown. `MakoHealthCollectorStale` alerts after
+one minute of missing, failed or over-180-second telemetry. `MakoServiceUnavailable`
+alerts after one minute of a failed readiness/process check. Retired backup and
+restore workflows have no active monitoring requirements.
+
+For a quick check on the VM, run `curl -fsS http://127.0.0.1:8080/readyz`.
+Use `ssh -L 3000:127.0.0.1:3000 mako-admin@130.245.173.11` to reach authenticated
+Grafana at `http://localhost:3000/d/mako-service-health` through the approved SSH
+path. Prometheus is also available through an SSH tunnel to port 9090.
+
+Run `node scripts/test-health-monitoring.js .local/health-monitoring/tests`
+inside the development container, then run `promtool test rules health.test.json`
+from that generated directory using the pinned Prometheus container. Seven cases
+cover healthy checks, stopped collection, missing or unreadable files, exporter
+failure, an unready service and recovery. They evaluate the actual dashboard queries.
+The [test-site monitoring receipt](evidence/public-beta-health-monitoring.json)
+records the installed file hashes and verified live dashboard values.
 
 `npm run validate:alert-metrics` checks every alert expression against the metric names the workspace and the deployment actually publish. Rules with no producer are listed in that script's `UNPRODUCED` map with a reason. The list may only shrink: the gate fails if an entry starts being published, if it names a rule that no longer exists, or if a new untracked rule watches an absent metric. Delete an entry when its producer lands, and never add one to make the gate pass. The open change `openspec/changes/observable-data-plane-and-restore-verification` is where the producers land.
 
@@ -1210,10 +1206,10 @@ Use this for registration readiness, a growing wait list, mail delivery failures
 
 **Enablement.**
 1. Keep `mako_developer_registration_enabled: false` while installing the release and running the developer identity migration.
-2. Confirm identity/email-index parity, current active developer access, the separate operator boundary, a current checkpoint, and an empty-target restore result.
+2. Confirm identity/email-index parity, current active developer access, the separate operator boundary, an intact-volume restart result.
 3. Install mode-`0600` controller sources for `developer-mail-encryption` and the authenticated SMTP password. Configure a verified-TLS relay, port, username, and sender as one atomic change.
 4. Prove SMTP readiness and deliver verification, recovery, approval, and rejection fixtures. Prove TLS verification failure, transient retry, lease recovery, dead-letter alerting, token expiry, and absence of plaintext fallback. Retain only sanitized delivery ids and aggregate outcomes. For the public beta, Resend is used through the authenticated SMTP adapter; qualify the separate Alertmanager Resend path independently by sending a bounded certificate-expiry fixture — transactional-mail readiness is not alert-delivery evidence.
-5. Set registration enabled, converge in `pre_gate`, and run registration through verification, pending product denial, operator approval/rejection, fresh active sign-in, restart, backup, restore, and rollback. Obtain a new exact-release public-preview approval before admission.
+5. Set registration enabled, converge in `pre_gate`, and run registration through verification, pending product denial, operator approval/rejection, fresh active sign-in, restart and rollback. Obtain a new exact-release public-preview approval before admission.
 
 The hosted beta operator uses password sign-in at `https://cloud-test.makodb.com/operator`; there is no token-paste field. The developer identity must be active and verified and must have a separate `waitlist_review` entitlement. Every decision requires recent password verification, an explicit private reason, idempotency, and confirmation. Treat the detail API's committed lifecycle as authoritative even if notification mail is delayed. Approvals need the password cookie, not break-glass; recovery mail can be read through the mail provider's API when Mailpit is not in the path.
 
@@ -1350,8 +1346,8 @@ Severity: critical. Owner: edge-runtime/security on-call. Signals include cross-
 4. For capacity or compaction pressure, stop discretionary writes, expand the existing retained claim, and watch available bytes, write-stopped state, pending compaction bytes, and I/O counters.
 5. For lock loss, I/O errors, or corruption, preserve the volume and logs. Do not delete `LOCK`, WAL, manifest, or SST files and do not repair the only copy.
 6. If the volume is intact, restart the same binary or a format-compatible rollback binary on that volume and wait for RocksDB plus sequencer recovery.
-7. If replacement is required, verify an eligible backup, restore only to an empty offline volume, review its tenant/high-water report, and promote only after the previous owner is fenced.
-8. Keep traffic disabled if backup age exceeds the RPO, restore verification fails, the target is unexpectedly empty, or recovery exceeds its recorded high water. Escalate tenant mismatch as a security incident.
+7. If replacement is required, stop and fence the previous owner and move the complete intact volume. Require full readiness before routing traffic.
+8. Keep traffic disabled if the volume is unavailable, the target is unexpectedly empty, or recovery violates its recorded high water. Escalate tenant mismatch as a security incident.
 9. For the control-plane volume, verify operator entitlements and authorization epochs survive while expired or revoked operator sessions remain unusable. Never edit operator keyspaces directly.
 
 Commands are under [Production RocksDB operations](#production-rocksdb-operations).
@@ -1364,7 +1360,7 @@ Readiness, contention, WAL, and capacity; offline migration and cutover; backup 
 
 This covers VM 124 at `130.245.173.11` for `cloud-test.makodb.com`. It is a single-VM, single-region beta with no HA, automatic failover, or availability guarantee. Keep unrestricted public admission disabled whenever evidence is incomplete or a critical alert is active.
 
-**Access and first checks.** Use the generated inventory and pinned host key: `ssh -o UserKnownHostsFile=.local/ansible/public-beta-known-hosts mako-admin@130.245.173.11`. Direct root SSH and password authentication are disabled; recovery is through the Proxmox console. On the guest, inspect `mako-release-operation inspect`, the four Mako system services, the rootless `mako-dependencies.target`, the two checkpoint timers, and `/var/lib/mako-health/health.json`. Prometheus and Grafana are loopback-only; use an SSH tunnel.
+**Access and first checks.** Use the generated inventory and pinned host key: `ssh -o UserKnownHostsFile=.local/ansible/public-beta-known-hosts mako-admin@130.245.173.11`. Direct root SSH and password authentication are disabled; recovery is through the Proxmox console. On the guest, inspect `mako-release-operation inspect`, the four Mako system services, the rootless `mako-dependencies.target`, `mako-health-collect.timer`, and `/var/lib/mako-health/health.json`. Prometheus and Grafana are loopback-only; use an SSH tunnel.
 
 **Developer console sign-in.** The preview console uses the same-origin management API and the control plane's short-lived signed developer sessions. From the protected workspace, issue a session into a mode-0600 file with `target/release/mako-control-session --secret-file .local/public-beta-secrets/internal-auth --output .local/console-sessions/developer.jwt --issuer https://cloud-test.makodb.com/control-identity --identity-id <dev_…> --email <address> --display-name "<name>" --ttl-seconds 3600`, open the console, and paste the file contents into the short-lived developer session field. The browser keeps the bearer in tab-scoped session storage. Delete the token file after transferring it. Initial hosted fixture creation must use a real persistent developer that completed email verification and operator approval, recorded (non-secret identity binding only) in `.local/qualification/public-beta-developer.json`; the qualification token helpers refuse missing, malformed, stale-epoch, wait-listed, rejected, or disabled identities. Exact-release streaming and benchmark requalification may then reuse the protected fixture in `.local/qualification/public-beta-fixture.json` with `--reuse-fixture true`.
 
@@ -1379,7 +1375,7 @@ npm run public-beta:preview-approval -- approve --plan .local/qualification/publ
 
 Converge with `mako_public_admission_mode: risk_accepted_preview`, the exact approval path, blocker digest, and all eight non-waivable safeguards asserted. Convergence starts Caddy in `pre_gate`; the guard checks the selected release, readiness, backup freshness, trusted TLS/HSTS, persistent acceptance, and immutable bindings before it atomically selects the preview configuration, and its one-minute timer falls back to `pre_gate` on drift. Inspect `/var/lib/mako-public-preview/last-guard.json`. To pause manually without stopping private services: `sudo /usr/local/sbin/mako-public-preview-admission pause` — this invalidates the installed acceptance, so create a fresh one to resume. Only the full release gate may select `approved_beta`; the Proxmox emergency stop is authoritative in every mode.
 
-Scheduled backups on the test deployment were disabled at the operator's request on 2026-09-25 with `mako_backup_enabled: false`. The operator also approved keeping the test site public without fresh backups. Its `mako_public_preview_require_fresh_backup: false` setting renders `backupFreshnessRequired: false` in the root-owned preview context and skips only the 15-minute backup-age check. Retained-backup verification, readiness, TLS/HSTS, authorization safeguards, and emergency admission controls remain required. Missing settings retain the freshness check. Existing backup artifacts remain available, but their recovery point no longer advances. This exception does not qualify the deployment for the full beta release gate. Re-enabling scheduled backups should also restore the freshness requirement after a new backup completes verification.
+Physical backup/restore is now retired for both database engines. Convergence stops and masks legacy units and removes their runners. Legacy backup scheduling and freshness settings do not re-enable these features. The preview guard still checks readiness, TLS/HSTS, approval binding and emergency admission controls; it makes no backup-freshness claim. Historical artifacts remain evidence only. This development compatibility change does not grant full beta release eligibility.
 
 **Certificate or renewal failure.** Disable Caddy and apply the Proxmox admission stop first. Do not expose a plaintext fallback. Validate DNS A/AAAA state, ACME reachability, the configured contact, staging issuance, production chain, hostname, expiry, and renewal before re-enabling restricted ingress. HSTS remains off until a trusted production certificate and external route checks pass.
 
@@ -1389,9 +1385,9 @@ Scheduled backups on the test deployment were disabled at the operator's request
 
 **Capacity and saturation.** Review the public-beta operations, production RocksDB, saturation, latency, and error dashboards. Preserve the warning and critical filesystem reserves from `group_vars/public_beta.yml`. If pressure persists, stop admission, retain the measurement window, and either reduce qualification load or make a reviewed VM sizing change. Sizing a single VM does not create HA.
 
-**Backup and restore.** Backup timers remain disabled on the test preview, and upgrades and rollbacks never create checkpoints or restart backup schedules. Retained artifacts remain available for verification and recovery. Qualified beta operation requires separately authorized backups with successful remote verification and an age below 900 seconds. Restore only to a new empty offline path with service-owned credentials; verify signature, digests, format, tenant inventory, and acknowledged high water; promotion requires explicit confirmation. Never overwrite the only live path or substitute a VM snapshot for a Mako checkpoint.
+**Backup and restore.** Physical backup/restore is retired for RocksDB and SQLite. Convergence stops and masks legacy jobs and removes their runners. No public checkpoint export, physical restore, or promotion command is supported. Existing artifacts remain historical evidence and are not a current recovery guarantee. Recovery requires the intact service volume, including the native RocksDB image and Mako recovery directory.
 
-**Service or dependency failure.** Keep ingress off. Inspect the unit journal and request correlations. Restart only the failed system or rootless-user unit. Do not clear a RocksDB lock by deleting files. If readiness does not recover within the objective, use release rollback or restore to an empty offline target.
+**Service or dependency failure.** Keep ingress off. Inspect the unit journal and request correlations. Restart only the failed system or rootless-user unit. Do not clear a RocksDB lock by deleting files. If readiness does not recover within the objective, use compatible release rollback on the intact volume; preserve failed volumes for diagnosis.
 
 **Release rollback.** [Release operations on the VM](#release-operations-on-the-vm): `sudo mako-release-operation rollback DIGEST --confirm=ROLLBACK_RELEASE:DIGEST`. Failure leaves ingress and backup timers stopped for inspection. Verify the selected release's expected auth method, entitlement epoch, password recovery invalidation, and bounded break-glass rollback before admission resumes.
 
@@ -1399,24 +1395,26 @@ Scheduled backups on the test deployment were disabled at the operator's request
 
 **Emergency public-admission stop.** Run `scripts/proxmox/public-beta-admission-stop.sh` from the workspace. It disables Caddy and enforces the VM 124 TCP 80/443 bridge drop while retaining SSH, the VM, both disks, releases, evidence, and backups. Verify the host service and nftables table are active and that external 80/443 no longer connect.
 
-**Confirmed teardown.** Teardown is separate from convergence and begins with the admission stop. Run the teardown planner only (`npm run plan:public-beta-teardown`); review its inventory of VM configuration, disks, off-VM backups, credentials, certificate state, DNS consequences, and retained evidence. Capture a final verified backup and evidence bundle. Deletion, credential revocation, certificate handling, DNS changes, backup disposal, and VM/disk removal each require the planner's typed confirmation. Never execute teardown from an ordinary deploy, repair, or convergence.
+**Confirmed teardown.** Teardown is separate from convergence and begins with the admission stop. Run the teardown planner only (`npm run plan:public-beta-teardown`); review its inventory of VM configuration, disks, off-VM backups, credentials, certificate state, DNS consequences, and retained evidence. Preserve the retained volumes and an evidence bundle. Deletion, credential revocation, certificate handling, DNS changes, backup disposal, and VM/disk removal each require the planner's typed confirmation. Never execute teardown from an ordinary deploy, repair, or convergence.
 
 ### Runbook: public beta operations alerts
 
 These alerts describe the private beta VM. Keep public admission disabled while a critical alert is active; reach Prometheus and Grafana only through the SSH management path.
 
-- **Service or Podman dependency alert:** record the release digest and request correlation, inspect the relevant system or rootless-user journal, restart only the failed unit, and require all four `/readyz` endpoints before considering recovery complete. Repeated restarts require rollback or an offline restore; never bypass readiness.
+- **Service or Podman dependency alert:** record the release digest and request correlation, inspect the relevant system or rootless-user journal, restart only the failed unit, and require all four `/readyz` endpoints before considering recovery complete. Repeated restarts require compatible rollback or offline diagnosis; never bypass readiness.
 - **Operator authentication alerts:** keep admission in `pre_gate`, use only aggregate counters, follow the [operator runbook](#runbook-operator-password-authentication). Any lingering break-glass enablement or failed protected bootstrap requires review before admission.
-- **Filesystem, RocksDB, backup, or recovery alerts:** stop admission and writes, preserve the sole live paths, verify the newest signed off-VM checkpoint, follow the [RocksDB runbook](#runbook-production-rocksdb-incidents). Never create an empty live path or use an in-memory fallback.
+- **Filesystem, RocksDB, or recovery alerts:** stop admission and writes, preserve the sole live paths, retain the native image and Mako log together, follow the [RocksDB runbook](#runbook-production-rocksdb-incidents). Never create an empty live path or use an in-memory fallback.
 - **Certificate alerts:** leave Caddy admission off until staging and production issuance, hostname validation, expiry telemetry, and renewal have all passed.
 - **Latency, HTTP errors, audit failures, host saturation:** retain the alert window, service logs, and resource graphs; audit failure is fail-closed and requires operator review before admission resumes.
-- **In `risk_accepted_preview`:** the one-minute guard records sanitized state in `/var/lib/mako-public-preview/last-guard.json`. Expiry, release or plan drift, blocker drift, failed readiness, stale backups, or TLS/HSTS failure atomically selects `pre_gate`, and the same invalidated approval cannot reactivate the preview. Fix the condition and issue a new exact-binding approval. Do not manually replace the Caddy symlink or disable the timer.
+- **In `risk_accepted_preview`:** the one-minute guard records sanitized state in `/var/lib/mako-public-preview/last-guard.json`. Expiry, release or plan drift, blocker drift, failed readiness or TLS/HSTS failure atomically selects `pre_gate`, and the same invalidated approval cannot reactivate the preview. Fix the condition and issue a new exact-binding approval. Do not manually replace the Caddy symlink or disable the timer.
 
 ---
 
 ## Release engineering
 
 ### Release gates
+
+Physical RocksDB and SQLite backup/restore requirements below belong to the historical release baseline and are retired. Current gates retain zero acknowledged-write loss, integrity, intact-volume recovery, security and performance requirements. The Mako engine needs new release measurements; historical native RocksDB results cannot satisfy its gate.
 
 The machine-readable source is [`release-gates.json`](release-gates.json), validated by `npm run validate:release-gates`. A component or storage qualification does not by itself authorize customer traffic: each stage is a separate decision for an exact image, configuration, region, storage class, runtime, workload, and cost measurement window.
 
@@ -1426,7 +1424,7 @@ The machine-readable source is [`release-gates.json`](release-gates.json), valid
 | Single-region beta | **Blocked** | The exact VM storage and recovery/rollback drills pass, but trusted HTTPS, successful end-to-end load/saturation, and the 30-day capacity and provider/facility cost window are incomplete |
 | Multi-region | Unsupported | One local database has one owner and no cross-region durability or automatic failover |
 
-**Internal gate.** Zero acknowledged-write loss and integrity failure, at least 25 complete storage-soak cycles, all five security qualification families, a verified backup no older than 15 minutes, backup recovery-point exposure no greater than 15 minutes, same-volume recovery within 5 minutes, replacement restore within 30 minutes, and free capacity above the 2 GiB warning reserve. The retained observations pass: 25 cycles, 2 375 storage and document executions, no loss or integrity failures, 50-second backup age, zero checkpoint high-water exposure, 1.43-second same-volume recovery, 1.72-second replacement restore, and 1.706 TB free; all 11 component performance paths pass their checked budgets; the real pinned edge-runtime image and the auth, policy, RxDB, and tenant-boundary suites pass. The cost observation is deliberately narrow — already-owned host capacity, zero incremental cash spend — and cannot satisfy a beta gate.
+**Internal gate.** Zero acknowledged-write loss and integrity failure, at least 25 complete storage-soak cycles, all five security qualification families, same-volume recovery within 5 minutes, and free capacity above the 2 GiB warning reserve. The retained observations pass: 25 cycles, 2 375 storage and document executions, no loss or integrity failures, 50-second backup age, zero checkpoint high-water exposure, 1.43-second same-volume recovery, 1.72-second replacement restore, and 1.706 TB free; all 11 component performance paths pass their checked budgets; the real pinned edge-runtime image and the auth, policy, RxDB, and tenant-boundary suites pass. The cost observation is deliberately narrow — already-owned host capacity, zero incremental cash spend — and cannot satisfy a beta gate.
 
 **Single-region beta gate.** The internal zero-loss and security requirements plus: the same 15-minute backup/RPO and 5/30-minute restart/restore objectives on the actual encrypted retained RWO volume; at least 30 % capacity headroom at the qualified traffic target; end-to-end p95 budgets of 200 ms for auth, 250 ms for RxDB pull/push/live and warm functions, and 1.5 s for a cold function; fixed infrastructure cost ≤ USD 2 500/month and replication cost ≤ USD 50 per million operations at the beta workload; a 30-day measurement window using metering plus provider invoice data, with backups, logs, egress, retained volumes, and idle capacity included; and an operator-observed backup, restore, promotion, service/configuration rollback, and alert-response drill. Null observations fail the gate; local component measurements may guide sizing but cannot substitute for hosted HTTPS, storage-class, saturation, and invoice measurements.
 
@@ -1466,6 +1464,8 @@ The default output is `.playwright-tmp/performance-benchmark.json`. The runner a
 
 ### Production RocksDB qualification
 
+The results below describe the retired native RocksDB adapter. They do not qualify the Mako engine. New release eligibility requires a new exact-engine durability, recovery and performance report; backup/restore is no longer a release requirement. Performance and soak campaigns remain separate from the development gate.
+
 Status: **PASS — eligible for the tested single-node topology**, recorded 2026-08-07; retained in [`production-rocksdb-qualification.json`](production-rocksdb-qualification.json).
 
 Qualified topology: Linux 7.0.14-5-pve on x86_64, Rust/Cargo 1.97.1, Node.js 24.15.0; one RocksDB owner on local persistent Btrfs (`/dev/sda3`) with test volumes beneath `/var/tmp/mako-cloud-qualification`; `OptimisticTransactionDB`, synchronous writes, fsync, WAL verification, paranoid integrity checks; 1.706 TB free, release warning and critical reserves 2 GiB and 1 GiB. This result qualifies the tested filesystem and host class; repeat with `MAKO_STORAGE_TMPDIR` on the actual RWO production volume before a different storage class is rolled out.
@@ -1486,7 +1486,7 @@ Before every rollback, stop new admission, preserve request and audit context, i
 
 #### Service
 
-Roll back every container for a service to the same previous immutable image. For a stateful service, stop writes and fence the current owner first. Preserve the one-replica topology, retained claim, service identity, database marker, database path, and backup destination. Wait for semantic recovery and readiness; never use an empty volume as a shortcut. If desired-state provisioning fails, compensate completed components, retain the safe diagnostic, then retry the same workflow idempotently. The qualification applies a previous image to the checked StatefulSets in memory, asserts that only the four image references changed, and tests provisioning compensation and resume.
+Roll back every container for a service to the same previous immutable image. For a stateful service, stop writes and fence the current owner first. Preserve the one-replica topology, retained claim, service identity, database marker, database path and adjacent Mako recovery directory. Wait for semantic recovery and readiness; never use an empty volume as a shortcut. If desired-state provisioning fails, compensate completed components, retain the safe diagnostic, then retry the same workflow idempotently. The qualification applies a previous image to the checked StatefulSets in memory, asserts that only the four image references changed, and tests provisioning compensation and resume.
 
 #### Policy
 
@@ -1506,7 +1506,7 @@ Treat signing-key rollback as a safe roll-forward. Generate and activate fresh e
 
 #### Storage adapter
 
-The production adapter is local RocksDB. Stop writes, fence its sole owner, take and verify a checkpoint, and confirm the previous binary supports the recorded format. Open that previous binary on the same non-empty retained volume, require full readiness, and then resume traffic. If the volume is unusable, restore a verified compatible backup to an empty target and explicitly promote it. Never fall back to memory storage, a different adapter, or a newly created path.
+The production adapter is embedded Mako over RocksDB. Stop writes, fence its sole owner, and confirm the previous binary supports volume layout version 2 and the Mako log. Open it on the same complete retained volume, require full readiness, and then resume traffic. If the volume is unusable, remain unavailable. Never fall back to memory storage, a different adapter, or a newly created path.
 
 #### Reproduce and record
 
@@ -1554,7 +1554,7 @@ At least 3 968 generated cases per run, plus deterministic unit, conformance, fa
 
 #### Storage soak qualification
 
-`npm run test:storage-soak` — run after changing adapter transactions, acknowledgement behavior, sequencing, indexes, retention, or recovery. `MAKO_STORAGE_SOAK_ITERATIONS` overrides the default 25 cycles; `MAKO_STORAGE_TMPDIR` names a directory on the storage class being qualified. Each cycle includes every injected pre-commit I/O failure and the ambiguous post-commit crash point; memory and RocksDB conformance including conditional races and stable snapshots; sync-acknowledged close/reopen durability; concurrent revision and acknowledgement invariants across restart; unresolved sequencer gaps, abort/commit advancement, and restart recovery; snapshot index backfill, concurrent change-log catch-up, uniqueness failure, and atomic activation; retention barriers, expired checkpoints, historical revisions, idempotency records, and safe tombstone compaction. **Latest:** the 2026-08-06 portability soak completed 25 consecutive cycles with no failures on the workspace's persistent NFSv4.1 filesystem (52 storage and 43 document tests per cycle, 2 375 executions) — retained as extra evidence, not the production topology result, because production must not use a shared directory. The release-facing local Btrfs result is the [production RocksDB qualification](#production-rocksdb-qualification).
+`npm run test:storage-soak` — run after changing adapter transactions, acknowledgement behavior, sequencing, indexes, retention, or recovery. `MAKO_STORAGE_SOAK_ITERATIONS` overrides the default 25 cycles; `MAKO_STORAGE_TMPDIR` names a directory on the storage class being qualified. Each cycle includes every injected pre-commit I/O failure and the ambiguous post-commit crash point; memory and RocksDB conformance including conditional races and retained-version reads; sync-acknowledged close/reopen durability; concurrent revision and acknowledgement invariants across restart; unresolved sequencer gaps, abort/commit advancement, and restart recovery; snapshot index backfill, concurrent change-log catch-up, uniqueness failure, and atomic activation; retention barriers, expired checkpoints, historical revisions, idempotency records, and safe tombstone compaction. **Latest:** the 2026-08-06 portability soak completed 25 consecutive cycles with no failures on the workspace's persistent NFSv4.1 filesystem (52 storage and 43 document tests per cycle, 2 375 executions) — retained as extra evidence, not the production topology result, because production must not use a shared directory. The release-facing local Btrfs result is the [production RocksDB qualification](#production-rocksdb-qualification).
 
 #### End-to-end smoke and edge end-to-end
 
@@ -1600,8 +1600,8 @@ Every Mako web surface — the developer console and the Rational sample — is 
 | --- | --- | --- |
 | `mako-data-plane`, `mako-control-plane`, `mako-edge-gateway`, `mako-telemetry-query` | `services/*` | The four deployable services |
 | `mako-local-bootstrap` | `crates/mako-local-bootstrap` | Seeds a complete local tenant; refuses outside a local environment |
-| `mako-storage-ops` | `crates/mako-storage/src/bin` | `provision`, `backup`, `inspect`/`verify`, `restore`, `fence`, `promote` for RocksDB volumes |
-| `mako-control-storage-ops` | `crates/mako-storage/src/bin` | `inspect-sqlite`, `migrate`, `backup`, `restore`, `promote` for the control SQLite authority |
+| `mako-storage-ops` | `crates/mako-storage/src/bin` | `provision`, `qualify-recovery`, `fence`, `activate` for Mako/RocksDB volumes |
+| `mako-control-storage-ops` | `crates/mako-storage/src/bin` | `inspect-sqlite`, offline migration planning, inspection and `migrate` for the control SQLite authority |
 | `mako-storage-crash-helper`, `mako-sqlite-crash-helper` | `crates/mako-storage/src/bin` | Test helpers terminated abruptly after an acknowledged write |
 | `mako-control-session` | `services/mako-control-plane/src/bin` | Issues a short-lived signed developer session (console sign-in on the beta; smoke and qualification helpers) |
 | `mako-operator-admin` | `services/mako-control-plane/src/bin` | Protected operator entitlement plan/apply over loopback |
@@ -1648,9 +1648,64 @@ Machine-readable evidence lives in `docs/evidence/`. CI-produced files (`e2e-smo
 - **Internal RPC** — the signed, loopback-only protocol between services.
 - **Plane** — control (management, SQLite), data (tenant state, RocksDB), edge (functions), telemetry.
 - **Project reference** — `{projectId}--{environmentId}`, the prefix functions are invoked under.
-- **Promotable** — the marker a restored volume carries until an operator promotes it.
+- **Promotable** — a retired physical-restore state; current startup rejects it.
 - **Release digest** — the immutable name of a release directory on the VM.
 - **Runtime pin** — the exact Edge Runtime source commit and OCI digest the supervisor may run.
 - **Sequencer** — the component that allocates and publishes commit positions per environment.
 - **Supervisor** — the runtime's main worker that authenticates deployments, injects capabilities, and starts user workers.
 - **Tombstone** — a document delivered as `_deleted: true`; also the synthetic record sent when a document leaves a caller's view.
+
+## Deploying the Mako engine over existing native volumes
+
+The first Mako-engine release adopts Cloud format-1 RocksDB volumes offline.
+`mako-release-operation upgrade` stops the services, fences each volume with
+its owning release, and runs the incoming `mako-storage-ops migrate-native`.
+The migration takes the native writer lock, records a length-framed BLAKE3
+inventory of every key/value, moves the existing files under `data`, and lets
+Mako adopt them and establish its durable log. It verifies the same inventory
+before publishing a format-2 marker. SQLite is unchanged. This creates no
+physical backup or checkpoint copy.
+
+The shared RocksDB parent directory is `root:mako` mode `0751`, allowing the
+service accounts to open it for the native log's directory `fsync`. Each
+service's database directory remains owner-only mode `0700`.
+
+The migration journal survives interrupted file moves and native adoption.
+Before release selection, retry the same upgrade while admission remains stopped. Completed volumes
+stay fenced until every migration passes. Never erase the journal, change a
+format marker manually, or start a fresh database on migration failure.
+Once adopted, a format-1 release is not a rollback target. Recovery requires a
+format-2 release or repairing and retrying the interrupted migration. The
+release controller rejects old binaries against the new volume format.
+If activation fails after selection, keep admission stopped and inspect the
+failure. The controller requires a different target digest; deploy a corrected
+format-2 release instead of selecting an old format-1 binary.
+
+The deployment also carries forward the test site's incremental storage
+accounting, persistent application sessions, bounded replication pagination,
+and proxy fixes. Their source files are matched against the installed release
+manifest before combining them with the engine adapter. Accounting uses the
+read-only snapshot API for its 64 counters. Its clean-close fence records the
+native RocksDB sequence in a separate synced file; that sequence is a storage
+change counter, not an HLC snapshot timestamp. An untrusted close starts bounded
+reconciliation rather than trusting stale totals or scanning a whole tenant
+on the request path.
+
+Sequencer recovery merges bounded pages of committed and aborted positions.
+It still checks that every acknowledged position has exactly one terminal
+record, rejects conflicts, and stops advancement at the first unresolved gap.
+This replaces two point reads per historical position. The page size is capped
+at 1,024 and respects a smaller configured scan limit. Recovery equivalence
+tests cover all 256 terminal-state/high-water combinations for three positions;
+a 10,000-position case checks that validation uses bounded scans. Native startup
+tests cover recovery and corrupt-volume rejection separately.
+
+The 2026-11-29 test-site deployment adopted 22,709,087 key/value records across
+the data-plane, edge and telemetry volumes, totaling 99,790,590,478 logical
+bytes. All three before/after inventories matched. Initial adoption and
+activation required a 65-minute maintenance window, including a correction to
+the parent-directory permissions. A subsequent data-plane restart reached
+readiness in 47.5 seconds. Treat these as observations from that test VM when
+planning another large adoption. The
+[deployment receipt](evidence/public-beta-mako-engine-deployment.json) records
+the release, hashes, authenticated CRUD and restart checks, and backup retirement.

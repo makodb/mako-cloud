@@ -201,26 +201,6 @@ groups:
           summary: Production RocksDB reported an I/O or corruption signal
           runbook: docs/dev-book.md#runbook-production-rocksdb-incidents
 
-      - alert: MakoRocksDbBackupStale
-        expr: mako_storage_backup_age_seconds > 900 or increase(mako_storage_backup_failures_total[15m]) > 0 or mako_storage_backup_remote_verified < 1
-        for: 5m
-        labels:
-          severity: critical
-          subsystem: storage
-        annotations:
-          summary: No recent verified production RocksDB backup exists
-          runbook: docs/dev-book.md#runbook-production-rocksdb-incidents
-
-      - alert: MakoRocksDbRestoreFailed
-        expr: mako_storage_restore_verification_success < 1
-        for: 1m
-        labels:
-          severity: critical
-          subsystem: storage
-        annotations:
-          summary: Production RocksDB restore verification failed
-          runbook: docs/dev-book.md#runbook-production-rocksdb-incidents
-
       - alert: MakoRocksDbRecoverySlow
         expr: mako_storage_recovery_duration_seconds > 300
         for: 1m
@@ -272,16 +252,6 @@ groups:
           subsystem: control-storage
         annotations:
           summary: Control SQLite is below its critical disk reserve
-          runbook: docs/dev-book.md#runbook-control-plane-sqlite-operations
-
-      - alert: MakoControlSqliteBackupOrRestoreFailure
-        expr: mako_control_sqlite_backup_age_seconds > 900 or mako_control_sqlite_backup_remote_verified < 1 or increase(mako_control_sqlite_backup_failures_total[15m]) > 0 or increase(mako_control_sqlite_restore_failures_total[15m]) > 0
-        for: 2m
-        labels:
-          severity: critical
-          subsystem: control-storage
-        annotations:
-          summary: Control SQLite backup or restore verification is stale or failing
           runbook: docs/dev-book.md#runbook-control-plane-sqlite-operations
 
   - name: mako-cloud-release-blockers
@@ -398,14 +368,14 @@ groups:
           summary: The production filesystem is below its warning reserve
           runbook: docs/dev-book.md#runbook-public-beta-operations-alerts
 
-      - alert: MakoRecoveryEvidenceMissing
-        expr: (mako_public_admission_enabled == 1) unless on() mako_storage_restore_verification_success
-        for: 5m
+      - alert: MakoHealthCollectorStale
+        expr: (time() - node_textfile_mtime_seconds{job="public-beta-host",file="/var/lib/mako-health/health.prom"} > 180) or (up{job="public-beta-host"} == 0) or (node_textfile_scrape_error{job="public-beta-host"} == 1) or absent(node_textfile_mtime_seconds{job="public-beta-host",file="/var/lib/mako-health/health.prom"})
+        for: 1m
         labels:
           severity: critical
-          subsystem: recovery
+          subsystem: monitoring
         annotations:
-          summary: Public admission is active without verified restore evidence
+          summary: Service health telemetry is missing, stale, or unreadable
           runbook: docs/dev-book.md#runbook-public-beta-operations-alerts
 
       - alert: MakoRequestLatencyHigh

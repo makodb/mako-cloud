@@ -66,20 +66,16 @@ Cutover SHALL run offline from a consistent, fenced control-plane RocksDB checkp
 - **WHEN** any record count, checksum, domain invariant, schema check, or semantic qualification differs between source and target
 - **THEN** cutover fails closed and retains both the fenced source and diagnostic evidence without serving the target
 
-### Requirement: SQLite backup and recovery are independent
-The platform SHALL create transactionally consistent SQLite backups, include the database and migration identity, integrity result, durable high-water evidence, file digests, and protected manifest, and verify copies outside the live path and VM failure domain. Restore SHALL target an empty offline path and MUST pass integrity, inventory, authorization-epoch, revocation, audit, and semantic readiness checks before explicit promotion.
+### Requirement: Control recovery uses the intact volume
+The platform SHALL recover SQLite from its intact owned database and WAL. Physical backup, restore and promotion SHALL be unsupported. Retired commands MUST fail before modifying files.
 
-#### Scenario: Scheduled control backup succeeds
-- **WHEN** the live control database is healthy and reaches its backup schedule
-- **THEN** a consistent verified backup and manifest are stored independently of RocksDB backups before success is reported
+#### Scenario: Control database restarts
+- **WHEN** the owner restarts with its intact database and WAL
+- **THEN** integrity and semantic recovery complete before readiness
 
-#### Scenario: Restored control database is promoted
-- **WHEN** an operator restores a verified backup into an empty offline target
-- **THEN** identities, wait-list state, operator authority, sessions, projects, audit history, and committed high water are verified before explicit promotion
-
-#### Scenario: Backup is stale or invalid
-- **WHEN** a backup is too old or fails digest, integrity, inventory, or high-water verification
-- **THEN** it is ineligible for promotion and produces an actionable operator alert
+#### Scenario: Retired control backup command is invoked
+- **WHEN** an operator invokes backup, verify-backup, restore or promote
+- **THEN** the CLI fails without changing the live database or target
 
 ### Requirement: Control storage is private and observable
 The SQLite database, journals, temporary migration targets, backups, and receipts SHALL be accessible only to the control-plane and backup identities. The platform SHALL expose bounded non-sensitive metrics and alerts for open and readiness state, schema version, migration status, integrity checks, transaction contention, checkpoint progress, file and WAL size, disk capacity, backup age, restore verification, and failure-isolation probes without exposing keys, values, credentials, email addresses, or customer content.

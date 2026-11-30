@@ -17,3 +17,6 @@
 # Playwright artefacts, including the per-group output directories used when suites run side by side
 test-results*/
 playwright-report*/
+
+# Joint Mako engine compatibility builds
+/target-mako/

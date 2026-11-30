@@ -246,7 +246,7 @@ fn main() -> AnyResult<()> {
         schema_version: 1,
         generated_at_unix_seconds: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         profile: "release",
-        storage_adapter: "local-rocksdb-optimistic-transactiondb",
+        storage_adapter: "mako-occ-2pc-rocksdb",
         durability: "sync",
         parameters: BenchmarkParameters {
             iterations: config.iterations,

@@ -40,6 +40,8 @@ export function developerFacingOperations(document: OpenApiLike): readonly strin
     for (const [method, operation] of Object.entries(item)) {
       if (method === "parameters" || typeof operation !== "object" || operation === null) continue;
       const id = (operation as { operationId?: unknown }).operationId;
+      // The retired endpoint remains documented solely to return HTTP 501.
+      if (id === "requestDeveloperRestore") continue;
       if (typeof id === "string") ids.push(id);
     }
   }

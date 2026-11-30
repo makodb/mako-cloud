@@ -1,20 +1,16 @@
 use std::{
     fs,
-    num::NonZeroU32,
     path::PathBuf,
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use futures::executor::block_on;
 use mako_storage::{
-    AtomicWrite, CompareAndWriteResult, ControlBackupSigningKey, Durability, KeyCondition,
-    KvAdapter, ScanDirection, ScanRequest, SqliteAdapter, SqliteConfig, TenantKeyspace, WriteBatch,
-    create_control_sqlite_backup, restore_control_sqlite_backup,
+    AtomicWrite, CompareAndWriteResult, Durability, KeyCondition, KvAdapter, ScanDirection,
+    ScanRequest, SqliteAdapter, SqliteConfig, TenantKeyspace, WriteBatch,
 };
 use serde_json::json;
-
-const RELEASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     block_on(run())
@@ -105,32 +101,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     adapter.shutdown()?;
     let checkpoint_micros = checkpoint_started.elapsed().as_micros() as u64;
     let reopened = open(&database, identity)?;
-    let backup_started = Instant::now();
-    let signing_key = ControlBackupSigningKey::new([42_u8; 32])?;
-    let manifest = create_control_sqlite_backup(
-        &database,
-        identity,
-        &root.join("backup-staging"),
-        &root.join("backup-publish"),
-        "benchmark-backup",
-        RELEASE,
-        100,
-        NonZeroU32::new(2).expect("non-zero constant"),
-        &signing_key,
-    )?;
-    let backup_micros = backup_started.elapsed().as_micros() as u64;
-    let restore_started = Instant::now();
-    let restored = root.join("restore/control.sqlite3");
-    let report = restore_control_sqlite_backup(
-        &root.join("backup-publish/benchmark-backup"),
-        &restored,
-        identity,
-        RELEASE,
-        110,
-        Duration::from_secs(60),
-        &signing_key,
-    )?;
-    let restore_micros = restore_started.elapsed().as_micros() as u64;
     reopened.shutdown()?;
 
     write_micros.sort_unstable();
@@ -153,21 +123,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "synchronousWriteP99": p99,
             "boundedFullControlScan": scan_micros,
             "contentionRound": contention_micros,
-            "checkpointAndShutdown": checkpoint_micros,
-            "verifiedBackup": backup_micros,
-            "verifiedEmptyTargetRestore": restore_micros
+            "checkpointAndShutdown": checkpoint_micros
         },
         "contention": {
             "applied": contention_applied,
             "conflicts": contention_conflicts,
             "busyOrErrors": contention_busy,
             "adapterBusyTotal": health.busy_failures
-        },
-        "recovery": {
-            "backupRecords": manifest.inventory.record_count,
-            "restoredRecords": report.inventory.record_count,
-            "inventoryEqual": manifest.inventory == report.inventory,
-            "integrityVerified": report.integrity_verified
         },
         "capacity": {
             "databaseBytes": health.database_bytes,

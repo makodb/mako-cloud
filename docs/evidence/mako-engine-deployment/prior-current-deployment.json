@@ -1,0 +1,204 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-10-12T20:01:44Z",
+  "status": "risk-accepted-public-preview-active",
+  "environment": "public-beta",
+  "vmId": 124,
+  "address": "130.245.173.11",
+  "publicOrigin": "https://cloud-test.makodb.com",
+  "planHash": "d8ec0852b37e3f163080fc4e142280800717d190fd36f08710d83b0f26a14073",
+  "release": {
+    "digest": "b58934d88674855ac714c9a117a0e08a866cb9aa28af6b31a81b9e91dd1075eb",
+    "sourceCommit": "66af21a",
+    "sourceDigest": "37d197ae7dcf89cc60cfbf586f8e58aed1bacb0a141a8c350ca414da276801b2",
+    "runtimeDigest": "d0915597d19312edabf7498e9ee8682466732e9cab861937228d460d7ef01e60",
+    "dependencyDigest": "4a594762ddba3d395f740f823c5559a09b545e2ca12ee558f48a439ee6f15c10",
+    "artifactDigest": "5c57ef1644e27c49c64e405e2f85c751ddd1b35d586d1d0d76e790245f1f7383",
+    "selectedPath": "/opt/mako/releases/b58934d88674855ac714c9a117a0e08a866cb9aa28af6b31a81b9e91dd1075eb",
+    "lastKnownGood": "e32a5ca387bf47c11ed70fa3a95eaa6630503d2e9bd45b21c9084de3cb7cca14",
+    "releaseOperation": {
+      "schemaVersion": 1,
+      "kind": "upgrade",
+      "from": "e32a5ca387bf47c11ed70fa3a95eaa6630503d2e9bd45b21c9084de3cb7cca14",
+      "to": "b58934d88674855ac714c9a117a0e08a866cb9aa28af6b31a81b9e91dd1075eb",
+      "operator": "mako-admin",
+      "startedAtUnixSeconds": 1791831343,
+      "completedAtUnixSeconds": 1791831366,
+      "durationSeconds": 23,
+      "checkpointVerified": false,
+      "checkpointSkipped": true,
+      "checkpointPolicy": "disabled-for-deployments",
+      "storageFormatCompatible": true,
+      "configurationSnapshotBound": true,
+      "storageFencedBeforeSelection": true,
+      "allServicesReady": true,
+      "publicAdmissionEnabled": false
+    }
+  },
+  "networkAdmission": {
+    "mode": "risk_accepted_preview",
+    "publicHttpListenerPresent": true,
+    "publicHttpsListenerPresent": true,
+    "httpRedirectStatus": 308,
+    "trustedHttpsStatus": 200,
+    "hstsEnabled": true,
+    "unrestrictedPublicAdmissionApproved": false,
+    "riskAcceptedPublicPreviewActive": true,
+    "previewApprovalPersistence": "until-manually-paused",
+    "previewApprovalExpiresAt": null,
+    "previewApprovalRenewedAt": "2026-10-12T20:01:54.156Z",
+    "userApprovedRenewal": true,
+    "backupFreshnessRequired": false
+  },
+  "qualification": {
+    "privateReadinessEndpoints": 4,
+    "allPrivateReadinessEndpointsHealthy": true,
+    "developerRegistrationEnabled": true,
+    "operatorPasswordAuthenticationEnabled": true,
+    "operatorBreakGlassBearerEnabled": false,
+    "upgradeCheckpointVerified": false,
+    "backupTimersActive": false,
+    "publicPreviewGuardValid": true,
+    "publicPreviewGuardTimerActive": true,
+    "deployedBrowserCheck": null,
+    "exactReleaseHostedQualification": "passed",
+    "mixedStorageTopology": "control-sqlite-and-service-owned-rocksdb",
+    "evidence": [
+      "docs/evidence/public-beta-hosted-qualification.json",
+      "docs/evidence/public-beta-streaming-qualification.json",
+      "docs/evidence/public-beta-hosted-benchmark.json"
+    ],
+    "upgradeCheckpointSkippedByOperator": true,
+    "deploymentCheckpointPolicy": "disabled-for-deployments"
+  },
+  "historicalQualification": {
+    "scope": "Hosted security, streaming, and the hosted benchmark were rerun on this release. The other results retain their own release bindings.",
+    "evidence": [
+      {
+        "path": "docs/evidence/public-beta-operator-browser-qualification.json",
+        "releaseDigest": "a5ccdaabff7d6ef30da512330dab38b60e32ae034f621ee4d4eed2b49e976000"
+      },
+      {
+        "path": "docs/evidence/public-beta-role-lifecycle-qualification.json",
+        "releaseDigest": "26160a4ed332218c863707e24f48e155e3713d0bee9a3ced32667124071f0903"
+      },
+      {
+        "path": "docs/evidence/public-beta-manual-self-approval.json",
+        "releaseDigest": "26160a4ed332218c863707e24f48e155e3713d0bee9a3ced32667124071f0903"
+      },
+      {
+        "path": "docs/evidence/public-beta-initial-operator-lifecycle-repair.json",
+        "releaseDigest": "6e51910f6d384507aa41ad03e16d55c0faacac748fb811b7610cc9fe9f5fdb30"
+      },
+      {
+        "path": "docs/evidence/public-beta-mail-qualification.json",
+        "releaseDigest": "590af2298d6fbe0bbb931df9257b6b2dd9af3e8d8738dd3aca2f7453ba7b1be0"
+      },
+      {
+        "path": "docs/evidence/public-beta-developer-registration-qualification.json",
+        "releaseDigest": "590af2298d6fbe0bbb931df9257b6b2dd9af3e8d8738dd3aca2f7453ba7b1be0"
+      },
+      {
+        "path": "docs/evidence/public-beta-console-deployment.json",
+        "releaseDigest": "d7bec53355decb88145469f70a9fd6e97aa53d9631449d936f9c8ca461a15d86"
+      },
+      {
+        "path": "docs/evidence/public-beta-home-list-deployment.json",
+        "releaseDigest": "74de0ba2578288e1263f961223f6184384a998e620c02e395673a8e76ce593cd"
+      },
+      {
+        "path": "docs/evidence/public-beta-personal-projects-deployment.json",
+        "releaseDigest": "b60ec9752ab27c6aff8f311ef500866300689f4a9a441060293764c78aa80fb9"
+      },
+      {
+        "path": "docs/evidence/public-beta-project-billing-deployment.json",
+        "releaseDigest": "fb3e84fe10f0b6be0cef3d598cffe8596a7830480ea182c91e999a20cf7d4847"
+      },
+      {
+        "path": "docs/evidence/public-beta-rxdb-docs-deployment.json",
+        "releaseDigest": "a2d2a458811dbc8354fae1f817dab720ffa3b039aeeb6486d16337e01b00a25b"
+      },
+      {
+        "path": "docs/evidence/public-beta-rxdb-docs-preview-renewal.json",
+        "releaseDigest": "a2d2a458811dbc8354fae1f817dab720ffa3b039aeeb6486d16337e01b00a25b"
+      },
+      {
+        "path": "docs/evidence/public-beta-direct-browsing-deployment.json",
+        "releaseDigest": "5fe95b1ed343bda9ee2daacf7a7aedbfd35553be6bbd47cf031546541a6c057c"
+      },
+      {
+        "path": "docs/evidence/public-beta-explorer-routing-deployment.json",
+        "releaseDigest": "302e7f89b308bf187f31c90c4df66e094088c56055a92e05e8aeb1b0732cef87"
+      },
+      {
+        "path": "docs/evidence/public-beta-data-job-worker-deployment.json",
+        "releaseDigest": "38a4ee2fbfff7bf89d8ca6524b1bea7a0914dfe84bc1e694e2abc0b70f5bd0c1"
+      },
+      {
+        "path": "docs/evidence/public-beta-optimistic-contention-deployment.json",
+        "releaseDigest": "bed6f300704cf112128ac0564e515673e0aa8a4f3dd8ab99aa8172634a6ae6cf"
+      },
+      {
+        "path": "docs/evidence/public-beta-dashboard-refresh-deployment.json",
+        "releaseDigest": "eb302b712590d7840d4b125fab4b6eee0cd9cd08cc14e4eb9b6808cd56320644"
+      },
+      {
+        "path": "docs/evidence/public-beta-function-headers-deployment.json",
+        "releaseDigest": "89eb9367ad7669861d0fd8754498336f6c7ee992d8211fd84880ea2c5b11add7"
+      },
+      {
+        "path": "docs/evidence/public-beta-rational-export-retirement-deployment.json",
+        "releaseDigest": "0385c856fc9471a6dce9f8feb2cce7257854749f5d3390f6e6d7d2dbaa7342c6"
+      },
+      {
+        "path": "docs/evidence/public-beta-bulk-job-fixes-deployment.json",
+        "releaseDigest": "56ef4fa45313e818cce8cdad1e35a1cbf7b0428e3fc9f86d4d5af4f856bf42cf"
+      },
+      {
+        "path": "docs/evidence/public-beta-billing-history-deployment.json",
+        "releaseDigest": "be950e34c1bbab2de9be560f108dbeec18899aea5f119c46c025843b82202a40"
+      },
+      {
+        "path": "docs/evidence/public-beta-shark-icon-deployment.json",
+        "releaseDigest": "f93f5dbed293f4be171bf96a4b3cb2ea0efe4f036af457e4f64dc768ccf2aed2"
+      }
+    ]
+  },
+  "openOperationalIssues": [
+    {
+      "kind": "prior-audit-health-failure",
+      "status": "recovered-cause-undiagnosed",
+      "evidence": "docs/evidence/public-beta-rxdb-docs-deployment.json",
+      "publicPreviewRenewalApprovedByUser": true
+    },
+    {
+      "kind": "release-operation-readiness-window",
+      "status": "resolved",
+      "observedAt": "2026-10-12T03:28:22Z",
+      "releaseDigest": "9322c816fbcaf44f4e198ad7588a6738cdb89e327361ecdd1dad2d229336e367",
+      "summary": "The upgrade to 9322c816 failed closed at its 60-second readiness wait because opening the 8.5 GB data-plane store read every key and value to find its tenants. Commit f47587c finds them with one read per tenant: release 77c7252a upgraded in 17 seconds with the data plane listening 5 seconds after start. 77c7252a then failed only the hosted composition probe, which still expected the 503 a7fe875 had replaced with 404 (fixed in 7bc9fc0), so release e32a5ca3 superseded it.",
+      "fixCommit": "f47587c"
+    }
+  ],
+  "backupScheduling": {
+    "enabled": false,
+    "operatorRequested": true,
+    "changedAt": "2026-09-25T04:52:35.651095+00:00",
+    "existingArtifactsPreserved": true,
+    "evidence": "docs/evidence/public-beta-backups-disabled.json",
+    "publicPreviewBackupRequirement": "freshness check disabled with user approval; retained-backup verification remains required",
+    "publicAccessWithoutFreshBackupsApprovedByUser": true,
+    "upgradeCheckpointsEnabled": false,
+    "upgradeCheckpointDecisionAt": "2026-09-25T17:36:20.640427+00:00",
+    "upgradeCheckpointEvidence": "docs/evidence/public-beta-billing-history-deployment.json",
+    "backupExecutionUnchangedDuringDeployment": true,
+    "deploymentPolicy": {
+      "checkpointCreation": "never",
+      "backupTimerRestart": "never",
+      "perDeploymentSkipFlagRequired": false,
+      "installedAt": "2026-09-25T17:42:43.793904+00:00",
+      "releaseOperationSha256": "d0116621528f1ccd5318435aadf8c37aad984faad1e98f4192d634f7a13de937",
+      "evidence": "docs/evidence/public-beta-deployment-no-backups.json"
+    }
+  }
+}

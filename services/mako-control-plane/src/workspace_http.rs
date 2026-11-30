@@ -7,7 +7,7 @@ use std::{
 
 use mako_api::{
     CollectionId, ConnectCollection, ConnectMetadata, ConnectionCheckRequest,
-    ConnectionCheckResult, ConnectionCheckState, ConnectionCheckStep, DeveloperRestoreRequest,
+    ConnectionCheckResult, ConnectionCheckState, ConnectionCheckStep,
     EXPLORER_MAX_SYNC_WINDOW_SECONDS, ObservabilityPage, ProviderStatus, SyncSummary, TenantScope,
     WorkspaceDestination, WorkspaceSummary, WorkspaceSummarySection,
 };
@@ -20,7 +20,6 @@ use mako_internal_rpc::{IdentityAdminCommand, IdentityAdminOperation, IdentityAd
 use mako_service_runtime::{
     HttpApiError, HttpMethod, HttpRequest, HttpResponse, HttpRouter, RouteRegistrationError,
 };
-use serde::Deserialize;
 use serde_json::{Value, json as json_value};
 
 use crate::{
@@ -28,7 +27,7 @@ use crate::{
     http_support::{no_body, project_id, query_value, reject_unknown_query, tenant},
     management_http::{
         conflict, forbidden, invalid, json, no_payload, no_query, not_found, parse_json,
-        require_idempotency, require_json, unavailable, with_developer,
+        require_json, unavailable, with_developer,
     },
 };
 
@@ -278,7 +277,7 @@ fn workspace_summary(
             "backups".to_owned(),
             current_section(
                 now,
-                json_value!({"verifiedCount": backups.len(), "objectStorage": object_storage}),
+                json_value!({"supported": false, "reason": "physical_backup_restore_retired", "verifiedCount": backups.len(), "objectStorage": object_storage}),
             ),
         );
         json(request, 200, &WorkspaceSummary { tenant, sections })
@@ -929,26 +928,15 @@ fn request_restore(
 ) -> Result<HttpResponse, HttpApiError> {
     no_query(request)?;
     require_json(request)?;
-    let project_id = project_id(request)?;
-    let idempotency = require_idempotency(request)?.to_owned();
-    let body: RestoreRequestWire = parse_json(request)?;
-    with_developer(graph, request, |actor, now| async move {
-        let tenant = TenantScope::new(
-            project_id.clone(),
-            mako_api::EnvironmentId::parse(&body.environment_id)
-                .map_err(|_| invalid(request, "restore environment is invalid"))?,
-        );
-        let backup = graph
-            .developer_backups(&tenant, now)
-            .into_iter()
-            .find(|backup| backup.backup_id == body.request.backup_id)
-            .ok_or_else(|| not_found(request, "backup was not found"))?;
-        let view = graph
-            .developer_restore_service()
-            .request(&actor, &backup, body.request, &idempotency, now)
-            .await
-            .map_err(|error| workspace_error(request, error))?;
-        json(request, 202, &view)
+    let _: Value = parse_json(request)?;
+    with_developer(graph, request, |_, _| async move {
+        Err(HttpApiError::new(
+            501,
+            mako_api::ErrorCode::Unavailable,
+            "Physical database backup and restore are retired",
+            request.request_id(),
+            mako_api::RetryAdvice::Never,
+        ))
     })
 }
 
@@ -967,14 +955,6 @@ fn list_restores(
             .map_err(|error| workspace_error(request, error))?;
         json(request, 200, &items)
     })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct RestoreRequestWire {
-    environment_id: String,
-    #[serde(flatten)]
-    request: DeveloperRestoreRequest,
 }
 
 fn current_section(now: u64, payload: Value) -> WorkspaceSummarySection {

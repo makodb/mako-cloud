@@ -219,30 +219,21 @@ test("guard records fail-closed outcomes without a Caddy restart loop", () => {
   assert.doesNotMatch(guardUnit, /^Requires=caddy\.service$/mu);
 });
 
-test("backup freshness remains required unless explicitly disabled", () => {
-  for (const required of [undefined, true]) {
-    const state = fixture();
-    if (required !== undefined) state.context.backupFreshnessRequired = required;
-    writeJson(state.path("/etc/mako/public-preview-context.json"), state.context);
-    const stale = runDynamic(state, { backupAge: 901 });
-    assert.equal(stale.status, 1);
-    assert.match(stale.stderr, /backup age exceeded 15 minutes/);
-    const fresh = runDynamic(state, { backupAge: 900 });
-    assert.equal(fresh.status, 0, fresh.stderr);
-  }
+test("admission does not query retired backup metrics", () => {
+  const state = fixture();
+  const result = runDynamic(state);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).queries, []);
 });
 
-test("approved stale-backup preview still enforces verification, readiness, TLS and HSTS", () => {
+test("preview still enforces readiness, TLS and HSTS after backup retirement", () => {
   const state = fixture();
   state.context.backupFreshnessRequired = false;
   writeJson(state.path("/etc/mako/public-preview-context.json"), state.context);
   const accepted = runDynamic(state, { backupAge: 86400 });
   assert.equal(accepted.status, 0, accepted.stderr);
-  assert.deepEqual(JSON.parse(accepted.stdout).queries, [
-    "min(mako_storage_backup_remote_verified)",
-  ]);
+  assert.deepEqual(JSON.parse(accepted.stdout).queries, []);
   for (const [options, reason] of [
-    [{ backupVerified: 0 }, /backup verification failed/],
     [{ readiness: 503 }, /service readiness failed/],
     [{ tlsFailure: true }, /TLS rejected/],
   ]) {
@@ -256,17 +247,6 @@ test("approved stale-backup preview still enforces verification, readiness, TLS 
   assert.match(noHsts.stderr, /preview HSTS is absent/);
 });
 
-test("malformed backup freshness policy fails closed", () => {
-  for (const value of ["false", null, 0]) {
-    const state = fixture();
-    state.context.backupFreshnessRequired = value;
-    writeJson(state.path("/etc/mako/public-preview-context.json"), state.context);
-    const result = run(state.directory, "activate");
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /backup freshness policy is invalid/);
-  }
-});
-
 function runDynamic(state, options = {}) {
   const program = `
 import contextlib, json, runpy, sys
@@ -278,7 +258,7 @@ scope = guard['verify_dynamic'].__globals__
 queries = []
 def metric(query):
     queries.append(query)
-    if query == 'min(mako_storage_backup_remote_verified)':
+    if query == 'min(mako_control_sqlite_backup_remote_verified)':
         return options.get('backupVerified', 1)
     return options.get('backupAge', 901)
 class Ready:

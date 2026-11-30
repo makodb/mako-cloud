@@ -256,6 +256,8 @@ pub enum TransactionMode {
 pub enum Capability {
     PointReads,
     OrderedBoundedScans,
+    /// Retains historical versions at a read boundary; late older commits may appear.
+    RetainedSnapshots,
     StableSnapshots,
     AtomicBatches,
     AtomicConditionalWrites,
@@ -291,6 +293,8 @@ impl AdapterCapabilities {
     #[must_use]
     pub fn supports(&self, capability: Capability) -> bool {
         self.supported.contains(&capability)
+            || (capability == Capability::RetainedSnapshots
+                && self.supported.contains(&Capability::StableSnapshots))
     }
 
     #[must_use]
@@ -303,7 +307,7 @@ impl AdapterCapabilities {
         const REQUIRED: [Capability; 6] = [
             Capability::PointReads,
             Capability::OrderedBoundedScans,
-            Capability::StableSnapshots,
+            Capability::RetainedSnapshots,
             Capability::AtomicBatches,
             Capability::AtomicConditionalWrites,
             Capability::DurableRestart,
@@ -333,7 +337,8 @@ pub struct HealthReport {
     pub safe_diagnostic: Option<String>,
 }
 
-/// A stable read view that cannot observe writes committed after its creation.
+/// A retained historical read view. StableSnapshots adapters exclude later publication;
+/// RetainedSnapshots adapters may expose late commits below their captured boundary.
 #[async_trait]
 pub trait KvSnapshot: Send + Sync {
     fn id(&self) -> SnapshotId;
@@ -377,6 +382,12 @@ pub trait KvAdapter: Send + Sync {
         &self,
         mode: TransactionMode,
     ) -> StorageResult<Box<dyn KvTransaction>>;
+
+    /// Exact logical bytes for a complete tenant, or pending while bounded
+    /// reconciliation initializes an incremental total. Call off the request path.
+    async fn sample_stored_bytes(&self, range: KeyRange) -> StorageResult<Option<u64>> {
+        self.stored_bytes(range).await.map(Some)
+    }
 
     /// Stored bytes held in a half-open key range.
     ///
@@ -426,7 +437,7 @@ mod tests {
             Durability::Wal,
         );
         let missing = capabilities.missing_document_engine_requirements();
-        assert!(missing.contains(&Capability::StableSnapshots));
+        assert!(missing.contains(&Capability::RetainedSnapshots));
         assert!(missing.contains(&Capability::AtomicConditionalWrites));
         assert!(missing.contains(&Capability::DurableRestart));
     }

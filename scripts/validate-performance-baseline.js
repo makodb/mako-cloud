@@ -25,7 +25,7 @@ const expectedPaths = new Set([
 assert(report.schemaVersion === 1, "schemaVersion must be 1");
 assert(report.profile === "release", "profile must be release");
 assert(
-  report.storageAdapter === "local-rocksdb-optimistic-transactiondb",
+  ["local-rocksdb-optimistic-transactiondb", "mako-occ-2pc-rocksdb"].includes(report.storageAdapter),
   "storageAdapter must identify the local RocksDB adapter",
 );
 assert(report.durability === "sync", "durability must be sync");

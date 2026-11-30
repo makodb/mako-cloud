@@ -1,4 +1,7 @@
+mod accounting;
+
 use std::{
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
@@ -12,10 +15,10 @@ use std::{
 
 use async_trait::async_trait;
 use futures::channel::oneshot;
-use rocksdb::{
-    DBAccess, DBRawIteratorWithThreadMode, Error as RocksError, ErrorKind as RocksErrorKind,
-    OptimisticTransactionDB, OptimisticTransactionOptions, Options, ReadOptions,
-    SnapshotWithThreadMode, WriteBatchWithTransaction, WriteOptions, checkpoint::Checkpoint,
+use mako_rocksdb::{
+    DBRawIteratorWithThreadMode, Error as RocksError, ErrorKind as RocksErrorKind,
+    OptimisticTransactionDB, OptimisticTransactionOptions, Options, Outcome, ReadOptions,
+    SnapshotWithThreadMode, WriteBatch as EngineBatch, WriteOptions,
 };
 
 use crate::{
@@ -65,18 +68,25 @@ impl RocksDbConfig {
         }
         duration_millis(self.transaction_lock_timeout, "transaction_lock_timeout")?;
         duration_millis(self.transaction_expiration, "transaction_expiration")?;
+        if self.maximum_batch_operations.get() > mako_rocksdb::MAX_BATCH_OPERATIONS {
+            return Err(StorageError::invalid(
+                "rocksdb_config",
+                "batch limit exceeds engine capacity",
+            ));
+        }
         Ok(())
     }
 }
 
-/// Local durable adapter backed by RocksDB's optimistic transactional database.
+/// Mako OCC+2PC transactions over native RocksDB user rows and a durable local log.
 #[derive(Clone)]
 pub struct RocksDbAdapter {
     db: Arc<OptimisticTransactionDB>,
     config: Arc<RocksDbConfig>,
+    operation_lock: Arc<RwLock<()>>,
+    accounting: Arc<accounting::Accounting>,
     next_snapshot_id: Arc<AtomicU64>,
     error_counters: Arc<RocksErrorCounters>,
-    operation_lock: Arc<RwLock<()>>,
 }
 
 #[derive(Debug, Default)]
@@ -112,23 +122,28 @@ impl RocksDbAdapter {
         config.validate()?;
         let mut options = Options::default();
         options.create_if_missing(config.create_if_missing);
-        options.set_use_fsync(true);
-        options.set_paranoid_checks(true);
-        options.set_track_and_verify_wals_in_manifest(true);
+        options.set_max_transactions(64);
 
         let db = OptimisticTransactionDB::open(&options, &config.path)
             .map_err(|error| map_rocks_error("rocksdb_open", error, None))?;
 
+        let db = Arc::new(db);
+        let accounting = Arc::new(accounting::Accounting::open(db.clone(), &config.path)?);
         Ok(Self {
-            db: Arc::new(db),
+            db,
+            accounting,
+            operation_lock: Arc::new(RwLock::new(())),
             config: Arc::new(config),
             next_snapshot_id: Arc::new(AtomicU64::new(1)),
             error_counters: Arc::new(RocksErrorCounters::default()),
-            operation_lock: Arc::new(RwLock::new(())),
         })
     }
 
     #[must_use]
+    pub(crate) fn recovery_scan_limit(&self) -> NonZeroUsize {
+        NonZeroUsize::new(self.config.maximum_scan_items.get().min(1024)).expect("positive limit")
+    }
+
     pub fn path(&self) -> &Path {
         &self.config.path
     }
@@ -146,35 +161,16 @@ impl RocksDbAdapter {
         })
     }
 
-    pub(crate) fn create_checkpoint(&self, target: &Path) -> StorageResult<()> {
-        let _exclusive = self.operation_lock.write().map_err(|_| {
-            StorageError::new(
-                StorageErrorKind::Internal,
-                "checkpoint",
-                false,
-                "storage operation lock is unavailable",
-            )
-        })?;
-        if target.exists() {
-            return Err(StorageError::new(
-                StorageErrorKind::Conflict,
-                "checkpoint",
-                false,
-                "checkpoint target already exists",
-            ));
-        }
-        let checkpoint = Checkpoint::new(self.db.as_ref())
-            .map_err(|error| self.map_error("checkpoint", error))?;
-        checkpoint
-            .create_checkpoint(target)
-            .map_err(|error| self.map_error("checkpoint", error))
-    }
-
     fn property(&self, name: &'static str) -> StorageResult<u64> {
         self.db
             .property_int_value(name)
-            .map(Option::unwrap_or_default)
-            .map_err(|error| self.map_error("rocksdb_property", error))
+            .map_err(|error| self.map_error("rocksdb_property", error))?
+            .ok_or_else(|| {
+                StorageError::unsupported(
+                    "rocksdb_property",
+                    "required engine property is unavailable",
+                )
+            })
     }
 
     fn map_error(&self, operation: &'static str, error: RocksError) -> StorageError {
@@ -198,6 +194,25 @@ impl RocksDbAdapter {
                 "write batch exceeds adapter limit",
             ));
         }
+        let mut bytes = 0usize;
+        for operation in batch.operations() {
+            let value_bytes = match operation {
+                WriteOperation::Put { value, .. } => value.len(),
+                WriteOperation::Delete { .. } => 0,
+            };
+            bytes = bytes
+                .saturating_add(operation.key().len())
+                .saturating_add(value_bytes);
+            if operation.key().len() > mako_rocksdb::MAX_KEY_BYTES
+                || value_bytes > 16 * 1024 * 1024
+                || bytes > mako_rocksdb::MAX_BATCH_BYTES
+            {
+                return Err(StorageError::invalid(
+                    "write",
+                    "batch exceeds Mako key, value or byte capacity",
+                ));
+            }
+        }
         if batch
             .operations()
             .iter()
@@ -218,15 +233,160 @@ impl RocksDbAdapter {
         Ok(())
     }
 
-    fn transaction_options(&self) -> StorageResult<OptimisticTransactionOptions> {
-        duration_millis(
-            self.config.transaction_lock_timeout,
-            "transaction_lock_timeout",
-        )?;
-        duration_millis(self.config.transaction_expiration, "transaction_expiration")?;
-        let mut options = OptimisticTransactionOptions::new();
-        options.set_snapshot(true);
-        Ok(options)
+    fn ensure_resolved(&self) -> StorageResult<()> {
+        let pending = self.db.pending_transactions();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        Err(StorageError::new(
+            StorageErrorKind::UnknownCommit,
+            "pending_transaction",
+            false,
+            format!("resolve pending Mako transactions before accepting writes: {pending:?}"),
+        ))
+    }
+
+    fn finish_commit(&self, result: Result<(), RocksError>) -> StorageResult<()> {
+        match result {
+            Err(error) if error.kind() == RocksErrorKind::UnknownCommit => {
+                if let Some(id) = error.transaction_id() {
+                    match self.db.resolve(id) {
+                        Ok(Outcome::Commit) => return Ok(()),
+                        Ok(Outcome::Abort) => {
+                            return Err(StorageError::new(
+                                StorageErrorKind::Conflict,
+                                "transaction_commit",
+                                true,
+                                "transaction resolved as aborted",
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(self.map_error("transaction_commit", error))
+            }
+            result => result.map_err(|error| self.map_error("transaction_commit", error)),
+        }
+    }
+
+    // Only a definite abort permits another attempt. Unknown commits retain
+    // their original identity and must be resolved before any body is replayed.
+    fn retry_conflicts<T>(
+        &self,
+        mut operation: impl FnMut() -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        let started = Instant::now();
+        for attempt in 0..=64 {
+            match operation() {
+                Err(error)
+                    if error.kind == StorageErrorKind::Conflict
+                        && error.retryable
+                        && attempt < 64
+                        && started.elapsed() < self.config.transaction_lock_timeout =>
+                {
+                    let remaining = self
+                        .config
+                        .transaction_lock_timeout
+                        .saturating_sub(started.elapsed());
+                    thread::sleep(Duration::from_micros(100u64 << attempt.min(6)).min(remaining));
+                }
+                outcome => return outcome,
+            }
+        }
+        unreachable!("final attempt returns")
+    }
+
+    fn conditional_attempt(&self, request: &AtomicWrite) -> StorageResult<CompareAndWriteResult> {
+        self.ensure_resolved()?;
+        let ranges = self
+            .accounting
+            .ranges
+            .read()
+            .map_err(|_| StorageError::invalid("accounting", "range lock unavailable"))?;
+        let mut shards = BTreeSet::new();
+        for op in request.batch.operations() {
+            if let Some((_, range)) = ranges.range(..=op.key().to_vec()).next_back()
+                && range.counter_for(op.key()).is_some()
+            {
+                shards.insert(accounting::shard_for(op.key()));
+            }
+        }
+        let _shards = shards
+            .iter()
+            .map(|s| {
+                self.accounting.write_shards[*s]
+                    .lock()
+                    .map_err(|_| StorageError::invalid("accounting", "counter lock unavailable"))
+            })
+            .collect::<StorageResult<Vec<_>>>()?;
+        let transaction = self.db.transaction_opt(
+            &write_options(self.effective_durability(request.durability)),
+            &OptimisticTransactionOptions::default(),
+        );
+        let staged = (|| -> StorageResult<Option<CompareAndWriteResult>> {
+            for (index, condition) in request.conditions.iter().enumerate() {
+                let actual = transaction
+                    .get_for_update(condition.key(), true)
+                    .map_err(|e| self.map_error("condition_read", e))?;
+                let matches = match condition {
+                    KeyCondition::Missing { .. } => actual.is_none(),
+                    KeyCondition::Present { .. } => actual.is_some(),
+                    KeyCondition::ValueEquals { value, .. } => actual.as_ref() == Some(value),
+                };
+                if !matches {
+                    return Ok(Some(CompareAndWriteResult::Conflict {
+                        failed_condition: index,
+                        actual_value: actual,
+                    }));
+                }
+            }
+            let mut deltas: BTreeMap<Vec<u8>, i128> = BTreeMap::new();
+            for op in request.batch.operations() {
+                let key = op.key();
+                if let Some((_, range)) = ranges.range(..=key.to_vec()).next_back()
+                    && let Some(counter) = range.counter_for(key)
+                {
+                    let before = transaction
+                        .get_for_update(key, true)
+                        .map_err(|e| self.map_error("accounting_previous", e))?;
+                    let old = before.as_ref().map_or(0, |v| key.len() + v.len()) as i128;
+                    let new = match op {
+                        WriteOperation::Put { value, .. } => (key.len() + value.len()) as i128,
+                        WriteOperation::Delete { .. } => 0,
+                    };
+                    *deltas.entry(counter).or_default() += new - old;
+                }
+                match op {
+                    WriteOperation::Put { key, value } => transaction.put(key, value),
+                    WriteOperation::Delete { key } => transaction.delete(key),
+                }
+                .map_err(|e| self.map_error("transaction_stage", e))?;
+            }
+            for (key, delta) in deltas {
+                let before = transaction
+                    .get_for_update(&key, true)
+                    .map_err(|e| self.map_error("accounting_counter", e))?;
+                let total = accounting::decode_counter(before.as_deref())?
+                    .checked_add(delta)
+                    .ok_or_else(|| StorageError::invalid("accounting", "counter overflow"))?;
+                transaction
+                    .put(key, total.to_be_bytes())
+                    .map_err(|e| self.map_error("accounting_counter", e))?;
+            }
+            Ok(None)
+        })();
+        match staged {
+            Ok(None) => {
+                self.finish_commit(transaction.commit())?;
+                Ok(CompareAndWriteResult::Applied)
+            }
+            other => {
+                transaction
+                    .rollback()
+                    .map_err(|e| self.map_error("transaction_rollback", e))?;
+                other.map(|r| r.expect("non-commit result"))
+            }
+        }
     }
 }
 
@@ -236,9 +396,14 @@ impl KvAdapter for RocksDbAdapter {
         if key.is_empty() {
             return Err(StorageError::invalid("get", "key cannot be empty"));
         }
-        self.db
-            .get(key)
-            .map_err(|error| self.map_error("get", error))
+        // A standalone read has no write set to certify. Read one published
+        // version under a fresh HLC boundary, without contending with writers.
+        self.retry_conflicts(|| {
+            self.db
+                .snapshot()
+                .get(key)
+                .map_err(|error| self.map_error("get", error))
+        })
     }
 
     async fn scan(&self, request: ScanRequest) -> StorageResult<Vec<KeyValue>> {
@@ -266,7 +431,7 @@ impl KvAdapter for RocksDbAdapter {
             })?;
         readiness
             .recv()
-            .map_err(|_| snapshot_worker_error("snapshot"))?;
+            .map_err(|_| snapshot_worker_error("snapshot"))??;
         Ok(Box::new(RocksSnapshot {
             id,
             commands,
@@ -276,20 +441,28 @@ impl KvAdapter for RocksDbAdapter {
     }
 
     async fn write(&self, batch: WriteBatch, durability: Durability) -> StorageResult<()> {
-        let _operation = self.operation_lock.read().map_err(|_| {
-            StorageError::new(
-                StorageErrorKind::Internal,
-                "write",
-                false,
-                "storage operation lock is unavailable",
-            )
-        })?;
+        let _operation = self
+            .operation_lock
+            .read()
+            .map_err(|_| StorageError::invalid("write", "operation lock unavailable"))?;
+        self.ensure_resolved()?;
         self.validate_batch(&batch)?;
-        let rocks_batch = build_rocks_batch(&batch);
+        if !self
+            .accounting
+            .ranges
+            .read()
+            .map_err(|_| StorageError::invalid("accounting", "range lock unavailable"))?
+            .is_empty()
+        {
+            let request = AtomicWrite::unconditional(batch, durability);
+            return self
+                .retry_conflicts(|| self.conditional_attempt(&request))
+                .map(|_| ());
+        }
         let options = write_options(self.effective_durability(durability));
-        self.db
-            .write_opt(rocks_batch, &options)
-            .map_err(|error| self.map_error("write", error))
+        self.retry_conflicts(|| {
+            self.finish_commit(self.db.write_opt(build_rocks_batch(&batch), &options))
+        })
     }
 
     async fn compare_and_write(
@@ -297,70 +470,11 @@ impl KvAdapter for RocksDbAdapter {
         request: AtomicWrite,
     ) -> StorageResult<CompareAndWriteResult> {
         let _operation = self.operation_lock.read().map_err(|_| {
-            StorageError::new(
-                StorageErrorKind::Internal,
-                "compare_and_write",
-                false,
-                "storage operation lock is unavailable",
-            )
+            StorageError::invalid("compare_and_write", "operation lock unavailable")
         })?;
         request.validate()?;
         self.validate_batch(&request.batch)?;
-        let write_options = write_options(self.effective_durability(request.durability));
-        let transaction_options = self.transaction_options()?;
-        for attempt in 0..=16 {
-            let transaction = self
-                .db
-                .transaction_opt(&write_options, &transaction_options);
-
-            for (index, condition) in request.conditions.iter().enumerate() {
-                let actual = transaction
-                    .get_for_update(condition.key(), true)
-                    .map_err(|error| self.map_error("condition_read", error))?;
-                let matches = match condition {
-                    KeyCondition::Missing { .. } => actual.is_none(),
-                    KeyCondition::Present { .. } => actual.is_some(),
-                    KeyCondition::ValueEquals { value, .. } => actual.as_ref() == Some(value),
-                };
-                if !matches {
-                    transaction
-                        .rollback()
-                        .map_err(|error| self.map_error("transaction_rollback", error))?;
-                    return Ok(CompareAndWriteResult::Conflict {
-                        failed_condition: index,
-                        actual_value: actual,
-                    });
-                }
-            }
-
-            for operation in request.batch.operations() {
-                match operation {
-                    WriteOperation::Put { key, value } => transaction
-                        .put(key, value)
-                        .map_err(|error| self.map_error("transaction_put", error))?,
-                    WriteOperation::Delete { key } => transaction
-                        .delete(key)
-                        .map_err(|error| self.map_error("transaction_delete", error))?,
-                }
-            }
-            match transaction.commit() {
-                Ok(()) => return Ok(CompareAndWriteResult::Applied),
-                // Optimistic commit conflicts mean nothing was written. Start a
-                // fresh transaction and re-evaluate every condition: a competing
-                // writer normally makes this a logical CAS conflict. Do not retry
-                // ambiguous I/O or other failures, nor reuse the stale transaction.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        RocksErrorKind::Busy | RocksErrorKind::TryAgain
-                    ) && attempt < 16 =>
-                {
-                    thread::yield_now();
-                }
-                Err(error) => return Err(self.map_error("transaction_commit", error)),
-            }
-        }
-        unreachable!("the final attempt returns its commit result")
+        self.retry_conflicts(|| self.conditional_attempt(&request))
     }
 
     async fn begin_transaction(
@@ -371,6 +485,21 @@ impl KvAdapter for RocksDbAdapter {
             "begin_transaction",
             "local adapter exposes atomic compare-and-write transactions",
         ))
+    }
+
+    async fn sample_stored_bytes(&self, range: KeyRange) -> StorageResult<Option<u64>> {
+        let _exclusive = match self.operation_lock.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(_) => {
+                return Err(StorageError::invalid(
+                    "accounting",
+                    "operation lock unavailable",
+                ));
+            }
+        };
+        self.ensure_resolved()?;
+        self.accounting.sample(&range)
     }
 
     async fn stored_bytes(&self, range: KeyRange) -> StorageResult<u64> {
@@ -429,7 +558,9 @@ impl KvAdapter for RocksDbAdapter {
 
     async fn health(&self) -> StorageResult<HealthReport> {
         let started = Instant::now();
+        self.ensure_resolved()?;
         self.db
+            .snapshot()
             .get(b"\x01\x10mako-health\x00\x00")
             .map_err(|error| self.map_error("health", error))?;
         Ok(HealthReport {
@@ -445,7 +576,7 @@ impl KvAdapter for RocksDbAdapter {
             [
                 Capability::PointReads,
                 Capability::OrderedBoundedScans,
-                Capability::StableSnapshots,
+                Capability::RetainedSnapshots,
                 Capability::AtomicBatches,
                 Capability::AtomicConditionalWrites,
                 Capability::DurableRestart,
@@ -538,11 +669,16 @@ impl Drop for RocksSnapshot {
 fn serve_snapshot(
     db: Arc<OptimisticTransactionDB>,
     receiver: mpsc::Receiver<SnapshotCommand>,
-    ready: mpsc::SyncSender<()>,
+    ready: mpsc::SyncSender<StorageResult<()>>,
     error_counters: Arc<RocksErrorCounters>,
 ) {
     let snapshot = db.snapshot();
-    if ready.send(()).is_err() {
+    let captured = snapshot
+        .timestamp()
+        .map(|_| ())
+        .map_err(|error| map_rocks_error("snapshot", error, Some(error_counters.as_ref())));
+    let failed = captured.is_err();
+    if ready.send(captured).is_err() || failed {
         return;
     }
     while let Ok(command) = receiver.recv() {
@@ -589,8 +725,8 @@ fn bounded_read_options(request: &ScanRequest) -> ReadOptions {
     options
 }
 
-fn collect_iterator<D: DBAccess>(
-    mut iterator: DBRawIteratorWithThreadMode<'_, D>,
+fn collect_iterator(
+    mut iterator: DBRawIteratorWithThreadMode<'_, OptimisticTransactionDB>,
     request: &ScanRequest,
     error_counters: &RocksErrorCounters,
 ) -> StorageResult<Vec<KeyValue>> {
@@ -630,8 +766,8 @@ fn collect_iterator<D: DBAccess>(
     Ok(entries)
 }
 
-fn build_rocks_batch(batch: &WriteBatch) -> WriteBatchWithTransaction<true> {
-    let mut rocks_batch = WriteBatchWithTransaction::<true>::with_capacity_bytes(batch.len() * 64);
+fn build_rocks_batch(batch: &WriteBatch) -> EngineBatch {
+    let mut rocks_batch = EngineBatch::default();
     for operation in batch.operations() {
         match operation {
             WriteOperation::Put { key, value } => rocks_batch.put(key, value),
@@ -641,22 +777,10 @@ fn build_rocks_batch(batch: &WriteBatch) -> WriteBatchWithTransaction<true> {
     rocks_batch
 }
 
-fn write_options(durability: Durability) -> WriteOptions {
+fn write_options(_durability: Durability) -> WriteOptions {
+    // The engine upgrades every request to its synchronous durable decision log.
     let mut options = WriteOptions::default();
-    match durability {
-        Durability::Memory => {
-            options.disable_wal(true);
-            options.set_sync(false);
-        }
-        Durability::Wal => {
-            options.disable_wal(false);
-            options.set_sync(false);
-        }
-        Durability::Sync => {
-            options.disable_wal(false);
-            options.set_sync(true);
-        }
-    }
+    options.set_sync(true);
     options
 }
 
@@ -682,46 +806,26 @@ fn map_rocks_error(
     counters: Option<&RocksErrorCounters>,
 ) -> StorageError {
     let (kind, retryable, message) = match error.kind() {
-        RocksErrorKind::Corruption => (
-            StorageErrorKind::Corruption,
-            false,
-            "RocksDB reported corruption",
-        ),
-        RocksErrorKind::NotSupported | RocksErrorKind::InvalidArgument => (
-            StorageErrorKind::Unsupported,
-            false,
-            "RocksDB rejected the requested operation",
-        ),
-        RocksErrorKind::TimedOut => (
-            StorageErrorKind::Timeout,
-            true,
-            "RocksDB operation timed out",
-        ),
-        RocksErrorKind::Busy
-        | RocksErrorKind::TryAgain
-        | RocksErrorKind::Expired
-        | RocksErrorKind::Aborted => (
-            StorageErrorKind::Conflict,
-            true,
-            "RocksDB transaction could not commit",
-        ),
-        RocksErrorKind::IOError
-        | RocksErrorKind::Incomplete
-        | RocksErrorKind::ShutdownInProgress => {
-            (StorageErrorKind::Io, true, "RocksDB I/O is unavailable")
-        }
-        RocksErrorKind::NotFound => (
+        RocksErrorKind::InvalidArgument => (
             StorageErrorKind::InvalidRequest,
             false,
-            "RocksDB resource was not found",
+            "Mako rejected the request",
         ),
-        RocksErrorKind::MergeInProgress
-        | RocksErrorKind::CompactionTooLarge
-        | RocksErrorKind::ColumnFamilyDropped
-        | RocksErrorKind::Unknown => (
-            StorageErrorKind::Internal,
+        RocksErrorKind::NotSupported => (
+            StorageErrorKind::Unsupported,
             false,
-            "RocksDB reported an internal failure",
+            "Mako does not support the operation",
+        ),
+        RocksErrorKind::Busy | RocksErrorKind::TryAgain | RocksErrorKind::Aborted => {
+            (StorageErrorKind::Conflict, true, "Mako transaction aborted")
+        }
+        RocksErrorKind::IOError | RocksErrorKind::Incomplete => {
+            (StorageErrorKind::Io, false, "Mako storage is unavailable")
+        }
+        RocksErrorKind::UnknownCommit => (
+            StorageErrorKind::UnknownCommit,
+            false,
+            "Mako commit outcome is unresolved; do not replay",
         ),
     };
     if let Some(counters) = counters {
@@ -735,6 +839,11 @@ fn map_rocks_error(
             _ => {}
         }
     }
+    let message = if kind == StorageErrorKind::UnknownCommit {
+        format!("{message}; transaction={:?}", error.transaction_id())
+    } else {
+        message.to_owned()
+    };
     StorageError::new(kind, operation, retryable, message)
 }
 
@@ -754,6 +863,180 @@ mod tests {
         let mut batch = WriteBatch::new();
         batch.put(key, value);
         batch
+    }
+
+    #[test]
+    fn cloud_limits_stream_ten_thousand_rows_and_large_values() {
+        block_on(async {
+            let directory = TempDir::new().unwrap();
+            let adapter = open(&directory.path().join("db"));
+            let caps = adapter.capabilities();
+            assert!(caps.supports(Capability::RetainedSnapshots));
+            assert!(!caps.supports(Capability::StableSnapshots));
+            let mut batch = WriteBatch::new();
+            for n in 0..10_000u32 {
+                batch.put(format!("row/{n:05}"), n.to_be_bytes());
+            }
+            adapter.write(batch, Durability::Sync).await.unwrap();
+            let range = KeyRange::new(b"row/".to_vec(), b"row0".to_vec()).unwrap();
+            assert_eq!(adapter.count_keys(range.clone()).await.unwrap(), 10_000);
+            let snapshot = adapter.snapshot().await.unwrap();
+            for direction in [ScanDirection::Forward, ScanDirection::Reverse] {
+                let rows = snapshot
+                    .scan(ScanRequest::new(
+                        range.clone(),
+                        direction,
+                        NonZeroUsize::new(10_000).unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 10_000);
+                let expected = if direction == ScanDirection::Forward {
+                    b"row/00000"
+                } else {
+                    b"row/09999"
+                };
+                assert_eq!(rows[0].key, expected);
+            }
+            let value = vec![7; 12 * 1024 * 1024];
+            for n in 0..3 {
+                adapter
+                    .write(put(format!("big/{n}").as_bytes(), &value), Durability::Sync)
+                    .await
+                    .unwrap();
+            }
+            let range = KeyRange::new(b"big/".to_vec(), b"big0".to_vec()).unwrap();
+            assert_eq!(adapter.count_keys(range.clone()).await.unwrap(), 3);
+            assert_eq!(
+                adapter.stored_bytes(range).await.unwrap(),
+                3 * (value.len() + 5) as u64
+            );
+            let mut too_large = WriteBatch::new();
+            for n in 0..3 {
+                too_large.put(format!("reject/{n}"), &value);
+            }
+            assert_eq!(
+                adapter
+                    .write(too_large, Durability::Sync)
+                    .await
+                    .unwrap_err()
+                    .kind,
+                StorageErrorKind::InvalidRequest
+            );
+            assert_eq!(adapter.get(b"reject/0").await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn long_index_keys_and_maximum_native_keys_round_trip() {
+        block_on(async {
+            let directory = TempDir::new().unwrap();
+            let path = directory.path().join("db");
+            let adapter = open(&path);
+            let keyspace =
+                crate::TenantKeyspace::new(b"project".to_vec(), b"environment".to_vec()).unwrap();
+            // Embedded zero bytes exercise the codec's worst-case doubling.
+            let components = vec![vec![0; 16 * 1024]; 4];
+            let key = keyspace
+                .index_entry_key(b"collection", b"compound", &components, b"document")
+                .unwrap();
+            assert!(key.len() > 128 * 1024);
+            let maximum = vec![254; mako_rocksdb::MAX_KEY_BYTES];
+            for key in [&key, &maximum] {
+                adapter
+                    .write(put(key, b"old"), Durability::Sync)
+                    .await
+                    .unwrap();
+                let view = adapter.snapshot().await.unwrap();
+                adapter
+                    .write(put(key, b"new"), Durability::Sync)
+                    .await
+                    .unwrap();
+                assert_eq!(view.get(key).await.unwrap(), Some(b"old".to_vec()));
+                assert_eq!(adapter.get(key).await.unwrap(), Some(b"new".to_vec()));
+                for direction in [ScanDirection::Forward, ScanDirection::Reverse] {
+                    let mut upper = key.to_vec();
+                    if key == &maximum {
+                        *upper.last_mut().unwrap() = 255;
+                    } else {
+                        upper.push(0);
+                    }
+                    let range = KeyRange::new(key.to_vec(), upper).unwrap();
+                    let rows = view
+                        .scan(ScanRequest::new(
+                            range,
+                            direction,
+                            NonZeroUsize::new(1).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    assert_eq!(rows[0].key.as_slice(), key.as_slice());
+                    assert_eq!(rows[0].value, b"old");
+                }
+            }
+            drop(adapter);
+            let reopened = open(&path);
+            assert_eq!(reopened.get(&key).await.unwrap(), Some(b"new".to_vec()));
+            assert_eq!(reopened.get(&maximum).await.unwrap(), Some(b"new".to_vec()));
+        });
+    }
+
+    #[test]
+    fn uncertain_commit_resolution_never_reexecutes_the_body() {
+        struct Resolver(Option<Outcome>);
+        impl mako_rocksdb::backend::Backend for Resolver {
+            fn column_families(&self) -> Vec<(String, u64)> {
+                vec![("default".into(), 1)]
+            }
+            fn validate_write(&self, _: &WriteOptions) -> Result<(), RocksError> {
+                Ok(())
+            }
+            fn begin(&self) -> Result<Box<dyn mako_rocksdb::backend::Session>, RocksError> {
+                panic!("resolution must not start a replacement transaction")
+            }
+            fn resolve(&self, _: mako_rocksdb::TransactionId) -> Result<Outcome, RocksError> {
+                self.0
+                    .ok_or_else(|| RocksError::new(RocksErrorKind::UnknownCommit, "unavailable"))
+            }
+        }
+        let id = mako_rocksdb::TransactionId {
+            coordinator: 0,
+            worker: 0,
+            incarnation: 1,
+            attempt: 1,
+        };
+        for outcome in [Some(Outcome::Commit), Some(Outcome::Abort), None] {
+            let db = Arc::new(
+                OptimisticTransactionDB::from_backend(Arc::new(Resolver(outcome))).unwrap(),
+            );
+            let adapter = RocksDbAdapter {
+                accounting: Arc::new(accounting::Accounting::testing(db.clone())),
+                operation_lock: Arc::new(RwLock::new(())),
+                db,
+                config: Arc::new(RocksDbConfig::new("unused")),
+                next_snapshot_id: Arc::new(AtomicU64::new(1)),
+                error_counters: Arc::new(RocksErrorCounters::default()),
+            };
+            let result = adapter.finish_commit(Err(RocksError::new(
+                RocksErrorKind::UnknownCommit,
+                "lost reply",
+            )
+            .with_transaction(id)));
+            match outcome {
+                Some(Outcome::Commit) => assert!(result.is_ok()),
+                Some(Outcome::Abort) => {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind, StorageErrorKind::Conflict);
+                    assert!(error.retryable);
+                }
+                None => {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind, StorageErrorKind::UnknownCommit);
+                    assert!(!error.retryable);
+                    assert!(error.message.contains("incarnation: 1"));
+                }
+            }
+        }
     }
 
     #[test]
@@ -830,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn native_snapshot_remains_stable() {
+    fn retained_snapshot_excludes_updates_with_newer_hlc() {
         block_on(async {
             let directory = TempDir::new().expect("temporary directory");
             let adapter = open(&directory.path().join("rocksdb"));

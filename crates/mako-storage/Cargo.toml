@@ -10,6 +10,8 @@ async-trait.workspace = true
 blake3.workspace = true
 futures.workspace = true
 fs2.workspace = true
+mako-rocksdb.workspace = true
+# Native RocksDB is used only by the offline SQLite migration and crash fixtures.
 rocksdb.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

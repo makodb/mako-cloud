@@ -1,7 +1,6 @@
 import type {
   ConnectionCheckRequest,
   DeveloperRestore,
-  DeveloperRestoreRequest,
   SyncSummary,
 } from "@mako-cloud/management-sdk";
 
@@ -310,54 +309,6 @@ async function restoreRequestsList(context: CommandContext, args: CommandArgs): 
   context.out(restores.map(restoreRow), { columns: RESTORE_COLUMNS });
 }
 
-function requiredField(input: Record<string, unknown>, name: string, hint = ""): string {
-  const value = input[name];
-  if (typeof value !== "string" || value.trim() === "") {
-    throw usageError(`--input needs a non-empty "${name}"${hint}`);
-  }
-  return value.trim();
-}
-
-/**
- * Requests a restore of a backup into a new, isolated environment. The API
- * requires a step-up grant: taken from the input when present, otherwise
- * obtained by prompting for the password (or MAKO_STEP_UP_PASSWORD_FILE).
- */
-async function restoreRequestCreate(context: CommandContext, args: CommandArgs): Promise<void> {
-  const projectId = args.requireString("project");
-  const raw = await context.readJson<unknown>(args.requireString("input"), "--input");
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    throw usageError("--input must be a JSON object");
-  }
-  const fields = raw as Record<string, unknown>;
-  const environmentFallback = args.string("env") ?? context.io.env.MAKO_ENVIRONMENT_ID;
-  const environmentId =
-    typeof fields.environmentId === "string" && fields.environmentId !== ""
-      ? fields.environmentId
-      : environmentFallback;
-  if (environmentId === undefined || environmentId === "") {
-    throw usageError('--input needs a non-empty "environmentId" (or pass --env)');
-  }
-  const stepUpToken =
-    typeof fields.stepUpToken === "string" && fields.stepUpToken !== ""
-      ? fields.stepUpToken
-      : await context.stepUp();
-  const input: DeveloperRestoreRequest = {
-    environmentId,
-    backupId: requiredField(fields, "backupId"),
-    targetEnvironmentName: requiredField(fields, "targetEnvironmentName"),
-    reason: requiredField(fields, "reason"),
-    stepUpToken,
-  };
-  const client = await context.management();
-  const restore = await client.requestDeveloperRestore(projectId, input, context.idempotencyKey());
-  context.info(
-    `restore request ${restore.requestId} accepted: the new environment stays inaccessible until isolation, storage, service, and recovery checks pass; overwrite and promotion are prohibited`,
-  );
-  if (context.json) context.out(restore);
-  else context.out(restoreRow(restore));
-}
-
 export const workspaceCommands: readonly Command[] = [
   {
     path: ["workspace", "summary"],
@@ -396,42 +347,16 @@ export const workspaceCommands: readonly Command[] = [
   },
   {
     path: ["backups", "list"],
-    summary: "Verified recovery points for an environment",
+    summary: "Historical backup inventory; physical backup and restore are retired",
     operations: ["listDeveloperBackups"],
     options: TENANT_OPTIONS,
     run: backupsList,
   },
   {
     path: ["backups", "restore-requests", "list"],
-    summary: "Restore requests for a project and their verification state",
+    summary: "Historical restore requests for a project",
     operations: ["listDeveloperRestoreRequests"],
     options: PROJECT_OPTION,
     run: restoreRequestsList,
-  },
-  {
-    path: ["backups", "restore-requests", "create"],
-    summary: "Restore a verified backup into a new isolated environment (step-up verified)",
-    operations: ["requestDeveloperRestore", "verifyCurrentDeveloperPassword"],
-    options: {
-      project: { ...(PROJECT_OPTION.project as OptionSpec), required: true },
-      env: {
-        type: "string",
-        short: "e",
-        description: 'Environment to restore when the input has no "environmentId"',
-        placeholder: "<environment-id>",
-      },
-      input: {
-        type: "string",
-        required: true,
-        description:
-          'JSON with "environmentId", "backupId", "targetEnvironmentName", "reason" (and optionally "stepUpToken"): inline, @file, or - for stdin',
-        placeholder: "<@file|-|json>",
-      },
-    },
-    destructive: {
-      action: "restore a backup of project",
-      resource: (args) => args.requireString("project"),
-    },
-    run: restoreRequestCreate,
   },
 ];

@@ -38,42 +38,11 @@ impl ProductionOperatorProvider {
 
     pub(crate) fn developer_backups(
         &self,
-        tenant: &TenantScope,
-        now_unix_seconds: u64,
+        _tenant: &TenantScope,
+        _now_unix_seconds: u64,
     ) -> Vec<mako_api::DeveloperBackupView> {
-        let exact_scope = format!(
-            "{}/{}",
-            tenant.project_id().as_str(),
-            tenant.environment_id().as_str()
-        );
-        self.backup_evidence
-            .iter()
-            .filter(|backup| {
-                backup.project_id == *tenant.project_id()
-                    && backup.integrity_verified
-                    && backup.remotely_verified
-                    && (backup.protected_target == exact_scope
-                        || backup.protected_target == tenant.environment_id().as_str())
-            })
-            .take(100)
-            .map(|backup| {
-                let recovery_point = now_unix_seconds.saturating_sub(backup.age_seconds);
-                mako_api::DeveloperBackupView {
-                    backup_id: backup.backup_id.clone(),
-                    tenant: tenant.clone(),
-                    recovery_point_unix_seconds: recovery_point,
-                    verified_at_unix_seconds: recovery_point,
-                    retained_until_unix_seconds: now_unix_seconds.saturating_add(24 * 60 * 60),
-                    last_restore_drill_unix_seconds: backup.last_restore_drill_at_unix_seconds,
-                    recovery_objective_status: match backup.objective_met {
-                        Some(true) => "met",
-                        Some(false) => "missed",
-                        None => "unknown",
-                    }
-                    .to_owned(),
-                }
-            })
-            .collect()
+        // Historical operator evidence is not a currently restorable artifact.
+        Vec::new()
     }
 
     async fn section(

@@ -1793,11 +1793,6 @@ fn operator_backup_evidence() -> Vec<mako_control_plane::BackupSummary> {
 }
 
 fn operator_control_center_config() -> mako_control_plane::OperatorControlCenterConfig {
-    let enabled = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
-    };
     let allowed_diagnostic_origins = std::env::var("MAKO_OPERATOR_DIAGNOSTIC_ORIGINS")
         .ok()
         .into_iter()
@@ -1817,8 +1812,8 @@ fn operator_control_center_config() -> mako_control_plane::OperatorControlCenter
         })
         .collect::<BTreeSet<_>>();
     mako_control_plane::OperatorControlCenterConfig {
-        recovery_creation_enabled: enabled("MAKO_OPERATOR_RECOVERY_CREATE_ENABLED"),
-        recovery_promotion_enabled: enabled("MAKO_OPERATOR_RECOVERY_PROMOTE_ENABLED"),
+        recovery_creation_enabled: false,
+        recovery_promotion_enabled: false,
         allowed_diagnostic_origins,
     }
 }
@@ -2809,6 +2804,19 @@ mod tests {
         );
         assert_eq!(active["audience"], "mako-management");
         let access = active["accessToken"].as_str().expect("access token");
+        let retired = router.respond_for_test(HttpRequest::for_test(
+            HttpMethod::Post,
+            "/v1/projects/prj_abcdefgh/restore-requests",
+            vec![
+                ("authorization".to_owned(), format!("Bearer {access}")),
+                ("content-type".to_owned(), "application/json".to_owned()),
+            ],
+            br#"{"environmentId":"env_abcdefgh","backupId":"historical"}"#,
+            Some("127.0.1.1:1006".parse().unwrap()),
+        ));
+        assert_eq!(retired.status_for_test(), 501);
+        assert!(json_body(&retired).to_string().contains("retired"));
+
         let organizations = json_body(
             &dispatch(
                 &router,

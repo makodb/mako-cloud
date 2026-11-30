@@ -106,6 +106,12 @@ async function whoami(context: CommandContext): Promise<void> {
 
 export const authCommands: readonly Command[] = [
   {
+    path: ["auth", "step-up"],
+    summary: "Verify your password and print a short-lived grant for protected actions",
+    operations: ["verifyCurrentDeveloperPassword"],
+    run: async (context) => context.out({ stepUpToken: await context.stepUp() }),
+  },
+  {
     path: ["auth", "login"],
     summary: "Sign in with email and password and store the session for this profile",
     operations: ["createDeveloperSession"],

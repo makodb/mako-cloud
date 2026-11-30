@@ -5,27 +5,54 @@
   "panels": [
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "color": "red", "text": "Unavailable" },
+                "1": { "color": "yellow", "text": "Not ready" },
+                "2": { "color": "green", "text": "Healthy" }
+              }
+            }
+          ],
+          "noValue": "Unknown / stale",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "green", "value": 2 }
+            ]
+          }
+        },
+        "overrides": []
+      },
       "gridPos": { "h": 6, "w": 8, "x": 0, "y": 0 },
       "id": 1,
       "targets": [
         {
-          "expr": "min by (service) (mako_service_readiness)",
+          "expr": "min by (service) (mako_service_active{job=\"public-beta-host\"} + mako_service_readiness{job=\"public-beta-host\"}) and on() ((max(time() - node_textfile_mtime_seconds{job=\"public-beta-host\",file=\"/var/lib/mako-health/health.prom\"}) < 180) and on() (min(up{job=\"public-beta-host\"}) == 1) and on() (max(node_textfile_scrape_error{job=\"public-beta-host\"}) == 0))",
           "legendFormat": "{{service}}",
-          "refId": "A"
+          "refId": "A",
+          "instant": true
         }
       ],
       "title": "Service readiness",
-      "type": "stat"
+      "type": "stat",
+      "description": "Whole-host process and readiness checks. Missing, stale, or failed collection is unknown; tenant filters do not apply.",
+      "options": {
+        "colorMode": "background",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      }
     },
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": {}, "overrides": [] },
       "gridPos": { "h": 6, "w": 8, "x": 8, "y": 0 },
       "id": 2,
-      "targets": [
-        { "expr": "mako_service_restart_count", "legendFormat": "{{service}}", "refId": "A" }
-      ],
+      "targets": [{ "expr": "mako_service_restart_count", "legendFormat": "{{service}}", "refId": "A" }],
       "title": "Process restarts",
       "type": "timeseries"
     },
@@ -67,33 +94,58 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "Unknown",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 180 }]
+          }
+        },
+        "overrides": []
+      },
       "gridPos": { "h": 6, "w": 8, "x": 8, "y": 6 },
       "id": 5,
       "targets": [
-        { "expr": "mako_storage_backup_age_seconds", "legendFormat": "{{service}}", "refId": "A" }
+        {
+          "expr": "time() - node_textfile_mtime_seconds{job=\"public-beta-host\",file=\"/var/lib/mako-health/health.prom\"}",
+          "legendFormat": "sample age",
+          "refId": "A",
+          "instant": true
+        }
       ],
-      "title": "Verified backup age",
-      "type": "timeseries"
+      "title": "Health sample age",
+      "type": "stat"
     },
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Unknown / stale",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "color": "red", "text": "Stopped" },
+                "1": { "color": "green", "text": "Active" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
       "gridPos": { "h": 6, "w": 8, "x": 16, "y": 6 },
       "id": 6,
       "targets": [
         {
-          "expr": "mako_storage_restore_verification_success",
-          "legendFormat": "restore verified",
-          "refId": "A"
-        },
-        {
-          "expr": "mako_storage_recovery_duration_seconds",
-          "legendFormat": "recovery seconds",
-          "refId": "B"
+          "expr": "mako_public_admission_enabled and on() ((max(time() - node_textfile_mtime_seconds{job=\"public-beta-host\",file=\"/var/lib/mako-health/health.prom\"}) < 180) and on() (min(up{job=\"public-beta-host\"}) == 1) and on() (max(node_textfile_scrape_error{job=\"public-beta-host\"}) == 0))",
+          "legendFormat": "proxy active",
+          "refId": "A",
+          "instant": true
         }
       ],
-      "title": "Recovery evidence",
+      "title": "Public HTTPS proxy",
       "type": "stat"
     },
     {
@@ -199,5 +251,5 @@
   "time": { "from": "now-6h", "to": "now" },
   "title": "Mako Cloud — Public Beta Operations",
   "uid": "mako-public-beta-operations",
-  "version": 1
+  "version": 2
 }

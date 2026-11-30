@@ -154,7 +154,7 @@ verify_release() {
     ([.artifacts.files[].path] | index("bin/mako-storage-ops") != null) and
     ([.artifacts.files[].path] | index("bin/mako-control-storage-ops") != null) and
     (.storageCompatibility.controlSqlite | index(1) != null) and
-    (.storageCompatibility.tenantRocksDb | index(1) != null) and
+    (.storageCompatibility.tenantRocksDb | length > 0 and all(. == 1 or . == 2)) and
     ([.artifacts.files[].path] | index("console/index.html") != null)
   ' "$directory/manifest.json" >/dev/null || {
     echo "release does not contain a compatible service inventory" >&2
@@ -215,6 +215,19 @@ cleanup_staging() {
   fi
 }
 
+require_active_rocks_formats() {
+  local manifest=$1 root=$2 component marker format
+  for component in data-plane edge-gateway telemetry-query; do
+    [[ -d "$root/$component" ]] || continue
+    marker="$root/$component/mako-volume.json"
+    format=$(jq -er '.database_format_version | select(type == "number")' "$marker") || return 1
+    jq -e --argjson format "$format" '.storageCompatibility.tenantRocksDb | index($format) != null' "$manifest" >/dev/null || {
+      echo "release cannot read active RocksDB format $format for $component; migrate while fenced before selection" >&2
+      return 1
+    }
+  done
+}
+
 select_release() {
   local digest=$1 destination current_digest
   validate_digest "$digest"
@@ -230,6 +243,7 @@ select_release() {
       exit 1
     }
   fi
+  require_active_rocks_formats "$destination/manifest.json" /srv/mako-data/rocksdb
   current_digest=$(selected_digest current)
   if [[ -n "$current_digest" && "$current_digest" != "$digest" ]]; then
     # The selected release can predate the current service inventory. Preserve

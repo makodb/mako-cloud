@@ -55,13 +55,11 @@ export function ConsoleApp({
   developerExplorerAdminEnabled = true,
   developerDataJobsEnabled = true,
   developerSyncDetailsEnabled = true,
-  developerRestoreEnabled = true,
 }: {
   readonly developerWorkspaceEnabled?: boolean;
   readonly developerExplorerAdminEnabled?: boolean;
   readonly developerDataJobsEnabled?: boolean;
   readonly developerSyncDetailsEnabled?: boolean;
-  readonly developerRestoreEnabled?: boolean;
 }) {
   const { state } = useDeveloperAuth();
   const { route, navigate } = useConsoleRoute();
@@ -151,7 +149,6 @@ export function ConsoleApp({
                   explorerAdminEnabled={developerExplorerAdminEnabled}
                   dataJobsEnabled={developerDataJobsEnabled}
                   syncDetailsEnabled={developerSyncDetailsEnabled}
-                  restoreEnabled={developerRestoreEnabled}
                 />
               ) : (
                 <LegacyWorkspaceFallback

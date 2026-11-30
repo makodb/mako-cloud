@@ -57,6 +57,9 @@ for (const file of files) {
     panelIds.add(panel.id);
   }
   const encoded = JSON.stringify(dashboard);
+  if (/mako_(?:storage|control_sqlite)_(?:backup|restore)_/.test(encoded)) {
+    throw new Error(`${file} queries retired backup/restore metrics`);
+  }
   for (const forbiddenLabel of ["actor_id=", "request_id=", "trace_id=", "document_id="]) {
     if (encoded.includes(forbiddenLabel)) {
       throw new Error(`${file} uses forbidden high-cardinality label ${forbiddenLabel}`);
@@ -90,7 +93,6 @@ const expectedAlerts = new Set([
   "MakoControlSqliteContentionHigh",
   "MakoControlSqliteWalPressure",
   "MakoControlSqliteCapacityCritical",
-  "MakoControlSqliteBackupOrRestoreFailure",
   "MakoOperatorBreakGlassEnabled",
   "MakoOperatorAuthenticationThrottlingHigh",
   "MakoOperatorAuthenticationFailuresHigh",
@@ -113,14 +115,12 @@ const expectedAlerts = new Set([
   "MakoRocksDbDiskCritical",
   "MakoRocksDbWriteStalled",
   "MakoRocksDbCorruptionSignal",
-  "MakoRocksDbBackupStale",
-  "MakoRocksDbRestoreFailed",
   "MakoRocksDbRecoverySlow",
   "MakoServiceUnavailable",
   "MakoCertificateMetricMissing",
   "MakoCertificateExpiringSoon",
   "MakoFilesystemReserveLow",
-  "MakoRecoveryEvidenceMissing",
+  "MakoHealthCollectorStale",
   "MakoRequestLatencyHigh",
   "MakoHttpErrorRateHigh",
   "MakoAuditWriteFailure",

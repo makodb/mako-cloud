@@ -1,19 +1,17 @@
 use std::{
     collections::BTreeMap,
-    fs,
-    num::{NonZeroU32, NonZeroUsize},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use futures::executor::block_on;
 use mako_storage::{
-    BackupId, BackupRequest, DATABASE_FORMAT_VERSION, Durability, FilesystemBackupTransport,
-    KvAdapter, ManifestSigningKey, ProductionRocksDb, ProductionRocksDbConfig,
-    ProductionVolumeIdentity, RestorePolicy, SequencerKeyKind, TenantKeyspace, VolumeState,
-    WriteBatch, activate_fenced_volume, fence_production_volume, inspect_backup,
-    promote_restored_volume, provision_production_volume, read_volume_marker, restore_backup,
+    DATABASE_FORMAT_VERSION, Durability, KvAdapter, ProductionRocksDb, ProductionRocksDbConfig,
+    ProductionVolumeIdentity, SequencerKeyKind, TenantKeyspace, VolumeState, WriteBatch,
+    activate_fenced_volume, fence_production_volume, provision_production_volume,
+    read_volume_marker,
 };
 
 const QUALIFICATION_COMMIT_VALUE: &[u8] = b"mako-public-beta-qualification-v1";
@@ -32,18 +30,30 @@ fn run() -> Result<(), String> {
     let (command, arguments) = parse_arguments()?;
     match command.as_str() {
         "provision" => provision(&arguments),
-        "backup" => backup(&arguments),
         "qualify-recovery" => qualify_recovery(&arguments),
-        "inspect" | "verify" => inspect(&arguments),
-        "restore" => restore(&arguments),
         "fence" => transition(&arguments, "FENCE", VolumeState::Fenced),
-        "promote" => transition(&arguments, "PROMOTE", VolumeState::Active),
         "activate" => activate(&arguments),
+        "migrate-native" => migrate_native(&arguments),
         _ => Err(
-            "expected provision, qualify-recovery, backup, inspect, verify, restore, fence, promote, or activate"
+            "expected provision, qualify-recovery, fence, or activate; RocksDB backup/restore is retired"
                 .into(),
         ),
     }
+}
+
+fn migrate_native(arguments: &BTreeMap<String, String>) -> Result<(), String> {
+    let path = absolute_path(arguments, "database-path")?;
+    let identity = identity(arguments)?;
+    if flag(arguments, "dry-run") {
+        return mako_storage::inspect_native_migration(&path, &identity);
+    }
+    require_confirmation(arguments, "MIGRATE_NATIVE")?;
+    let receipt = mako_storage::migrate_native_volume(&path, &identity)?;
+    println!(
+        "{}",
+        serde_json::to_string(&receipt).map_err(|_| "receipt encoding failed")?
+    );
+    Ok(())
 }
 
 fn qualify_recovery(arguments: &BTreeMap<String, String>) -> Result<(), String> {
@@ -181,110 +191,6 @@ fn provision(arguments: &BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
-fn backup(arguments: &BTreeMap<String, String>) -> Result<(), String> {
-    let path = absolute_path(arguments, "database-path")?;
-    let staging_root = absolute_path(arguments, "staging-root")?;
-    let destination = absolute_path(arguments, "destination")?;
-    let identity = identity(arguments)?;
-    let backup_id = BackupId::new(required(arguments, "backup-id")?).map_err(safe_storage_error)?;
-    let created_at = optional_u64(arguments, "created-at")?.unwrap_or_else(now_unix_seconds);
-    let retention = NonZeroU32::new(optional_u32(arguments, "retention")?.unwrap_or(14))
-        .ok_or_else(|| "--retention must be positive".to_string())?;
-    if flag(arguments, "dry-run") {
-        println!(
-            "dry-run: checkpoint path={} backup={} staging={} destination={} retention={}",
-            path.display(),
-            backup_id.as_str(),
-            staging_root.display(),
-            destination.display(),
-            retention
-        );
-        return Ok(());
-    }
-    let signing_key = signing_key(arguments)?;
-    let storage = block_on(ProductionRocksDb::open(production_config(path, identity)))
-        .map_err(safe_storage_error)?;
-    let artifact = block_on(storage.create_backup(
-        BackupRequest {
-            backup_id,
-            created_at_unix_seconds: created_at,
-            staging_root,
-        },
-        &signing_key,
-    ))
-    .map_err(safe_storage_error)?;
-    let transport = FilesystemBackupTransport::new(destination).map_err(safe_storage_error)?;
-    let metrics = transport
-        .publish(&artifact, &signing_key, retention, now_unix_seconds())
-        .map_err(safe_storage_error)?;
-    println!(
-        "backup={} verified={} files={} bytes={} retained={}",
-        metrics.backup_id.as_str(),
-        metrics.verified_after_upload,
-        metrics.file_count,
-        metrics.total_bytes,
-        metrics.retained_backups
-    );
-    Ok(())
-}
-
-fn inspect(arguments: &BTreeMap<String, String>) -> Result<(), String> {
-    let artifact = absolute_path(arguments, "artifact")?;
-    let signing_key = signing_key(arguments)?;
-    let manifest = inspect_backup(&artifact, &signing_key).map_err(safe_storage_error)?;
-    println!(
-        "backup={} service={} database={} format={} created={} files={} tenants={}",
-        manifest.backup_id.as_str(),
-        manifest.identity.service,
-        manifest.identity.database_id,
-        manifest.database_format_version,
-        manifest.created_at_unix_seconds,
-        manifest.files.len(),
-        manifest.tenants.len()
-    );
-    Ok(())
-}
-
-fn restore(arguments: &BTreeMap<String, String>) -> Result<(), String> {
-    let artifact = absolute_path(arguments, "artifact")?;
-    let target = absolute_path(arguments, "target")?;
-    let identity = identity(arguments)?;
-    let now = optional_u64(arguments, "now")?.unwrap_or_else(now_unix_seconds);
-    let maximum_age = optional_u64(arguments, "maximum-age-seconds")?.unwrap_or(86_400);
-    if flag(arguments, "dry-run") {
-        println!(
-            "dry-run: restore artifact={} empty_target={} owner={} database={} maximum_age_seconds={}",
-            artifact.display(),
-            target.display(),
-            identity.service,
-            identity.database_id,
-            maximum_age
-        );
-        return Ok(());
-    }
-    require_confirmation(arguments, "RESTORE")?;
-    let signing_key = signing_key(arguments)?;
-    let report = block_on(restore_backup(
-        &artifact,
-        &target,
-        &RestorePolicy {
-            expected_identity: identity,
-            now_unix_seconds: now,
-            maximum_backup_age: Duration::from_secs(maximum_age),
-        },
-        &signing_key,
-    ))
-    .map_err(safe_storage_error)?;
-    println!(
-        "restored backup={} state={:?} files_verified={} tenants_verified={}; run promote after fencing the prior owner",
-        report.backup_id.as_str(),
-        report.state,
-        report.files_verified,
-        report.tenants_verified
-    );
-    Ok(())
-}
-
 fn transition(
     arguments: &BTreeMap<String, String>,
     confirmation: &str,
@@ -305,7 +211,6 @@ fn transition(
     require_confirmation(arguments, confirmation)?;
     let marker = match target {
         VolumeState::Fenced => fence_production_volume(&path, &identity),
-        VolumeState::Active => promote_restored_volume(&path, &identity),
         _ => unreachable!("only operator transitions are routed here"),
     }
     .map_err(safe_storage_error)?;
@@ -368,17 +273,6 @@ fn identity(arguments: &BTreeMap<String, String>) -> Result<ProductionVolumeIden
     .map_err(safe_storage_error)
 }
 
-fn signing_key(arguments: &BTreeMap<String, String>) -> Result<ManifestSigningKey, String> {
-    let path = absolute_path(arguments, "signing-key-file")?;
-    let metadata =
-        fs::metadata(&path).map_err(|_| "signing-key file is unavailable".to_string())?;
-    if !metadata.is_file() || metadata.len() > 64 * 1024 {
-        return Err("signing-key file must be a regular file no larger than 64 KiB".into());
-    }
-    let material = fs::read(path).map_err(|_| "signing-key file is unavailable".to_string())?;
-    ManifestSigningKey::new(material).map_err(safe_storage_error)
-}
-
 fn parse_arguments() -> Result<(String, BTreeMap<String, String>), String> {
     let mut values = std::env::args().skip(1);
     let command = values.next().ok_or_else(|| "missing command".to_string())?;
@@ -432,34 +326,6 @@ fn require_confirmation(
     Ok(())
 }
 
-fn optional_u64(arguments: &BTreeMap<String, String>, name: &str) -> Result<Option<u64>, String> {
-    arguments
-        .get(name)
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|_| format!("--{name} must be an unsigned integer"))
-        })
-        .transpose()
-}
-
-fn optional_u32(arguments: &BTreeMap<String, String>, name: &str) -> Result<Option<u32>, String> {
-    arguments
-        .get(name)
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|_| format!("--{name} must be an unsigned integer"))
-        })
-        .transpose()
-}
-
-fn now_unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
-}
-
 fn safe_storage_error(error: mako_storage::StorageError) -> String {
     format!(
         "kind={:?} operation={} retryable={} message={}",
@@ -469,6 +335,7 @@ fn safe_storage_error(error: mako_storage::StorageError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use tempfile::tempdir;
 
     use super::*;

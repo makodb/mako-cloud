@@ -7,10 +7,10 @@ Provide a deterministic, revisioned JSON document engine over an internal ordere
 ## Requirements
 
 ### Requirement: Backing-store conformance contract
-The document engine SHALL depend on an internal backing-store contract that provides byte-key point reads and writes, lexicographically ordered bounded scans, stable read snapshots, durable atomic write batches, and an atomic conditional-write primitive. Production SHALL satisfy that contract with local RocksDB optimistic transactions opened on one exclusively owned persistent volume. The service MUST refuse data-plane traffic when the configured adapter cannot prove those semantics.
+The document engine SHALL depend on an internal backing-store contract that provides byte-key point reads and writes, lexicographically ordered bounded scans, retained-version read views with an HLC boundary, durable atomic write batches, and an atomic conditional-write primitive. Production SHALL satisfy that contract with embedded Mako OCC+2PC transactions over RocksDB opened on one exclusively owned persistent volume. The service MUST refuse data-plane traffic when the configured adapter cannot prove those semantics.
 
 #### Scenario: Unsupported adapter is rejected
-- **WHEN** a storage adapter lacks stable snapshots or atomic conditional writes
+- **WHEN** a storage adapter lacks retained-version read views or atomic conditional writes
 - **THEN** the document service fails readiness with a diagnostic naming the unsupported capability
 
 #### Scenario: Production writes use synchronous RocksDB durability
@@ -107,7 +107,7 @@ Administrators SHALL be able to create and remove non-unique, unique, and compou
 - **THEN** the completed index includes those changes before it is marked active
 
 ### Requirement: Durable acknowledgements and snapshot reads
-An acknowledged mutation SHALL survive process restart according to the backing store's declared durability mode. Multi-key reads used for a query or replication batch SHALL observe a consistent snapshot.
+An acknowledged mutation SHALL survive process restart according to the backing store's declared durability mode. Read views SHALL exclude versions newer than their captured HLC and retain older versions across updates and deletes. A late publication at an older HLC can appear in a later read. Queries and replication reads MUST NOT claim a globally closed boundary or an atomic cross-key snapshot. Certified conditional writes retain atomicity and conflict validation.
 
 #### Scenario: Process restarts after acknowledgement
 - **WHEN** the service acknowledges a durable mutation and then restarts
@@ -115,4 +115,4 @@ An acknowledged mutation SHALL survive process restart according to the backing 
 
 #### Scenario: Concurrent write occurs during a page read
 - **WHEN** a document changes while a query page is being assembled
-- **THEN** the page reflects one consistent snapshot rather than a mixture of revisions
+- **THEN** the page excludes versions newer than its HLC boundary, while late older publications may appear; no atomic cross-key view is promised

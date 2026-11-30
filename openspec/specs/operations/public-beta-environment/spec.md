@@ -279,21 +279,12 @@ may expose their plaintext.
 - **WHEN** the control plane or edge gateway cannot prove a compatible and fresh connection to the required identity authority
 - **THEN** affected administration and invocation routes return a stable unavailable response and do not use duplicated or stale authority state
 
-### Requirement: Backups and rollback are exercised off the live paths
-The beta environment SHALL create authenticated checkpoint backups outside each
-live RocksDB path, enforce the beta backup-age objective, and verify restore to
-an empty offline target. Operators SHALL exercise service, configuration,
-policy, function, schema, signing-key, and format-compatible storage rollback
-for the exact candidate release. Restore promotion and rollback MUST be
-operator-controlled and MUST NOT overwrite the sole live copy automatically.
-
-#### Scenario: Scheduled backup completes
-- **WHEN** a healthy stateful database reaches its backup schedule
-- **THEN** an authenticated checkpoint and manifest are stored outside the live path and verified before the backup is considered successful
+### Requirement: Intact-volume recovery and rollback are qualified
+The beta environment SHALL provide no physical database backup or restore. Operators SHALL qualify intact-volume restart, acknowledged high water, tenant isolation and format-compatible rollback for the exact Mako release. Loss of the original volume MUST remain unavailable without an empty fallback.
 
 #### Scenario: Operator performs the beta recovery drill
-- **WHEN** an operator restores the selected backup to an empty target and executes the documented rollback matrix
-- **THEN** recovery, readiness, tenant-boundary, audit, and rollback evidence are recorded without destroying the original live volume
+- **WHEN** an operator restarts a fenced owner on its complete volume and executes the rollback matrix
+- **THEN** readiness, tenant-boundary, audit and rollback evidence are recorded without destroying the original volume
 
 ### Requirement: Release operations do not create backups
 Upgrade and rollback commands SHALL run without creating data-plane RocksDB
@@ -375,57 +366,12 @@ rate-limit, audit, route, or private-listener controls.
 - **WHEN** all measurements and operator drills pass for the exact deployed candidate with no exception
 - **THEN** an authorized operator may enable rate-limited public beta admission and records the approval and release digest
 
-### Requirement: Approved test preview can suspend scheduled backups
-The test deployment SHALL support an explicitly approved suspension of both
-data-plane RocksDB and control-plane SQLite backup schedules. While suspended,
-the backup timers MUST remain stopped and disabled across configuration
-convergence. Disabling scheduling MUST preserve existing backup artifacts,
-restore verification, and the live databases. Operators MUST record that new
-scheduled recovery points are no longer being produced. This is a scoped
-exception to scheduled-backup requirements for the test preview, and MUST NOT
-be represented as satisfying the qualified-beta recovery objectives.
-Release operations SHALL preserve this suspension automatically. Upgrades and
-rollbacks do not create checkpoints or restart backup schedules, as required
-by the release-operation policy above.
+### Requirement: Retired backup automation stays disabled
+Both RocksDB and SQLite physical backup schedules SHALL remain stopped and disabled across convergence. Legacy jobs SHALL be masked and their executables removed. Retained historical artifacts MUST NOT be deleted by retirement. Admission SHALL check readiness, integrity, TLS/HSTS, route isolation, authentication, authorization, audit and emergency controls without requiring retired backup metrics.
 
-Keeping public-preview admission open without fresh backups SHALL require
-explicit operator acceptance recorded for the test deployment, in addition to
-its valid preview approval. A protected boolean setting SHALL control only
-the admission guard's 15-minute backup-age check. An absent setting MUST
-require freshness; a malformed non-boolean setting MUST fail validation. Only
-an explicit false value SHALL skip the age check. Retained-backup verification,
-recorded recovery evidence, readiness, TLS/HSTS, route isolation,
-authentication, authorization, audit, integrity, and emergency admission
-controls MUST remain required.
-
-Resuming normal backup operation SHALL require re-enabling the schedules,
-verifying a new backup, and restoring freshness enforcement. The exception
-MUST NOT authorize a restore from an unverified artifact or change qualified
-beta admission thresholds.
-
-#### Scenario: Operator suspends all scheduled test backups
-- **WHEN** the approved test configuration disables backup scheduling and is applied again
-- **THEN** both data-plane and control-plane backup timers remain stopped and disabled, retained artifacts remain available, and the recorded recovery point does not advance through scheduled backups
-
-#### Scenario: Backup freshness remains the default
-- **WHEN** the freshness setting is absent or true and the newest successful backup is more than 900 seconds old
-- **THEN** the guard rejects public-preview admission and returns to source-restricted pre-gate access
-
-#### Scenario: Operator accepts public test access without fresh backups
-- **WHEN** the operator has explicitly accepted the test exception, the protected freshness setting is false, the preview approval is valid, and all remaining safeguards pass
-- **THEN** backup age alone does not close public-preview admission, while the deployment remains unqualified for full beta
-
-#### Scenario: Another safeguard fails while freshness is waived
-- **WHEN** freshness enforcement is disabled but retained-backup verification, readiness, TLS/HSTS, or another required preview safeguard fails
-- **THEN** the guard closes unrestricted admission and requires a new valid approval before preview can resume
-
-#### Scenario: Freshness configuration is malformed
-- **WHEN** the protected freshness setting contains a string, number, null, or another non-boolean value
-- **THEN** validation fails and the value cannot disable the age check
-
-#### Scenario: Operator resumes normal backup operation
-- **WHEN** the operator ends the test exception
-- **THEN** the schedules are enabled, a new backup is verified, and the preview guard again enforces the 15-minute age limit
+#### Scenario: Deployment converges after retirement
+- **WHEN** configuration converges on an installation with legacy backup jobs
+- **THEN** those jobs remain stopped and masked and no backup runner can execute
 
 ### Requirement: Operations and teardown are observable and recoverable
 The deployment SHALL expose sanitized health, certificate, resource,

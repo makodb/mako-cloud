@@ -22,7 +22,7 @@ pub enum ConformanceCheck {
     TenantIsolation,
     OrderedScans,
     AtomicBatch,
-    StableSnapshot,
+    RetainedSnapshot,
     ConditionalConflict,
     ConditionalRace,
     RestartDurability,
@@ -65,7 +65,7 @@ pub async fn run_adapter_conformance(
     let required = [
         Capability::PointReads,
         Capability::OrderedBoundedScans,
-        Capability::StableSnapshots,
+        Capability::RetainedSnapshots,
         Capability::AtomicBatches,
         Capability::AtomicConditionalWrites,
     ];
@@ -96,7 +96,10 @@ pub async fn run_adapter_conformance(
         ),
         (ConformanceCheck::OrderedScans, ConformanceOutcome::Passed),
         (ConformanceCheck::AtomicBatch, ConformanceOutcome::Passed),
-        (ConformanceCheck::StableSnapshot, ConformanceOutcome::Passed),
+        (
+            ConformanceCheck::RetainedSnapshot,
+            ConformanceOutcome::Passed,
+        ),
         (
             ConformanceCheck::ConditionalConflict,
             ConformanceOutcome::Passed,

@@ -69,7 +69,12 @@ fn main() -> ExitCode {
 
     let mut options = Options::default();
     options.create_if_missing(false);
-    let database = match DB::open(&options, database_path) {
+    let database_path = database_path.join("data");
+    let families = match DB::list_cf(&options, &database_path) {
+        Ok(families) => families,
+        Err(_) => return ExitCode::FAILURE,
+    };
+    let database = match DB::open_cf(&options, database_path, families) {
         Ok(database) => Arc::new(database),
         Err(_) => return ExitCode::FAILURE,
     };

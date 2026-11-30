@@ -68,7 +68,7 @@ inspect() {
       marker="$path/mako-volume.json"
       state=$(/usr/bin/jq -r '.state // "invalid"' "$marker" 2>/dev/null || printf invalid)
       nonempty=false
-      if [[ -f "$path/CURRENT" && -f "$path/IDENTITY" && ! -L "$path/CURRENT" && ! -L "$path/IDENTITY" ]]; then
+      if [[ -f "$path/data/CURRENT" && -f "$path/data/IDENTITY" && -f "$path/data.mako/node/log/FORMAT" && ! -L "$path/data/CURRENT" && ! -L "$path/data/IDENTITY" ]]; then
         nonempty=true
       fi
       /usr/bin/jq -n --arg service "mako-$component" --arg path "$path" --arg state "$state" --argjson nonempty "$nonempty" '{service:$service,path:$path,state:$state,nonempty:$nonempty}'
@@ -106,7 +106,13 @@ require_safe_storage() {
   for component in "${rocks_components[@]}"; do
     path=$(storage_path "$component")
     marker="$path/mako-volume.json"
-    [[ -d "$path" && ! -L "$path" && -f "$path/CURRENT" && -f "$path/IDENTITY" && -f "$marker" ]] || {
+    if [[ -f "$marker" && $(/usr/bin/jq -r .database_format_version "$marker") == 1 ]]; then
+      /usr/sbin/runuser --user "mako-$component" -- "$target_binary" migrate-native \
+        "--database-path=$path" "--service=mako-$component" \
+        "--database-id=$(database_id "$component")" --dry-run
+      continue
+    fi
+    [[ -d "$path" && ! -L "$path" && -f "$path/data/CURRENT" && -f "$path/data/IDENTITY" && -f "$path/data.mako/node/log/FORMAT" && -f "$marker" ]] || {
       echo "refusing release operation with an empty or incomplete storage path: $path" >&2
       exit 1
     }
@@ -130,11 +136,30 @@ transition_storage() {
   local binary=$1 operation=$2 confirmation=$3 component path
   for component in "${rocks_components[@]}"; do
     path=$(storage_path "$component")
+    binary=$1
+    if [[ "$operation" == fence ]]; then
+      [[ $(/usr/bin/jq -r .state "$path/mako-volume.json") == fenced ]] && continue
+      if [[ $(/usr/bin/jq -r .database_format_version "$path/mako-volume.json") == 2 ]]; then
+        binary=$target_binary
+      fi
+    fi
     /usr/sbin/runuser --user "mako-$component" -- "$binary" "$operation" \
       "--database-path=$path" \
       "--service=mako-$component" \
       "--database-id=$(database_id "$component")" \
       "--confirm=$confirmation"
+  done
+}
+
+migrate_legacy_storage() {
+  local binary=$1 component path
+  for component in "${rocks_components[@]}"; do
+    path=$(storage_path "$component")
+    if [[ $(/usr/bin/jq -r .database_format_version "$path/mako-volume.json") == 1 ]]; then
+      /usr/sbin/runuser --user "mako-$component" -- "$binary" migrate-native \
+        "--database-path=$path" "--service=mako-$component" \
+        "--database-id=$(database_id "$component")" --confirm=MIGRATE_NATIVE
+    fi
   done
 }
 
@@ -312,17 +337,32 @@ record_operation() {
 
 # Deployment never creates a database backup or restarts backup schedules.
 # Refuse a conflicting state before stopping the application services.
+backup_unit_absent() {
+  local state
+  state=$(/usr/bin/systemctl show --property=LoadState --value "$1" 2>/dev/null) || return 1
+  [[ "$state" == not-found ]]
+}
+
+stop_backup_timers() {
+  local timer
+  for timer in "${timers[@]}"; do
+    backup_unit_absent "$timer" || /usr/bin/systemctl stop "$timer"
+  done
+}
+
 require_backups_disabled() {
   local timer component unit state
   for timer in "${timers[@]}"; do
+    backup_unit_absent "$timer" && continue
     state=$(/usr/bin/systemctl is-enabled "$timer" 2>/dev/null || true)
-    [[ "$state" == disabled ]] || {
+    [[ "$state" == disabled || "$state" == masked ]] || {
       echo "release operations require disabled backup timers: $timer" >&2
       return 1
     }
   done
   for component in data-plane control-plane; do
     for unit in "mako-checkpoint-backup@$component.timer" "mako-checkpoint-backup@$component.service" "mako-checkpoint-backup-orchestrator@$component.service"; do
+      backup_unit_absent "$unit" && continue
       state=$(/usr/bin/systemctl is-active "$unit" 2>/dev/null || true)
       [[ "$state" == inactive || "$state" == failed ]] || {
         echo "release operations require stopped backup units: $unit" >&2
@@ -390,7 +430,7 @@ switch_release() {
   }
   started=$(/usr/bin/date +%s)
   snapshot_current_configuration "$current"
-  for timer in "${timers[@]}"; do /usr/bin/systemctl stop "$timer"; done
+  stop_backup_timers
   fail_closed() {
     local result=$?
     trap - EXIT
@@ -413,6 +453,7 @@ switch_release() {
     "--database=$control_database" \
     "--identity=$control_identity" >/dev/null
   transition_storage "$current_binary" fence FENCE
+  migrate_legacy_storage "$target_binary"
   if [[ "$kind" == rollback || -e "$configuration_snapshot_root/$target" ]]; then
     restore_release_configuration "$target"
   fi

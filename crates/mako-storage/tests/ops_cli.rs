@@ -103,3 +103,40 @@ fn provision_and_fence_require_confirmation_and_support_dry_run() {
         VolumeState::Active
     );
 }
+
+#[test]
+fn retired_physical_backup_commands_cannot_touch_files() {
+    let root = TempDir::new().expect("temporary root");
+    let sentinel = root.path().join("sentinel");
+    fs::write(&sentinel, b"unchanged").unwrap();
+    for command in ["backup", "restore", "inspect", "verify", "promote"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mako-storage-ops"))
+            .arg(command)
+            .arg(format!("--database-path={}", root.path().display()))
+            .arg("--dry-run")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("retired"));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn retired_sqlite_backup_commands_cannot_touch_files() {
+    let root = TempDir::new().unwrap();
+    for command in ["backup", "verify-backup", "restore", "promote"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mako-control-storage-ops"))
+            .arg(command)
+            .arg(format!(
+                "--database={}",
+                root.path().join("live.sqlite3").display()
+            ))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("retired"));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+}

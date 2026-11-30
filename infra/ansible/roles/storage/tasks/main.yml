@@ -134,12 +134,22 @@
     group: root
     mode: "0711"
   loop:
-    - "{{ mako_data_mount }}/rocksdb"
     - "{{ mako_data_mount }}/sqlite"
     - "{{ mako_data_mount }}/backup-staging"
     - "{{ mako_data_mount }}/backup-publish"
     - "{{ mako_data_mount }}/restore"
     - "{{ mako_data_mount }}/.reserve"
+  when: storage_data_label.rc == 0 or mako_prepare_data_filesystem | bool
+
+- name: Allow Mako services to sync the RocksDB parent directory
+  ansible.builtin.file:
+    path: "{{ mako_data_mount }}/rocksdb"
+    state: directory
+    owner: root
+    group: mako
+    mode: "0751"
+  # Native log publication syncs its ancestors. Read access permits opening
+  # this directory for fsync; each service volume remains owner-only 0700.
   when: storage_data_label.rc == 0 or mako_prepare_data_filesystem | bool
 
 - name: Create service-owned offline restore workspaces

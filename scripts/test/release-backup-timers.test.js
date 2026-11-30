@@ -38,7 +38,14 @@ const target = "2".repeat(64);
 
 function runSwitch(
   kind,
-  { enabled = {}, active = {}, failStorage = false, failReadiness = false, extra = [] } = {},
+  {
+    enabled = {},
+    active = {},
+    load = {},
+    failStorage = false,
+    failReadiness = false,
+    extra = [],
+  } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "mako-release-no-backups-"));
   try {
@@ -57,6 +64,12 @@ const command = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.MAKO_TEST_ROOT + "/calls.jsonl", JSON.stringify({command, args}) + "\\n");
 if (command === "systemctl") {
+  if (args[0] === "show") {
+    const state = JSON.parse(process.env.MAKO_TEST_LOAD)[args.at(-1)] ?? "loaded";
+    process.stdout.write(state + "\\n");
+    process.exit(0);
+  }
+  if (args[0] === "stop" && JSON.parse(process.env.MAKO_TEST_LOAD)[args.at(-1)] === "not-found") process.exit(5);
   if (args[0] === "is-enabled") {
     const state = JSON.parse(process.env.MAKO_TEST_ENABLED)[args.at(-1)] ?? "disabled";
     process.stdout.write(state + "\\n");
@@ -75,11 +88,19 @@ if (command === "install") fs.mkdirSync(args.at(-1), {recursive:true});
       ...process.env,
       MAKO_TEST_ROOT: root,
       MAKO_TEST_ENABLED: JSON.stringify(enabled),
+      MAKO_TEST_LOAD: JSON.stringify(load),
       MAKO_TEST_ACTIVE: JSON.stringify(active),
       MAKO_TEST_FAIL_STORAGE: String(failStorage),
       MAKO_TEST_FAIL_READINESS: String(failReadiness),
     };
-    let controller = ["usage", "require_backups_disabled", "record_operation", "switch_release"]
+    let controller = [
+      "usage",
+      "backup_unit_absent",
+      "stop_backup_timers",
+      "require_backups_disabled",
+      "record_operation",
+      "switch_release",
+    ]
       .map(definition)
       .join("\n");
     for (const [command, hostPath] of Object.entries({
@@ -119,6 +140,7 @@ validate_configuration_snapshot() { "$MAKO_TEST_EVENT" validate-configuration; }
 snapshot_current_configuration() { "$MAKO_TEST_EVENT" snapshot-configuration; }
 restore_release_configuration() { "$MAKO_TEST_EVENT" restore-configuration; }
 transition_storage() { "$MAKO_TEST_EVENT" "$2"; }
+migrate_legacy_storage() { "$MAKO_TEST_EVENT" migrate; }
 install_release_runtime_worker() { "$MAKO_TEST_EVENT" runtime-worker; }
 wait_for_readiness() { "$MAKO_TEST_EVENT" readiness; [[ "$MAKO_TEST_FAIL_READINESS" != true ]]; }
 prune_releases() { "$MAKO_TEST_EVENT" prune; }
@@ -177,6 +199,7 @@ for (const kind of ["upgrade", "rollback"]) {
         ...(kind === "rollback" ? ["validate-configuration"] : []),
         "snapshot-configuration",
         "fence",
+        "migrate",
         ...(kind === "rollback" ? ["restore-configuration"] : []),
         "runtime-worker",
         "activate",
@@ -234,3 +257,26 @@ test("deployment has no per-run checkpoint option", () => {
     assert.deepEqual(calls, []);
   }
 });
+
+for (const state of ["masked", "not-found"]) {
+  test(`deployment accepts retired backup units: ${state}`, () => {
+    const { result, calls } = runSwitch("upgrade", {
+      enabled: Object.fromEntries(timers.map((unit) => [unit, state])),
+      load: Object.fromEntries(
+        backupUnits.map((unit) => [unit, state === "not-found" ? state : "loaded"]),
+      ),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assertNoBackupStarts(calls);
+    if (state === "not-found")
+      assert.equal(
+        calls.some(
+          ({ command, args }) =>
+            command === "systemctl" &&
+            args[0] === "stop" &&
+            args.some((arg) => arg.includes("backup")),
+        ),
+        false,
+      );
+  });
+}

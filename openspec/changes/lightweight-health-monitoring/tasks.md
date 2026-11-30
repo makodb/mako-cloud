@@ -1,0 +1,5 @@
+- [x] Inspect live endpoint health and the complete metrics path.
+- [x] Replace obsolete monitoring and make health cards use fresh observations.
+- [x] Verify healthy, stale, missing, failed, unready and recovered cases in containers.
+- [x] Install and verify monitoring on the test site; record hashes and results.
+- [x] Update the book and run the relevant validators.

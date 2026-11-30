@@ -365,7 +365,7 @@ remove only the named lock file, and retry. The credential file remains intact.
 
 Set `MAKO_TOKEN` and `MAKO_ENDPOINT`. The token is used as given and never written to disk. Automation tokens (`mako-cloud auth token create`) are the intended credential: they are team-scoped, optionally narrowed to one project or environment, and carry a fixed permission list — `project_read`, `project_write`, `environment_read`, `environment_write`, `collection_write`, `policy_write`, `function_deploy`, `audit_read`, `organization_read`. A command the token's permissions do not allow fails with exit code 3 and the API's message naming the permission (`automation token lacks the environment_read permission this request needs`), or saying the request lies outside the project or environment the token is scoped to. Commands read before they write: `functions deploy` reads the function first, so a deploy token needs `environment_read` as well as `function_deploy`. A developer session token can be supplied the same way with `MAKO_TOKEN_KIND=developer_session`.
 
-Actions the console gates behind a fresh password (data explorer grants and other step-up actions) prompt on a terminal; without one, set `MAKO_STEP_UP_PASSWORD_FILE` to a file holding the password, or the command fails with exit code 3 and creates nothing.
+`mako-cloud auth step-up` verifies your password and prints a short-lived grant for protected actions. It prompts on a terminal; without one, set `MAKO_STEP_UP_PASSWORD_FILE` to a file holding the password, or the command fails with exit code 3 and creates nothing.
 
 ### Output for people and for programs
 
@@ -388,7 +388,7 @@ Errors print `error <code>: <message> | request <id>` and, when the API says so,
 
 Commands that issue a secret — public and service keys, automation tokens, function secrets, webhook signing secrets, invitation tokens — print it exactly once: as a delimited block on a terminal, as the `secret` field with `--json`, or into a file created `0600` with `--secret-file <path>`. It never appears in progress lines, errors, or the credential file.
 
-Commands that delete, suspend, retire, revoke, activate a policy, promote or roll back a deployment, restore a backup, or mutate a document require `--yes` or, on a terminal, the resource's identifier typed back. Without either they refuse with exit code 2 before sending anything.
+Commands that delete, suspend, retire, revoke, activate a policy, promote or roll back a deployment, or mutate a document require `--yes` or, on a terminal, the resource's identifier typed back. Without either they refuse with exit code 2 before sending anything.
 
 ### Scoping
 
@@ -460,11 +460,7 @@ Generated from the command registry; every command also answers `--help` with it
 
 #### `mako-cloud backups`
 
-| command | does |
-| ------- | ---- |
-| `mako-cloud backups list` | Verified recovery points for an environment |
-| `mako-cloud backups restore-requests create --project <project-id> --input <@file\|-\|json>` | Restore a verified backup into a new isolated environment (step-up verified) *(confirmed)* |
-| `mako-cloud backups restore-requests list` | Restore requests for a project and their verification state |
+Physical database backup and restore are retired for both RocksDB and SQLite. Historical inventory and request records may still be listed, but new restore requests return a nonretryable unsupported response. No scheduled recovery points are produced. Intact-volume restart is the supported recovery path.
 
 #### `mako-cloud collections`
 
@@ -2404,9 +2400,7 @@ Sync diagnostics (`mako-cloud sync summary`) contain bounded aggregates for pull
 
 ### Backups and isolated recovery
 
-Developer backup inventory (`mako-cloud backups list`) includes only tenant-verified manifests and safe recovery-point, verification, retention, drill, and objective fields; physical paths, hosts, credentials, signing material, and other tenants are excluded.
-
-A **restore request** (`mako-cloud backups restore-requests create`) requires current backup-read and restore permissions plus a password verification from the current developer session within five minutes. It creates a **new isolated environment** from the chosen backup and is quota bounded. Overwrite and promotion are always prohibited: a restore never replaces the live environment. Access to the restored environment remains disabled until tenant isolation, storage verification, service readiness, and recovery validation succeed; `restore-requests list` shows the verification state.
+Developer backup inventory and old restore-request records are historical. New restore requests are unsupported and cannot create or promote a replacement environment. Keep the complete original database volume for recovery.
 
 ### Where this is tested
 

@@ -126,16 +126,6 @@ available_bytes=${available_bytes:-0}
     printf 'mako_public_admission_enabled 0\n'
   fi
   certificate_expiry_metric
-  backup_metadata_written=false
-  for backup_metrics in /var/lib/mako-backup/*.prom; do
-    [[ -r "$backup_metrics" ]] || continue
-    if [[ "$backup_metadata_written" == false ]]; then
-      /usr/bin/cat "$backup_metrics"
-      backup_metadata_written=true
-    else
-      /usr/bin/grep --extended-regexp --invert-match '^# (HELP|TYPE) ' "$backup_metrics"
-    fi
-  done
 } >"$temporary_metrics"
 /usr/bin/chmod 0644 "$temporary_metrics"
 /usr/bin/mv --force "$temporary_metrics" "$metrics"

@@ -53,6 +53,5 @@ function hostedConfiguration(): ConsoleBootstrapOptions | undefined {
     developerExplorerAdminEnabled: featureEnabled("mako-console-developer-explorer-admin"),
     developerDataJobsEnabled: featureEnabled("mako-console-developer-data-jobs"),
     developerSyncDetailsEnabled: featureEnabled("mako-console-developer-sync-details"),
-    developerRestoreEnabled: featureEnabled("mako-console-developer-restore"),
   };
 }

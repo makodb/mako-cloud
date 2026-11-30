@@ -23,6 +23,8 @@ test("every developer-facing operation has a command and every command operation
   const document = yaml.load(
     await readFile(join(repositoryDirectory, "api/openapi/mako-cloud-v1.yaml"), "utf8"),
   );
+  assert.equal(document.paths["/v1/projects/{projectId}/restore-requests"].post.deprecated, true);
+  assert.ok(document.paths["/v1/projects/{projectId}/restore-requests"].post.responses["501"]);
   const expected = developerFacingOperations(document);
   const covered = commandOperations(commands);
   const all = new Set();

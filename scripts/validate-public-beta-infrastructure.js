@@ -33,9 +33,7 @@ const [
   hostFirewall,
   emergencyFirewall,
   serviceUnit,
-  backupUnit,
-  backupOrchestratorUnit,
-  backupOrchestrator,
+  backupRetirement,
   healthUnit,
   healthCollector,
   groupVariables,
@@ -68,9 +66,7 @@ const [
   read("infra/proxmox/public-beta/firewall/mako-vm124.nft"),
   read("infra/proxmox/public-beta/firewall/mako-vm124-admission-stop.nft"),
   read("infra/ansible/roles/runtime/templates/mako-service.service.j2"),
-  read("infra/ansible/roles/backup/files/mako-checkpoint-backup@.service"),
-  read("infra/ansible/roles/backup/files/mako-checkpoint-backup-orchestrator@.service"),
-  read("infra/ansible/roles/backup/files/mako-checkpoint-backup-orchestrate"),
+  read("infra/ansible/roles/backup/tasks/main.yml"),
   read("infra/ansible/roles/observability/files/mako-health-collect.service"),
   read("infra/ansible/roles/observability/templates/mako-health-collect"),
   read("infra/ansible/group_vars/public_beta.yml"),
@@ -120,16 +116,11 @@ assert(
 assert(plan.checks.conflictFree === true, "retained provisioning plan is not conflict-free");
 validateCloudInit({ metaData, networkData, userData });
 validateFirewalls({ guestFirewall, hostFirewall, emergencyFirewall });
-validateUnits({ serviceUnit, backupUnit, backupOrchestratorUnit, healthUnit });
+validateUnits({ serviceUnit, healthUnit });
 validateMixedStorageReleaseOperation(releaseOperation, runtimeTasks);
 validateReleaseRetention(releaseOperation, releaseManager);
-assert(
-  backupOrchestrator.includes('lock_file="$' + '{status_root}/checkpoint-transfer.lock"') &&
-    backupOrchestrator.includes("/usr/bin/flock --exclusive --wait 240 9") &&
-    backupOrchestrator.indexOf("/usr/bin/flock --exclusive --wait 240 9") <
-      backupOrchestrator.indexOf('/usr/bin/systemctl stop "$application"'),
-  "component checkpoint transfers are not serialized before service shutdown",
-);
+assert(backupRetirement.includes("masked: true") && backupRetirement.includes("state: stopped"),
+  "retired backup automation must stay stopped and masked");
 assert(
   healthCollector.includes("mako_certificate_expiry_unixtime_seconds"),
   "health collector omits the public certificate expiry metric",
@@ -278,7 +269,7 @@ function validateFirewalls({ guestFirewall, hostFirewall, emergencyFirewall }) {
   );
 }
 
-function validateUnits({ serviceUnit, backupUnit, backupOrchestratorUnit, healthUnit }) {
+function validateUnits({ serviceUnit, healthUnit }) {
   for (const required of [
     "User={{ item.name }}",
     "Group={{ item.name }}",
@@ -295,8 +286,6 @@ function validateUnits({ serviceUnit, backupUnit, backupOrchestratorUnit, health
   ])
     assert(serviceUnit.includes(required), `application unit omits ${required}`);
   for (const [name, source] of [
-    ["backup", backupUnit],
-    ["backup orchestrator", backupOrchestratorUnit],
     ["health collector", healthUnit],
   ]) {
     for (const required of [
@@ -310,7 +299,6 @@ function validateUnits({ serviceUnit, backupUnit, backupOrchestratorUnit, health
     ])
       assert(source.includes(required), `${name} unit omits ${required}`);
   }
-  assert(backupUnit.includes("User=mako-%i"), "backup unit does not use its storage owner");
   assert(healthUnit.includes("User=mako-health"), "health collector is not non-root");
 }
 
@@ -651,20 +639,8 @@ function validateCustomDomainInfrastructure({ caddyTemplate, guestFirewall, serv
     !/access-control-/iu.test(caddyTemplate),
     "Caddy emits its own Access-Control header; CORS is the services' decision",
   );
-  // These exact matchers select body ceilings only; the Caddy validator checks
-  // their path equivalence and limits. They must never select upstream routes.
-  const routingMatchers = caddyTemplate
-    .replace(
-      /@data_job_upload \{\n\t\tmethod PUT\n\t\tpath_regexp data_job_upload [^\n]+\n\t\}/u,
-      "",
-    )
-    .replace(
-      /@ordinary_request \{\n\t\tnot \{\n\t\t\tmethod PUT\n\t\t\tpath_regexp ordinary_request [^\n]+\n\t\t\}\n\t\}/u,
-      "",
-    );
   assert(
-    !/reverse_proxy @(?:data_job_upload|ordinary_request)\b/u.test(caddyTemplate) &&
-      !/^\t*(?:@\w+ )?(?:not )?method\s/mu.test(routingMatchers),
+    !/^\t*(?:@\w+ )?(?:not )?method\s/mu.test(caddyTemplate),
     "a site filters by method, which would drop OPTIONS preflights",
   );
   // The verifier's resolver is the host's stub resolver on loopback by

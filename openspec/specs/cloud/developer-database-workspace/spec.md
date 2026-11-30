@@ -69,22 +69,22 @@ The workspace SHALL compare observed supported client-version classes and select
 - **THEN** the dashboard identifies the supported range and links to the matching upgrade guidance without exposing a raw client identifier
 
 ### Requirement: Tenant-scoped backup inventory
-Authorized project members SHALL be able to view backups and restore drills that protect their selected project environment, including creation time, recovery point, verification state, retention expiry, and safe recovery-objective status. They MUST NOT see physical storage paths, backup credentials, signing material, unrelated tenant inventory, or infrastructure-wide capacity.
+Physical database backup/restore SHALL be retired. The production developer backup inventory SHALL return no currently restorable artifacts. Historical request records MAY remain visible only within their authorized project scope and MUST NOT imply current backup coverage.
 
 #### Scenario: Developer views verified backups
 - **WHEN** an authorized developer opens backups for an environment
-- **THEN** the workspace lists only backups whose protected inventory includes that project environment and shows their verification and retention state
+- **THEN** the workspace identifies physical backup/restore as retired and offers no restore form
 
 ### Requirement: Guarded developer restore request
-An authorized project owner or administrator SHALL be able to request restoration of a verified recovery point into a new isolated recovery environment within the same project. The request MUST show impact and quota requirements, require recent step-up authentication and confirmation, create an auditable asynchronous job, and prevent use of the restored environment until platform verification succeeds. In-place overwrite or production promotion MUST remain an operator-controlled workflow.
+Physical restore requests SHALL be rejected without creating a job. Authenticated callers of the retired endpoint SHALL receive HTTP 501 with non-retryable advice. CLI and console flows MUST NOT offer new physical restore requests.
 
 #### Scenario: Developer requests a recovery environment
-- **WHEN** a stepped-up authorized member selects a verified backup and confirms a new recovery-environment name and impact
-- **THEN** the system creates a tenant-scoped restore request, reports progress, and exposes the environment only after isolation and verification succeed
+- **WHEN** a developer invokes the retired physical restore endpoint
+- **THEN** the system reports unsupported and creates no recovery job
 
 #### Scenario: Developer requests in-place restore
-- **WHEN** a developer attempts to target an existing environment or promote restored storage directly
-- **THEN** the system rejects the request and directs the developer to the separately authorized operator recovery process
+- **WHEN** a developer attempts to overwrite an existing environment from a physical backup
+- **THEN** the system rejects the request without touching stored data
 
 ### Requirement: Workspace context and accessibility
 Workspace URLs SHALL preserve safe team, project, environment, destination, filter, and time context without secrets, tokens, raw email addresses, or document content. Navigation, summaries, setup instructions, diagnostic tables, and recovery progress SHALL be keyboard accessible and usable with assistive technology.

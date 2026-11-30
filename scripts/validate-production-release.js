@@ -12,8 +12,8 @@ const performance = JSON.parse(await readFile(performancePath, "utf8"));
 
 assert(qualification.schemaVersion === 1, "qualification schemaVersion must be 1");
 assert(
-  qualification.topology === "single-node-local-rocksdb",
-  "qualification topology must be single-node-local-rocksdb",
+  qualification.topology === "single-node-mako-rocksdb",
+  "qualification topology must be single-node-mako-rocksdb",
 );
 assert(qualification.storage?.filesystemType, "the qualified filesystem type must be recorded");
 assert(qualification.storage?.persistent === true, "qualification must run on persistent storage");
@@ -40,8 +40,8 @@ for (const name of [
   "lockAndEmptyFallback",
   "compactionAndRetention",
   "tenantIsolation",
-  "backupCorruption",
-  "restoreAndPromotion",
+  "retiredBackupCommands",
+  "completeVolumeRecovery",
   "previousBinaryRollback",
 ]) {
   assert(evidence[name] === true, `missing passing qualification evidence: ${name}`);
@@ -51,27 +51,13 @@ assert(evidence.acknowledgedWriteLoss === 0, "acknowledged write loss must be ze
 assert(evidence.integrityFailures === 0, "integrity failures must be zero");
 
 assert(
-  qualification.observed?.backupAgeSeconds <= qualification.thresholds?.maximumBackupAgeSeconds,
-  "observed backup age exceeds the release threshold",
-);
-assert(
-  qualification.observed?.recoveryPointExposureSeconds <=
-    qualification.thresholds?.maximumRecoveryPointExposureSeconds,
-  "observed recovery-point exposure exceeds the release threshold",
-);
-assert(
   qualification.observed?.sameVolumeRecoverySeconds <=
     qualification.thresholds?.maximumSameVolumeRecoverySeconds,
   "same-volume recovery exceeds the release threshold",
 );
-assert(
-  qualification.observed?.replacementRestoreSeconds <=
-    qualification.thresholds?.maximumReplacementRestoreSeconds,
-  "replacement restore exceeds the release threshold",
-);
 
 assert(
-  performance.storageAdapter === "local-rocksdb-optimistic-transactiondb",
+  performance.storageAdapter === "mako-occ-2pc-rocksdb",
   "performance report must use the production RocksDB adapter",
 );
 assert(performance.durability === "sync", "performance report must use sync durability");

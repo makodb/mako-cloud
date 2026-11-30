@@ -3555,7 +3555,10 @@ export interface paths {
         };
         get: operations["listDeveloperRestoreRequests"];
         put?: never;
-        /** Request a stepped-up restore into a new isolated environment only */
+        /**
+         * Retired physical restore endpoint; always returns an error
+         * @deprecated
+         */
         post: operations["requestDeveloperRestore"];
         delete?: never;
         options?: never;
@@ -4832,6 +4835,8 @@ export interface components {
             redirectUrls: string[];
             magicLinks: components["schemas"]["MagicLinkSettings"];
             emailVerification: components["schemas"]["EmailVerificationSettings"];
+            /** @description Keep application sessions active until explicit revocation. */
+            persistentSessions?: boolean;
             /** Format: int64 */
             version: number;
         };
@@ -4851,6 +4856,8 @@ export interface components {
             magicLinks: components["schemas"]["MagicLinkSettings"];
             /** @description Omitted means verification is off. */
             emailVerification?: components["schemas"]["EmailVerificationSettings"];
+            /** @description Omitted preserves the installed session policy. */
+            persistentSessions?: boolean;
         };
         ProviderSignInStartRequest: {
             /** Format: uri */
@@ -12975,15 +12982,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Restore request created */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DeveloperRestore"];
-                };
-            };
+            501: components["responses"]["ApiError"];
             default: components["responses"]["ApiError"];
         };
     };

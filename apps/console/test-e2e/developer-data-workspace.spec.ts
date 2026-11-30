@@ -25,7 +25,6 @@ test.beforeEach(async ({ page }) => {
       developerExplorerAdminEnabled: true,
       developerDataJobsEnabled: true,
       developerSyncDetailsEnabled: true,
-      developerRestoreEnabled: true,
     };
   });
 });
@@ -795,10 +794,9 @@ test("Connect uses live metadata and renders safe compatibility remediation", as
   });
 });
 
-test("sync filters and isolated restore safeguards remain tenant scoped", async ({ page }) => {
+test("sync filters remain tenant scoped and physical restore controls are retired", async ({ page }) => {
   const syncQueries: URLSearchParams[] = [];
   let restoreInput: Record<string, unknown> | undefined;
-  let restoreCreated = false;
   await page.route("**/v1/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -831,7 +829,7 @@ test("sync filters and isolated restore safeguards remain tenant scoped", async 
     }
     if (path.endsWith("/backups")) return json(route, [backup()]);
     if (path === `/v1/projects/${PROJECT_ID}/restore-requests` && request.method() === "GET")
-      return json(route, restoreCreated ? [restore()] : []);
+      return json(route, [restore()]);
     if (path === "/v1/developer-auth/sessions/current/actions/verify-password")
       return json(route, {
         token: "dst1_short_lived_step_up",
@@ -839,7 +837,6 @@ test("sync filters and isolated restore safeguards remain tenant scoped", async 
       });
     if (path === `/v1/projects/${PROJECT_ID}/restore-requests` && request.method() === "POST") {
       restoreInput = request.postDataJSON() as Record<string, unknown>;
-      restoreCreated = true;
       return json(route, restore(), 201);
     }
     return json(route, { error: "unhandled" }, 500);
@@ -862,21 +859,10 @@ test("sync filters and isolated restore safeguards remain tenant scoped", async 
 
   await page.goto(`/projects/${PROJECT_ID}/environments/${ENVIRONMENT_ID}/backups`);
   await expect(page.getByText("backup_verified01", { exact: true })).toBeVisible();
-  await expect(page.getByText("Overwrite and promotion are prohibited.")).toBeVisible();
-  await page.getByLabel("New environment name").fill("isolated-review");
-  await page.getByLabel("Reason").fill("Validate the recovery point without touching production");
-  await page.getByLabel("Confirm your developer password").fill("correct horse battery staple");
-  await page.getByRole("button", { name: "Request recovery" }).click();
+  await expect(page.getByRole("heading", { name: "Backup and restore retired" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Request recovery" })).toHaveCount(0);
   await expect(page.getByText("env_recovery_safe01")).toBeVisible();
-  expect(restoreInput).toMatchObject({
-    environmentId: ENVIRONMENT_ID,
-    backupId: "backup_verified01",
-    targetEnvironmentName: "isolated-review",
-    stepUpToken: "dst1_short_lived_step_up",
-  });
-  expect(restoreInput).not.toHaveProperty("overwritePermitted");
-  expect(restoreInput).not.toHaveProperty("promotionPermitted");
-  expect(restoreInput).not.toHaveProperty("targetEnvironmentId");
+  expect(restoreInput).toBeUndefined();
 });
 
 function project() {
@@ -973,7 +959,7 @@ function exportJob() {
     },
   });
 }
-function dataJob(input: Record<string, unknown>) {
+function dataJob<T extends Record<string, unknown>>(input: T) {
   return {
     tenant: { projectId: PROJECT_ID, environmentId: ENVIRONMENT_ID },
     collectionId: "todos",

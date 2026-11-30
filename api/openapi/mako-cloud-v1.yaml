@@ -6287,7 +6287,8 @@ paths:
     post:
       tags: [Developer Workspace]
       operationId: requestDeveloperRestore
-      summary: Request a stepped-up restore into a new isolated environment only
+      deprecated: true
+      summary: Retired physical restore endpoint; always returns an error
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
@@ -6297,14 +6298,11 @@ paths:
             schema:
               $ref: "#/components/schemas/DeveloperRestoreRequest"
       responses:
-        "202":
-          description: Restore request created
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/DeveloperRestore"
+        "501":
+          $ref: "#/components/responses/ApiError"
         default:
           $ref: "#/components/responses/ApiError"
+
 components:
   securitySchemes:
     managementBearer:
@@ -9172,6 +9170,9 @@ components:
           $ref: "#/components/schemas/MagicLinkSettings"
         emailVerification:
           $ref: "#/components/schemas/EmailVerificationSettings"
+        persistentSessions:
+          type: boolean
+          description: Keep application sessions active until explicit revocation.
         version:
           type: integer
           format: int64
@@ -9230,6 +9231,9 @@ components:
         emailVerification:
           $ref: "#/components/schemas/EmailVerificationSettings"
           description: Omitted means verification is off.
+        persistentSessions:
+          type: boolean
+          description: Omitted preserves the installed session policy.
     ProviderSignInStartRequest:
       type: object
       additionalProperties: false

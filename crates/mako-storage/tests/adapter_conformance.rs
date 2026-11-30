@@ -86,7 +86,7 @@ fn memory_adapter_passes_supported_conformance_checks() {
     assert!(report.passed(ConformanceCheck::TenantIsolation));
     assert!(report.passed(ConformanceCheck::OrderedScans));
     assert!(report.passed(ConformanceCheck::AtomicBatch));
-    assert!(report.passed(ConformanceCheck::StableSnapshot));
+    assert!(report.passed(ConformanceCheck::RetainedSnapshot));
     assert!(report.passed(ConformanceCheck::ConditionalConflict));
     assert!(report.passed(ConformanceCheck::ConditionalRace));
     assert!(report.skipped(ConformanceCheck::RestartDurability));
@@ -104,7 +104,7 @@ fn rocksdb_adapter_passes_every_conformance_check() {
         ConformanceCheck::TenantIsolation,
         ConformanceCheck::OrderedScans,
         ConformanceCheck::AtomicBatch,
-        ConformanceCheck::StableSnapshot,
+        ConformanceCheck::RetainedSnapshot,
         ConformanceCheck::ConditionalConflict,
         ConformanceCheck::ConditionalRace,
         ConformanceCheck::RestartDurability,
@@ -125,7 +125,7 @@ fn sqlite_adapter_passes_every_conformance_check() {
         ConformanceCheck::TenantIsolation,
         ConformanceCheck::OrderedScans,
         ConformanceCheck::AtomicBatch,
-        ConformanceCheck::StableSnapshot,
+        ConformanceCheck::RetainedSnapshot,
         ConformanceCheck::ConditionalConflict,
         ConformanceCheck::ConditionalRace,
         ConformanceCheck::RestartDurability,
@@ -160,7 +160,7 @@ fn production_rocksdb_configuration_passes_every_conformance_check() {
         ConformanceCheck::TenantIsolation,
         ConformanceCheck::OrderedScans,
         ConformanceCheck::AtomicBatch,
-        ConformanceCheck::StableSnapshot,
+        ConformanceCheck::RetainedSnapshot,
         ConformanceCheck::ConditionalConflict,
         ConformanceCheck::ConditionalRace,
         ConformanceCheck::RestartDurability,

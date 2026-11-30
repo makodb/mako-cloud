@@ -6,6 +6,8 @@ pub enum StorageErrorKind {
     InvalidRequest,
     Unsupported,
     Conflict,
+    /// The saved transaction identity must be resolved; the body cannot be retried.
+    UnknownCommit,
     Unavailable,
     Timeout,
     Corruption,

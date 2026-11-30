@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "recordedAt": "2026-11-29T18:50:22.569456+00:00",
+  "applicationReleaseDigest": "55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4",
+  "scope": "Private liveness/readiness, metrics freshness and monitoring configuration; detailed engine metrics still have tracked producer gaps.",
+  "installation": {
+    "recordedAt": "2026-11-29T18:49:37.030716+00:00",
+    "applicationRelease": "55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4",
+    "servicePidsBefore": {
+      "mako-data-plane": "946545",
+      "mako-control-plane": "910200",
+      "mako-edge-gateway": "910196",
+      "mako-telemetry-query": "910195"
+    },
+    "files": [
+      {
+        "path": "/home/mako-runtime/.config/mako-cloud/prometheus-rules/mako-cloud-alerts.yaml",
+        "sha256": "09caa97c3b9dcfd40939c1871adef3d2d7a29ed9ff6fc03d1d355d05e2e6640b",
+        "previousSha256": "18189c0aed51cf6ca7aca20fcf6621b73d9562fc960f69bc4bba2bf96a0a0bcf"
+      },
+      {
+        "path": "/home/mako-runtime/.config/mako-cloud/grafana-dashboards/service-health.json",
+        "sha256": "02658630f74cb48af03d2eeaa5d86164c1031f495951ba8c351e37f01aee3d5c",
+        "previousSha256": "5ff6682998d6f73eebb292e4643faac72c13d51278a702be98c695bd75ac4f7c"
+      },
+      {
+        "path": "/home/mako-runtime/.config/mako-cloud/grafana-dashboards/public-beta-operations.json",
+        "sha256": "bdbeebcba6a6f0a0da06d3248662ff9a60b7d27147f56827eb04688ae9a6907b",
+        "previousSha256": "afda8a5a21a0a4685b202a7fffad4e7acd7c3b77f0db5fba6b37235508ad19a2"
+      },
+      {
+        "path": "/home/mako-runtime/.config/mako-cloud/grafana-dashboards/production-rocksdb.json",
+        "sha256": "0b2cbc79c2c64b21cbad2f248820c9b9ba2e9aa75e5d558e35073f13a379dfb8",
+        "previousSha256": "b8e56b2de440ffd4d9191bce976c1dc4404fd2f515b051c3fe2997bae7cb9428"
+      },
+      {
+        "path": "/home/mako-runtime/.config/mako-cloud/grafana-dashboards/control-plane-sqlite.json",
+        "sha256": "9f73d26767b1b141743d3e5df4023c7f022c01220aa0954ed9e17e93437d4db7",
+        "previousSha256": "85219d919847db2d2a76c5e61db08a2322712b5653c4478b5893871e82554313"
+      }
+    ],
+    "reloadStartedAtUnixSeconds": 1795978177.0735784,
+    "servicePidsAfter": {
+      "mako-data-plane": "946545",
+      "mako-control-plane": "910200",
+      "mako-edge-gateway": "910196",
+      "mako-telemetry-query": "910195"
+    }
+  },
+  "verification": {
+    "recordedAt": "2026-11-29T18:50:22.569456+00:00",
+    "status": "passed",
+    "services": {
+      "mako-data-plane": {
+        "liveness": "ok",
+        "readiness": "ready",
+        "pidUnchanged": true
+      },
+      "mako-control-plane": {
+        "liveness": "ok",
+        "readiness": "ready",
+        "pidUnchanged": true
+      },
+      "mako-edge-gateway": {
+        "liveness": "ok",
+        "readiness": "ready",
+        "pidUnchanged": true
+      },
+      "mako-telemetry-query": {
+        "liveness": "ok",
+        "readiness": "ready",
+        "pidUnchanged": true
+      }
+    },
+    "dashboards": [
+      "mako-service-health",
+      "mako-public-beta-operations",
+      "mako-production-rocksdb",
+      "mako-control-sqlite"
+    ],
+    "healthCards": {
+      "mako-control-plane": "Healthy",
+      "mako-data-plane": "Healthy",
+      "mako-edge-gateway": "Healthy",
+      "mako-telemetry-query": "Healthy"
+    },
+    "sampleAgeSeconds": 57.71399998664856,
+    "activeAlerts": [],
+    "publicHttpsStatus": 200,
+    "applicationRelease": "55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4"
+  },
+  "sourceFiles": [
+    {
+      "source": "infra/local/prometheus-rules/mako-cloud-alerts.yaml",
+      "sha256": "09caa97c3b9dcfd40939c1871adef3d2d7a29ed9ff6fc03d1d355d05e2e6640b"
+    },
+    {
+      "source": "infra/local/grafana/dashboards/service-health.json",
+      "sha256": "02658630f74cb48af03d2eeaa5d86164c1031f495951ba8c351e37f01aee3d5c"
+    },
+    {
+      "source": "infra/local/grafana/dashboards/public-beta-operations.json",
+      "sha256": "bdbeebcba6a6f0a0da06d3248662ff9a60b7d27147f56827eb04688ae9a6907b"
+    },
+    {
+      "source": "infra/local/grafana/dashboards/production-rocksdb.json",
+      "sha256": "0b2cbc79c2c64b21cbad2f248820c9b9ba2e9aa75e5d558e35073f13a379dfb8"
+    },
+    {
+      "source": "infra/local/grafana/dashboards/control-plane-sqlite.json",
+      "sha256": "9f73d26767b1b141743d3e5df4023c7f022c01220aa0954ed9e17e93437d4db7"
+    }
+  ],
+  "prometheusTests": {
+    "cases": 7,
+    "status": "passed",
+    "entryPoint": "scripts/test-health-monitoring.js",
+    "casesCovered": [
+      "fresh health",
+      "collector stopped",
+      "health file missing",
+      "exporter unreachable",
+      "health file unreadable",
+      "service unready",
+      "collector recovers"
+    ]
+  },
+  "evidence": [
+    "docs/evidence/health-monitoring/promtool-2.log.gz",
+    "docs/evidence/health-monitoring/final-validation.log.gz"
+  ]
+}

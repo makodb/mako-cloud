@@ -38,7 +38,6 @@ import {
 } from "react";
 
 import type {
-  CreateOperatorRecoveryJobRequest,
   OperatorActivityPage,
   OperatorAlertPage,
   OperatorIncident,
@@ -611,7 +610,6 @@ function InventoryPage({
       {showRecovery ? (
         <>
           <RecoveryJobsPanel />
-          <RecoveryRequestPanel />
         </>
       ) : null}
     </WorkspacePage>
@@ -786,7 +784,7 @@ function RecoveryJobsPanel() {
     <Card>
       <CardHeader>
         <Eyebrow>Durable state machine</Eyebrow>
-        <CardTitle>Recovery jobs</CardTitle>
+        <CardTitle>Historical recovery jobs</CardTitle>
         <CardAction>
           <ReloadButton reload={resource.reload} pending={resource.status === "loading"} />
         </CardAction>
@@ -861,9 +859,8 @@ function RecoveryJobsPanel() {
             </dl>
             <Alert variant="warning" role="note">
               <AlertDescription className="block">
-                Restore verification and promotion can run only through the approved server
-                executor. The browser cannot claim verification or submit an arbitrary command or
-                path.
+                Physical database backup, restore, and promotion are retired. These records are
+                retained for inspection only.
               </AlertDescription>
             </Alert>
             <div className="flex flex-wrap gap-2">
@@ -1280,97 +1277,6 @@ function IncidentDetail({
         )}
       </CardContent>
     </Card>
-  );
-}
-
-function RecoveryRequestPanel() {
-  const client = useOperatorClient();
-  const { state } = useOperatorAuth();
-  const id = useId();
-  const [result, setResult] = useState<string | null>(null);
-  const [failure, setFailure] = useState<ConsoleApiFailure | null>(null);
-  const [pending, setPending] = useState(false);
-  if (state.status !== "authenticated") return null;
-  return (
-    <Disclosure summary="Request a gated recovery job">
-      <p className="m-0 text-sm text-muted-foreground">
-        Creation and promotion have independent server-side feature gates.
-      </p>
-      <ApiFailureNotice failure={failure} />
-      {result === null ? null : (
-        <Alert role="status">
-          <AlertDescription className="block text-foreground">
-            Created recovery job <code className="font-mono text-xs">{result}</code>.
-          </AlertDescription>
-        </Alert>
-      )}
-      <form
-        className="grid gap-4 sm:grid-cols-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const data = new FormData(event.currentTarget);
-          const jobId = `rcv_${crypto.randomUUID().replaceAll("-", "")}`;
-          const reason = required(data, "reason");
-          setPending(true);
-          void guardedInput("recovery_create", jobId, 0, reason, state.session.passwordVerifiedAt)
-            .then((guard) => {
-              const input: CreateOperatorRecoveryJobRequest = {
-                id: jobId,
-                projectId: required(data, "projectId"),
-                backupId: required(data, "backupId"),
-                target: required(data, "target"),
-                backupVerified: data.get("backupVerified") === "on",
-                impactPreview: required(data, "impactPreview"),
-                guard,
-              };
-              return client.createOperatorRecoveryJob(input);
-            })
-            .then((job) => setResult(job.id))
-            .then(() => setFailure(null))
-            .catch((error: unknown) => setFailure(toConsoleApiFailure(error)))
-            .finally(() => setPending(false));
-        }}
-      >
-        <Field label="Project ID" htmlFor={`${id}-project`}>
-          <Input
-            id={`${id}-project`}
-            name="projectId"
-            required
-            pattern="prj_[A-Za-z0-9_\-]{8,64}"
-            className="font-mono"
-          />
-        </Field>
-        <Field label="Verified backup ID" htmlFor={`${id}-backup`}>
-          <Input
-            id={`${id}-backup`}
-            name="backupId"
-            required
-            maxLength={128}
-            className="font-mono"
-          />
-        </Field>
-        <Field label="Protected restore target" htmlFor={`${id}-target`}>
-          <Input id={`${id}-target`} name="target" required maxLength={256} />
-        </Field>
-        <div className="flex items-center gap-2 self-end sm:h-9">
-          <Checkbox id={`${id}-verified`} name="backupVerified" required />
-          <Label htmlFor={`${id}-verified`} className="font-normal">
-            Backup evidence reviewed and verified
-          </Label>
-        </div>
-        <Field label="Impact preview" htmlFor={`${id}-impact`} className="sm:col-span-2">
-          <Textarea id={`${id}-impact`} name="impactPreview" required maxLength={2048} />
-        </Field>
-        <Field label="Reason / case context" htmlFor={`${id}-reason`} className="sm:col-span-2">
-          <Textarea id={`${id}-reason`} name="reason" required minLength={8} maxLength={1024} />
-        </Field>
-        <div className="sm:col-span-2">
-          <Button type="submit" disabled={pending}>
-            {pending ? "Requesting…" : "Review and request recovery"}
-          </Button>
-        </div>
-      </form>
-    </Disclosure>
   );
 }
 
@@ -2088,7 +1994,7 @@ function inventoryForSection(section: OperatorSection): {
       kind: "backups",
       title: "Backups and recovery",
       description:
-        "Backup age, integrity, remote verification, restore drills, and gated recovery objectives.",
+        "Historical backup and recovery records. Physical backup and restore are retired.",
     };
   if (section === "sync")
     return {

@@ -160,7 +160,7 @@ rolling an approved account back to wait-listed.
 - **THEN** the identity remains active, the outbox retries within bounded policy, and operators receive a redacted delivery-health signal
 
 ### Requirement: Identity state is persistent, private, and recoverable
-Developer identity, normalized-email uniqueness, credential, verification, recovery, session, lifecycle, idempotency, review, audit, and outbox state SHALL be stored transactionally in the control-plane-owned SQLite production authority and survive service and guest restart independently of tenant RocksDB. Backups, restore qualification, and the offline RocksDB-to-SQLite migration MUST cover this state without exposing secret material. Existing developer identities present before storage migration MUST retain their identifier, verification state, lifecycle, password hash, authorization epoch, sessions, wait-list history, and current access.
+Developer identity, normalized-email uniqueness, credential, verification, recovery, session, lifecycle, idempotency, review, audit, and outbox state SHALL be stored transactionally in the control-plane-owned SQLite production authority and survive service and guest restart independently of tenant RocksDB. Intact-volume recovery and the offline RocksDB-to-SQLite migration MUST preserve this state without exposing secret material. Physical backup/restore is retired. Existing developer identities present before storage migration MUST retain their identifier, verification state, lifecycle, password hash, authorization epoch, sessions, wait-list history, and current access.
 
 #### Scenario: Control plane restarts with pending applicants
 - **WHEN** the service or VM restarts with its persistent SQLite storage intact
@@ -207,12 +207,9 @@ or any non-waivable safeguard becomes invalid. Deploying a different release
 MUST NOT by itself close admission; the approval records the release its
 safeguards were measured on as provenance rather than as a binding.
 
-For the explicitly approved test deployment, the scheduled-backup and
-freshness exception in `operations/public-beta-environment` SHALL also apply
-to registration admission. It SHALL waive only backup scheduling and the live
-backup-age check. Retained-backup verification, recorded recovery evidence,
-and every other required admission safeguard MUST remain valid, and the
-exception MUST NOT qualify the deployment for full beta.
+Physical backup scheduling, export, restore, and backup-freshness admission checks
+are retired for both RocksDB and SQLite. Readiness, TLS, integrity, route isolation
+and emergency-stop safeguards MUST remain enforced.
 
 #### Scenario: Public caller probes a private identity route
 - **WHEN** an internet client requests an identity route outside the published allowlist
@@ -231,5 +228,5 @@ exception MUST NOT qualify the deployment for full beta.
 - **THEN** public-preview admission atomically returns to source-restricted `pre_gate` without stopping private services or deleting wait-list state
 
 #### Scenario: Persistent preview safety binding drifts
-- **WHEN** the approval binding, TLS, readiness, retained-backup verification, recovery evidence, route-isolation, integrity, emergency-stop safeguard, or required backup freshness becomes invalid
+- **WHEN** the approval binding, TLS, readiness, intact-volume recovery evidence, route-isolation, integrity, or emergency-stop safeguard becomes invalid
 - **THEN** the guard returns admission to `pre_gate` even though the operator has not manually paused it

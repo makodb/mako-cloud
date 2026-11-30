@@ -1,0 +1,259 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "recordedAt": "2026-11-29T17:49:49.206932+00:00",
+  "environment": "public-beta",
+  "publicOrigin": "https://cloud-test.makodb.com",
+  "vmId": 124,
+  "address": "130.245.173.11",
+  "previousReleaseDigest": "b42b2bd44419280a25bc9e79fd8d6665f524cc9626b0957b45516ccce0bac8e3",
+  "releaseDigest": "55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4",
+  "sourceDigest": "6370e654e27663631d651f2d818486c59fe78885d2b62f0ad575c9ccbdbc9a4f",
+  "artifactDigest": "b66164787f4c7eea70d533ff947ef716851652d73f9612f0264d1ce2ac026ad1",
+  "maintenanceStartedAt": "2026-11-29T16:41:43Z",
+  "caddyActiveSince": "Sun 2026-11-29 17:47:05 UTC",
+  "deployment": {
+    "recordedAt": "2026-11-29T17:49:49.206932+00:00",
+    "releaseState": {
+      "releaseRoot": "/opt/mako",
+      "current": "55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4",
+      "lastKnownGood": "b42b2bd44419280a25bc9e79fd8d6665f524cc9626b0957b45516ccce0bac8e3"
+    },
+    "volumes": {
+      "data-plane": {
+        "marker": {
+          "marker_version": 1,
+          "database_format_version": 2,
+          "identity": {
+            "service": "mako-data-plane",
+            "database_id": "mako-data-plane-us-east-1-beta"
+          },
+          "state": "active"
+        },
+        "before": {
+          "rows": 20049889,
+          "bytes": 98721385066,
+          "blake3": "ea42b73e33655c1919e810debfa4d2cb35d75b1e75005ef9e6c92994fd4a6255"
+        },
+        "after": {
+          "rows": 20049889,
+          "bytes": 98721385066,
+          "blake3": "ea42b73e33655c1919e810debfa4d2cb35d75b1e75005ef9e6c92994fd4a6255"
+        },
+        "byteExact": true
+      },
+      "edge-gateway": {
+        "marker": {
+          "marker_version": 1,
+          "database_format_version": 2,
+          "identity": {
+            "service": "mako-edge-gateway",
+            "database_id": "mako-edge-gateway-us-east-1-beta"
+          },
+          "state": "active"
+        },
+        "before": {
+          "rows": 454819,
+          "bytes": 176601669,
+          "blake3": "4829bb85ff1545832511441612a0d7520486cb292def5305ea2972763ee8c2ce"
+        },
+        "after": {
+          "rows": 454819,
+          "bytes": 176601669,
+          "blake3": "4829bb85ff1545832511441612a0d7520486cb292def5305ea2972763ee8c2ce"
+        },
+        "byteExact": true
+      },
+      "telemetry-query": {
+        "marker": {
+          "marker_version": 1,
+          "database_format_version": 2,
+          "identity": {
+            "service": "mako-telemetry-query",
+            "database_id": "mako-telemetry-query-us-east-1-beta"
+          },
+          "state": "active"
+        },
+        "before": {
+          "rows": 2204379,
+          "bytes": 892603743,
+          "blake3": "45c7e18980ae8fc1b78ac43025e60204e0f4013f89d16f8c10f31eabb231edb3"
+        },
+        "after": {
+          "rows": 2204379,
+          "bytes": 892603743,
+          "blake3": "45c7e18980ae8fc1b78ac43025e60204e0f4013f89d16f8c10f31eabb231edb3"
+        },
+        "byteExact": true
+      }
+    },
+    "readiness": {
+      "8080": 200,
+      "8081": 200,
+      "8082": 200,
+      "9465": 200
+    },
+    "retiredUnits": {
+      "mako-checkpoint-backup.timer": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup.service": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-control-sqlite-restore@control-plane.service": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup@data-plane.timer": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup@data-plane.service": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup-orchestrator@data-plane.service": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup@control-plane.timer": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup@control-plane.service": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup-orchestrator@control-plane.service": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup@edge-gateway.timer": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup@edge-gateway.service": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup-orchestrator@edge-gateway.service": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup@telemetry-query.timer": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup@telemetry-query.service": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      },
+      "mako-checkpoint-backup-orchestrator@telemetry-query.service": {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "UnitFileState": "masked"
+      }
+    },
+    "retiredExecutablesAbsent": true,
+    "previewGuardTimerActive": false,
+    "caddyActive": true,
+    "caddyActiveSince": "Sun 2026-11-29 17:47:05 UTC",
+    "httpRedirectStatus": 308,
+    "httpsStatus": 200,
+    "hsts": "max-age=31536000; includeSubDomains",
+    "publicAssets": [
+      "/assets/index-Bwa2tONE.js",
+      "/assets/index-Dm4AOU63.css",
+      "/assets/primitives-gloYXqba.js",
+      "/assets/react-DOgbI5BC.js",
+      "/assets/vendor-CAwHAG10.js"
+    ],
+    "operation": {
+      "schemaVersion": 1,
+      "kind": "upgrade",
+      "from": "b42b2bd44419280a25bc9e79fd8d6665f524cc9626b0957b45516ccce0bac8e3",
+      "to": "55b24eedbd0a9871f9e46ec67254c582ae77cbd4ffb416267e6d7d1ecacd7dd4",
+      "operator": "root",
+      "startedAtUnixSeconds": 1795974323,
+      "completedAtUnixSeconds": 1795974406,
+      "durationSeconds": 83,
+      "checkpointVerified": false,
+      "checkpointSkipped": true,
+      "checkpointPolicy": "disabled-for-deployments",
+      "storageFormatCompatible": true,
+      "configurationSnapshotBound": true,
+      "storageFencedBeforeSelection": true,
+      "allServicesReady": true,
+      "publicAdmissionEnabled": false
+    }
+  },
+  "dataPlaneRestart": {
+    "dataPlaneRestartSeconds": 47.489,
+    "readyStatus": 200
+  },
+  "authenticatedProbes": {
+    "beforeMigration": {
+      "httpsAuthenticated": true,
+      "syntheticDocumentCreatedBeforeMigration": true,
+      "readBack": true
+    },
+    "afterMigration": {
+      "httpsAuthenticated": true,
+      "preMigrationDocumentAndRevisionPreserved": true,
+      "updateRead": true
+    },
+    "afterRestart": {
+      "newEngineWriteSurvivesRestart": true,
+      "syntheticDocumentDeleted": true,
+      "retiredRestoreStatus": 501
+    }
+  },
+  "startupFixes": [
+    "Merged bounded sequencer terminal-state scans replace two point reads per position.",
+    "RocksDB parent root:mako 0751 permits directory fsync; each service volume stays owner-only 0700."
+  ],
+  "qualification": {
+    "serviceAndDomainTests": 219,
+    "sequencerEquivalenceCases": 256,
+    "boundedTerminalMarkers": 10000,
+    "nativeStartupTests": 9,
+    "packagedTelemetryPipeline": true,
+    "fullProductionSoakRerun": false
+  },
+  "scope": "Test-site deployment. Historical production and performance results retain their original release bindings.",
+  "evidence": [
+    "docs/evidence/mako-engine-deployment/qualification-4.log.gz",
+    "docs/evidence/mako-engine-deployment/qualification-5.log.gz",
+    "docs/evidence/mako-engine-deployment/final-checks-1.log.gz",
+    "docs/evidence/mako-engine-deployment/ansible-lint-3.log.gz",
+    "docs/evidence/mako-engine-deployment/recovery-pages-build-3.log.gz",
+    "docs/evidence/mako-engine-deployment/final-release-smoke.log.gz",
+    "docs/evidence/mako-engine-deployment/directory-fsync-release.log.gz",
+    "docs/evidence/mako-engine-deployment/install-4.log.gz",
+    "docs/evidence/mako-engine-deployment/native-diagnostic.log.gz",
+    "docs/evidence/mako-engine-deployment/native-diagnostic-fixed-2.log.gz",
+    "docs/evidence/mako-engine-deployment/probe-baseline-2.log.gz",
+    "docs/evidence/mako-engine-deployment/probe-preserved.log.gz",
+    "docs/evidence/mako-engine-deployment/probe-restarted.log.gz",
+    "docs/evidence/mako-engine-deployment/restart.log.gz",
+    "docs/evidence/mako-engine-deployment/upgrade-resume.log.gz",
+    "docs/evidence/mako-engine-deployment/upgrade-complete.log.gz",
+    "docs/evidence/mako-engine-deployment/final-validation.log.gz"
+  ]
+}

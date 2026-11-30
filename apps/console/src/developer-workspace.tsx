@@ -35,7 +35,6 @@ import {
   TableHead,
   TableHeader,
   TableRow,
-  Textarea,
 } from "@mako-cloud/ui";
 
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
@@ -63,7 +62,6 @@ export function EnvironmentWorkspaceScreen({
   explorerAdminEnabled,
   dataJobsEnabled,
   syncDetailsEnabled,
-  restoreEnabled,
 }: {
   readonly projectId: string;
   readonly environmentId: string;
@@ -72,7 +70,6 @@ export function EnvironmentWorkspaceScreen({
   readonly explorerAdminEnabled: boolean;
   readonly dataJobsEnabled: boolean;
   readonly syncDetailsEnabled: boolean;
-  readonly restoreEnabled: boolean;
 }) {
   let content: ReactNode;
   if (section === "data") {
@@ -97,13 +94,7 @@ export function EnvironmentWorkspaceScreen({
       <DisabledWorkspaceFeature name="Detailed sync diagnostics" />
     );
   } else if (section === "backups") {
-    content = (
-      <BackupAndRestore
-        projectId={projectId}
-        environmentId={environmentId}
-        restoreEnabled={restoreEnabled}
-      />
-    );
+    content = <BackupAndRestore projectId={projectId} environmentId={environmentId} />;
   } else if (section === "connect") {
     content = <ConnectPage projectId={projectId} environmentId={environmentId} />;
   } else if (section === "policies") {
@@ -798,11 +789,9 @@ function RemediationHelp({ summary }: { readonly summary: SyncSummary }) {
 function BackupAndRestore({
   projectId,
   environmentId,
-  restoreEnabled,
 }: {
   readonly projectId: string;
   readonly environmentId: string;
-  readonly restoreEnabled: boolean;
 }) {
   const client = useManagementClient();
   const [backups, setBackups] = useState<DeveloperBackup[]>([]);
@@ -828,39 +817,16 @@ function BackupAndRestore({
   useEffect(() => {
     void reload();
   }, [reload]);
-  const requestRestore = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    try {
-      const stepUp = await client.verifyCurrentDeveloperPassword(requiredText(data, "password"));
-      await client.requestDeveloperRestore(
-        projectId,
-        {
-          environmentId,
-          backupId: requiredText(data, "backupId"),
-          targetEnvironmentName: requiredText(data, "targetEnvironmentName"),
-          reason: requiredText(data, "reason"),
-          stepUpToken: stepUp.token,
-        },
-        crypto.randomUUID(),
-      );
-      form.reset();
-      await reload();
-    } catch (error) {
-      setFailure(consoleFailure(error));
-    }
-  };
   return (
     <section className="grid gap-6">
       <PageHeader
         eyebrow="Backup and recovery"
-        title="Verified recovery points"
-        description="Developer recovery always creates a new isolated environment. It cannot overwrite or promote an environment."
+        title="Backup and restore retired"
+        description="Physical database backup and restore are no longer supported. Historical request records remain available for inspection."
       />
       <ApiFailureNotice failure={failure} />
       {backups.length === 0 ? (
-        <EmptyState title="No tenant-verified recovery point is available." />
+        <EmptyState title="No supported physical backup is available." />
       ) : (
         <Card className="gap-0 overflow-hidden py-0">
           <Table>
@@ -902,62 +868,9 @@ function BackupAndRestore({
           </Table>
         </Card>
       )}
-      {restoreEnabled ? (
-        <Card>
-          <CardHeader>
-            <CardTitle>Request isolated recovery environment</CardTitle>
-          </CardHeader>
-          <CardContent className="grid gap-5">
-            <WarningNote>
-              <p>
-                The restored environment stays inaccessible until tenant isolation, storage,
-                services, and recovery validation all pass. Overwrite and promotion are prohibited.
-              </p>
-            </WarningNote>
-            <form className="grid gap-4" onSubmit={(event) => void requestRestore(event)}>
-              <Field label="Verified backup" htmlFor="restore-backup">
-                <NativeSelect id="restore-backup" name="backupId" required>
-                  {backups.map((backup) => (
-                    <option key={backup.backupId} value={backup.backupId}>
-                      {backup.backupId} · {formatTime(backup.recoveryPointUnixSeconds)}
-                    </option>
-                  ))}
-                </NativeSelect>
-              </Field>
-              <Field label="New environment name" htmlFor="restore-target-name">
-                <Input
-                  id="restore-target-name"
-                  name="targetEnvironmentName"
-                  required
-                  maxLength={64}
-                />
-              </Field>
-              <Field label="Reason" htmlFor="restore-reason">
-                <Textarea id="restore-reason" name="reason" required maxLength={500} />
-              </Field>
-              <Field label="Confirm your developer password" htmlFor="restore-password">
-                <Input
-                  id="restore-password"
-                  name="password"
-                  type="password"
-                  required
-                  autoComplete="current-password"
-                />
-              </Field>
-              <div>
-                <Button type="submit" disabled={backups.length === 0}>
-                  Request recovery
-                </Button>
-              </div>
-            </form>
-          </CardContent>
-        </Card>
-      ) : (
-        <DisabledWorkspaceFeature name="Isolated recovery requests" />
-      )}
       <Card>
         <CardHeader>
-          <CardTitle>Recovery requests</CardTitle>
+          <CardTitle>Historical recovery requests</CardTitle>
         </CardHeader>
         <CardContent>
           {restores.length === 0 ? (

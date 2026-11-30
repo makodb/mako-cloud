@@ -2819,6 +2819,7 @@ export class MakoManagementClient {
     );
   }
 
+  /** @deprecated Physical backup/restore is retired; the service rejects this operation. */
   async requestDeveloperRestore(
     projectId: string,
     input: DeveloperRestoreRequest,

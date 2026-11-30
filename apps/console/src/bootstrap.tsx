@@ -19,8 +19,6 @@ export interface ConsoleBootstrapOptions {
   readonly developerDataJobsEnabled?: boolean;
   /** Enables detailed RxDB aggregate diagnostics. */
   readonly developerSyncDetailsEnabled?: boolean;
-  /** Enables stepped-up isolated recovery requests. */
-  readonly developerRestoreEnabled?: boolean;
 }
 
 export function mountConsole(element: Element, options: ConsoleBootstrapOptions): Root {
@@ -36,7 +34,6 @@ export function mountConsole(element: Element, options: ConsoleBootstrapOptions)
                 developerExplorerAdminEnabled={options.developerExplorerAdminEnabled !== false}
                 developerDataJobsEnabled={options.developerDataJobsEnabled !== false}
                 developerSyncDetailsEnabled={options.developerSyncDetailsEnabled !== false}
-                developerRestoreEnabled={options.developerRestoreEnabled !== false}
               />
             </ManagementProvider>
           </DeveloperAuthProvider>

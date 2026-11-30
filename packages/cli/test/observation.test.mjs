@@ -518,7 +518,7 @@ function backupHandler(request) {
   return undefined;
 }
 
-test("backups list and restore requests render, and a restore needs --yes and a step-up", async (t) => {
+test("historical backup records render and retired restore creation sends no request", async (t) => {
   const api = await startMockApi(authHandler({ fallback: backupHandler }));
   t.after(() => api.close());
   const directory = await signedIn(t, api);
@@ -538,63 +538,30 @@ test("backups list and restore requests render, and a restore needs --yes and a 
   assert.match(listJson.stdout, /rst_0001/u, "MAKO_PROJECT_ID stands in for --project");
   assert.equal(listJson.code, 0);
 
-  const input = JSON.stringify({
-    environmentId: ENVIRONMENT_ID,
-    backupId: "bkp_0001",
-    targetEnvironmentName: "restored",
-    reason: "drill",
-    stepUpToken: "dst1_from_input",
+  for (const extra of [[], ["--yes"]]) {
+    const refused = await runCli(
+      ["backups", "restore-requests", "create", "--project", PROJECT_ID, ...extra],
+      { configDir: directory },
+    );
+    assert.equal(refused.code, 2);
+    assert.equal(api.find(restorePath, "POST").length, 0);
+    assert.equal(api.find("/v1/developer-auth/sessions/current/actions/verify-password", "POST").length, 0);
+  }
+});
+
+test("password step-up remains available independently of retired restore commands", async (t) => {
+  const api = await startMockApi(authHandler({ fallback: backupHandler }));
+  t.after(() => api.close());
+  const directory = await signedIn(t, api);
+  const noPassword = await runCli(["auth", "step-up"], { configDir: directory });
+  assert.equal(noPassword.code, 3);
+  const password = join(directory, "step-up.txt");
+  await writeFile(password, "correct horse battery staple\n", { mode: 0o600 });
+  const verified = await runCli(["auth", "step-up", "--json"], {
+    configDir: directory, env: { MAKO_STEP_UP_PASSWORD_FILE: password },
   });
-  const refused = await runCli(
-    ["backups", "restore-requests", "create", "--project", PROJECT_ID, "--input", input],
-    { configDir: directory },
-  );
-  assert.equal(refused.code, 2);
-  assert.match(refused.stderr, new RegExp(`refusing to restore a backup of project ${PROJECT_ID} without --yes`, "u"));
-  assert.equal(refused.stdout, "");
-  assert.equal(api.find(restorePath, "POST").length, 0, "nothing is sent without confirmation");
-
-  const created = await runCli(
-    ["backups", "restore-requests", "create", "--project", PROJECT_ID, "--input", input, "--yes", "--json"],
-    { configDir: directory },
-  );
-  assert.equal(created.code, 0, created.stderr);
-  const post = api.find(restorePath, "POST")[0];
-  assert.deepEqual(post.body, JSON.parse(input));
-  assert.match(post.headers["idempotency-key"], /^[0-9a-f-]{36}$/u);
-  assert.deepEqual(JSON.parse(created.stdout), RESTORE);
-  assert.match(created.stderr, /restore request rst_0001 accepted/u);
-
-  const withoutToken = JSON.stringify({ backupId: "bkp_0001", targetEnvironmentName: "restored", reason: "drill" });
-  const noStepUp = await runCli(
-    ["backups", "restore-requests", "create", "--project", PROJECT_ID, "--env", ENVIRONMENT_ID, "--input", withoutToken, "--yes"],
-    { configDir: directory },
-  );
-  assert.equal(noStepUp.code, 3, noStepUp.stderr);
-  assert.match(noStepUp.stderr, /step-up/u);
-  assert.equal(api.find(restorePath, "POST").length, 1, "no request without a grant");
-
-  const passwordFile = join(directory, "step-up.txt");
-  await writeFile(passwordFile, "correct horse battery staple\n", { mode: 0o600 });
-  const inputFile = join(directory, "restore.json");
-  await writeFile(inputFile, withoutToken);
-  const stepped = await runCli(
-    ["backups", "restore-requests", "create", "--project", PROJECT_ID, "--env", ENVIRONMENT_ID, "--input", `@${inputFile}`, "--yes"],
-    { configDir: directory, env: { MAKO_STEP_UP_PASSWORD_FILE: passwordFile } },
-  );
-  assert.equal(stepped.code, 0, stepped.stderr);
-  const verify = api.find("/v1/developer-auth/sessions/current/actions/verify-password", "POST")[0];
-  assert.deepEqual(verify.body, { password: "correct horse battery staple" });
-  const second = api.find(restorePath, "POST")[1];
-  assert.equal(second.body.stepUpToken, "dst1_grant");
-  assert.equal(second.body.environmentId, ENVIRONMENT_ID);
-  assert.match(stepped.stdout, /requestId\s+rst_0001/u);
-  assert.match(stepped.stdout, /targetEnvironmentId\s+env_restored/u);
-
-  const incomplete = await runCli(
-    ["backups", "restore-requests", "create", "--project", PROJECT_ID, "--input", '{"backupId":"bkp_0001"}', "--yes"],
-    { configDir: directory },
-  );
-  assert.equal(incomplete.code, 2);
-  assert.match(incomplete.stderr, /environmentId/u);
+  assert.equal(verified.code, 0, verified.stderr);
+  assert.deepEqual(JSON.parse(verified.stdout), { stepUpToken: "dst1_grant" });
+  assert.doesNotMatch(verified.stderr, /dst1_grant|correct horse/u);
+  assert.equal(api.find(`/v1/projects/${PROJECT_ID}/restore-requests`, "POST").length, 0);
 });

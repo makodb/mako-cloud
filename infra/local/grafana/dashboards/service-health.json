@@ -9,14 +9,15 @@
         "defaults": {
           "mappings": [
             {
+              "type": "value",
               "options": {
                 "0": { "color": "red", "text": "Unavailable" },
-                "1": { "color": "yellow", "text": "Degraded" },
+                "1": { "color": "yellow", "text": "Not ready" },
                 "2": { "color": "green", "text": "Healthy" }
-              },
-              "type": "value"
+              }
             }
           ],
+          "noValue": "Unknown / stale",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -32,57 +33,53 @@
       "id": 1,
       "targets": [
         {
-          "expr": "min by (service, region) (mako_service_health{project_id=~\"$project\",environment_id=~\"$environment\"})",
-          "legendFormat": "{{service}} / {{region}}",
-          "refId": "A"
+          "expr": "min by (service) (mako_service_active{job=\"public-beta-host\"} + mako_service_readiness{job=\"public-beta-host\"}) and on() ((max(time() - node_textfile_mtime_seconds{job=\"public-beta-host\",file=\"/var/lib/mako-health/health.prom\"}) < 180) and on() (min(up{job=\"public-beta-host\"}) == 1) and on() (max(node_textfile_scrape_error{job=\"public-beta-host\"}) == 0))",
+          "legendFormat": "{{service}}",
+          "refId": "A",
+          "instant": true
         }
       ],
       "title": "Service readiness",
-      "type": "stat"
+      "type": "stat",
+      "description": "Whole-host process and readiness checks. Missing, stale, or failed collection is unknown; tenant filters do not apply.",
+      "options": {
+        "colorMode": "background",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      }
     },
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "Unknown",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 180 }]
+          }
+        },
+        "overrides": []
+      },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "id": 2,
       "targets": [
         {
-          "expr": "histogram_quantile(0.99, sum by (le, service) (rate(mako_request_duration_milliseconds_bucket{project_id=~\"$project\",environment_id=~\"$environment\"}[5m])))",
-          "legendFormat": "{{service}} p99",
-          "refId": "A"
+          "expr": "time() - node_textfile_mtime_seconds{job=\"public-beta-host\",file=\"/var/lib/mako-health/health.prom\"}",
+          "legendFormat": "sample age",
+          "refId": "A",
+          "instant": true
         }
       ],
-      "title": "Request p99 latency",
-      "type": "timeseries"
+      "title": "Health sample age",
+      "type": "stat"
     }
   ],
   "refresh": "30s",
   "schemaVersion": 41,
   "tags": ["mako-cloud", "health"],
-  "templating": {
-    "list": [
-      {
-        "allValue": ".*",
-        "datasource": { "type": "prometheus", "uid": "prometheus" },
-        "includeAll": true,
-        "label": "Project",
-        "name": "project",
-        "query": "label_values(mako_service_health, project_id)",
-        "type": "query"
-      },
-      {
-        "allValue": ".*",
-        "datasource": { "type": "prometheus", "uid": "prometheus" },
-        "includeAll": true,
-        "label": "Environment",
-        "name": "environment",
-        "query": "label_values(mako_service_health{project_id=~\"$project\"}, environment_id)",
-        "type": "query"
-      }
-    ]
-  },
+  "templating": { "list": [] },
   "time": { "from": "now-6h", "to": "now" },
   "title": "Mako Cloud — Service Health",
   "uid": "mako-service-health",
-  "version": 1
+  "version": 2
 }
