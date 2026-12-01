@@ -31,7 +31,7 @@ webpki-roots = "1.0.9"
 lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "rustls", "ring", "webpki-roots"] }
 proptest = "1"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
-mako-rocksdb = { git = "https://github.com/makodb/mako", rev = "8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a", features = ["rocksdb-engine"] }
+mako-rocksdb = { git = "https://github.com/makodb/mako", rev = "ad12db5ee44e65f4ed26704054bb92e2a2c49ccb", features = ["rocksdb-engine"] }
 rocksdb = { version = "=0.25.0", default-features = false, features = ["bindgen-runtime", "multi-threaded-cf", "snappy"] }
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -54,4 +54,4 @@ vstd = { version = "=0.0.0-2026-08-02-0125" }
 
 # Share the engine's upstream RocksDB error-path cleanup fix.
 [patch.crates-io]
-rocksdb = { git = "https://github.com/makodb/mako", rev = "8fbd6501385c17e5cdbff9dd568dbb2bd5877a2a" }
+rocksdb = { git = "https://github.com/makodb/mako", rev = "ad12db5ee44e65f4ed26704054bb92e2a2c49ccb" }

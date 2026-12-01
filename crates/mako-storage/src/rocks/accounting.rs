@@ -92,7 +92,12 @@ impl Accounting {
     }
     /// Derived accounting is reloaded on every leadership generation. A local
     /// clean-close sequence is not a certificate for another replica's writes.
-    pub(super) fn reload_replica(&self, path: &Path, stopping: &AtomicBool) -> StorageResult<()> {
+    pub(super) fn reload_replica(
+        &self,
+        db: Arc<OptimisticTransactionDB>,
+        path: &Path,
+        stopping: &AtomicBool,
+    ) -> StorageResult<()> {
         match std::fs::remove_file(&self.fence_path) {
             Ok(()) => std::fs::File::open(path)
                 .and_then(|f| f.sync_all())
@@ -100,7 +105,7 @@ impl Accounting {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(_) => return Err(invalid()),
         }
-        let next = Self::open_cancellable(self.db.clone(), path, Some(stopping))?;
+        let next = Self::open_cancellable(db, path, Some(stopping))?;
         *self.ranges.write().map_err(|_| invalid())? =
             std::mem::take(&mut *next.ranges.write().map_err(|_| invalid())?);
         self.active

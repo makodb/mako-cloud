@@ -1756,6 +1756,14 @@ Followers open without an elected leader. `/healthz` remains live, `/readyz`
 returns 503, and application requests are rejected before middleware or handlers
 run. A leader becomes ready only after a fresh quorum check, accounting reload
 and sequencer recovery for its term. Losing quorum or leadership closes admission.
+The application gate is also checked against the immutable log permit captured
+by each transaction and historical read. A readiness observation from an older
+term cannot admit a new-term transaction. The recovery worker uses a private DB
+view restricted to its target term; ordinary writes drain before pending-decision
+resolution and accounting reload. Worker failure and shutdown prevent new gate
+admissions. Already admitted operations still rely on the log's authority fence.
+The verified gate and recovery sequencing live in Mako's distributed STO core;
+Cloud supplies the storage and recovery effects.
 Database transactions retain their own term and quorum fences; a readiness bit
 alone never grants write authority. Unknown commits are resolved by identity
 before recovery publishes readiness.

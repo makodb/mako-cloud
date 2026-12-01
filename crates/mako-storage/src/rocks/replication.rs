@@ -1,11 +1,49 @@
 //! Application recovery belongs to each leadership term, not process startup.
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use mako_rocksdb::replica_admission::{self, Gate, RecoveryEffects};
+use std::sync::atomic::AtomicBool;
 
-#[derive(Default)]
 pub(super) struct State {
-    prepared_term: AtomicU64,
+    gate: Mutex<Gate>,
     stopping: Arc<AtomicBool>,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            gate: Mutex::new(Gate::empty()),
+            stopping: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+impl State {
+    fn gate(&self) -> std::sync::MutexGuard<'_, Gate> {
+        let mut gate = self.gate.lock().unwrap_or_else(|poison| {
+            let mut gate = poison.into_inner();
+            gate.stop();
+            gate
+        });
+        if self.stopping.load(Ordering::Acquire) {
+            gate.stop();
+        }
+        gate
+    }
+    pub(super) fn view(
+        self: &Arc<Self>,
+        db: &OptimisticTransactionDB,
+        recovery: Option<u64>,
+    ) -> Arc<OptimisticTransactionDB> {
+        let state = self.clone();
+        Arc::new(db.with_transaction_admission(Arc::new(move |authority| {
+            if state.gate().allows(authority, recovery) {
+                Ok(())
+            } else {
+                Err(RocksError::new(
+                    RocksErrorKind::TryAgain,
+                    "application recovery does not admit this transaction term",
+                ))
+            }
+        })))
+    }
 }
 pub(super) struct Owner {
     stop: Arc<AtomicBool>,
@@ -14,8 +52,8 @@ pub(super) struct Owner {
 struct RecoveryLifetime(Arc<State>);
 impl Drop for RecoveryLifetime {
     fn drop(&mut self) {
-        self.0.prepared_term.store(0, Ordering::Release);
         self.0.stopping.store(true, Ordering::Release);
+        self.0.gate().stop();
     }
 }
 impl Owner {
@@ -47,31 +85,35 @@ impl Owner {
                     .expect("replicated adapter")
                     .clone();
                 let _lifetime = RecoveryLifetime(state.clone());
+                let application_db = worker_adapter.db.clone();
                 while !stopping.load(Ordering::Acquire) {
                     let observed = worker_adapter
                         .db
                         .check_authority(Duration::from_millis(500));
+                    let prepared_term = state.gate().prepared_term();
                     match observed {
                         Ok(status)
-                            if status.term != state.prepared_term.load(Ordering::Acquire)
+                            if status.term != prepared_term
                                 || !worker_adapter.db.pending_transactions().is_empty() =>
                         {
-                            state.prepared_term.store(0, Ordering::Release);
-                            worker_adapter.initializing_term = Some(status.term);
-                            let prepared = worker_adapter.prepare_replica_term(status.term);
-                            worker_adapter.initializing_term = None;
-                            if prepared.is_ok() && !stopping.load(Ordering::Acquire) {
-                                state.prepared_term.store(status.term, Ordering::Release);
+                            if !state.gate().start(status.term) {
+                                continue;
                             }
+                            worker_adapter.initializing_term = Some(status.term);
+                            worker_adapter.db = state.view(&application_db, Some(status.term));
+                            let prepared = worker_adapter.prepare_replica_term(status.term);
+                            worker_adapter.db = application_db.clone();
+                            worker_adapter.initializing_term = None;
+                            state.gate().finish(status.term, prepared);
                         }
                         Ok(_) => (),
                         Err(_) => {
-                            state.prepared_term.store(0, Ordering::Release);
+                            state.gate().revoke();
                         }
                     }
                     thread::park_timeout(Duration::from_millis(200));
                 }
-                state.prepared_term.store(0, Ordering::Release);
+                state.gate().revoke();
             })
             .map_err(|_| {
                 StorageError::new(
@@ -159,10 +201,12 @@ impl RocksDbAdapter {
             .db
             .replica_status()
             .map_err(|e| self.map_error("replica_status", e))?;
-        let prepared = self
-            .initializing_term
-            .unwrap_or_else(|| state.prepared_term.load(Ordering::Acquire));
-        if prepared != 0 && status.healthy && status.serving && status.term == prepared {
+        if status.healthy
+            && status.serving
+            && state
+                .gate()
+                .allows(Some(status.term), self.initializing_term)
+        {
             return Ok(());
         }
         Err(StorageError::new(
@@ -173,37 +217,70 @@ impl RocksDbAdapter {
         ))
     }
 
-    fn prepare_replica_term(&self, term: u64) -> StorageResult<()> {
-        self.refuse_mutation_after_corruption("replica_recovery")?;
-        for id in self.db.pending_transactions() {
-            self.db
-                .resolve(id)
-                .map_err(|e| self.map_error("replica_resolve", e))?;
-        }
+    fn prepare_replica_term(&self, term: u64) -> bool {
+        replica_admission::recover(
+            &mut Recovery {
+                adapter: self,
+                exclusive: None,
+            },
+            term,
+        )
+    }
+}
+
+/// The verified driver owns ordering; these effects retain the operation lock
+/// through pending-decision resolution and accounting reload. Sequencer repair
+/// uses the private term-bound DB view after that lock is released.
+struct Recovery<'a> {
+    adapter: &'a RocksDbAdapter,
+    exclusive: Option<std::sync::RwLockWriteGuard<'a, ()>>,
+}
+impl RecoveryEffects for Recovery<'_> {
+    fn resolve(&mut self) -> bool {
+        let adapter = self.adapter;
+        if adapter
+            .refuse_mutation_after_corruption("replica_recovery")
+            .is_err()
         {
-            let _exclusive = self.operation_lock.write().map_err(|_| {
-                StorageError::invalid("replica_recovery", "operation lock unavailable")
-            })?;
-            self.ensure_replica_serving()?;
-            self.accounting.reload_replica(
-                &self.config.path,
-                &self.replica_state.as_ref().expect("replica").stopping,
-            )?;
+            return false;
         }
-        futures::executor::block_on(crate::production::recover_all_sequencers(self))?;
-        let status = self
+        let Ok(lock) = adapter.operation_lock.write() else {
+            return false;
+        };
+        self.exclusive = Some(lock);
+        adapter
+            .db
+            .pending_transactions()
+            .into_iter()
+            .all(|id| adapter.db.resolve(id).is_ok())
+    }
+    fn reload(&mut self) -> bool {
+        let adapter = self.adapter;
+        let ok = adapter
+            .ensure_replica_serving()
+            .and_then(|()| {
+                adapter.accounting.reload_replica(
+                    adapter.db.clone(),
+                    &adapter.config.path,
+                    &adapter.replica_state.as_ref().expect("replica").stopping,
+                )
+            })
+            .is_ok();
+        self.exclusive = None;
+        ok
+    }
+    fn sequencers(&mut self) -> bool {
+        futures::executor::block_on(crate::production::recover_all_sequencers(self.adapter)).is_ok()
+    }
+    fn authority(&mut self) -> Option<u64> {
+        if !self.adapter.db.pending_transactions().is_empty() {
+            return None;
+        }
+        self.adapter
             .db
             .check_authority(Duration::from_millis(500))
-            .map_err(|e| self.map_error("replica_recovery", e))?;
-        if status.term != term {
-            return Err(StorageError::new(
-                StorageErrorKind::Unavailable,
-                "replica_recovery",
-                true,
-                "leadership changed during recovery",
-            ));
-        }
-        Ok(())
+            .ok()
+            .map(|s| s.term)
     }
 }
 
@@ -213,14 +290,15 @@ mod tests {
     #[test]
     fn unwinding_recovery_revokes_admission() {
         let state = Arc::new(State::default());
-        state.prepared_term.store(7, Ordering::Release);
+        state.gate().start(7);
+        state.gate().finish(7, true);
         let watched = state.clone();
         let result = std::panic::catch_unwind(move || {
             let _lifetime = RecoveryLifetime(watched);
             panic!("injected recovery panic");
         });
         assert!(result.is_err());
-        assert_eq!(state.prepared_term.load(Ordering::Acquire), 0);
+        assert_eq!(state.gate().prepared_term(), 0);
         assert!(state.stopping.load(Ordering::Acquire));
     }
 }

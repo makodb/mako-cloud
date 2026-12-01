@@ -183,15 +183,19 @@ impl RocksDbAdapter {
         let db = OptimisticTransactionDB::open(&options, &config.path)
             .map_err(|error| map_rocks_error("rocksdb_open", error, None))?;
 
-        let db = Arc::new(db);
         let replicated = config.replication.is_some();
+        let replica_state = replicated.then(|| Arc::new(replication::State::default()));
+        let db = match &replica_state {
+            Some(state) => state.view(&db, None),
+            None => Arc::new(db),
+        };
         let accounting = Arc::new(if replicated {
             accounting::Accounting::deferred(db.clone(), &config.path)
         } else {
             accounting::Accounting::open(db.clone(), &config.path)?
         });
         let mut adapter = Self {
-            replica_state: replicated.then(|| Arc::new(replication::State::default())),
+            replica_state,
             replica_owner: None,
             initializing_term: None,
             db,
