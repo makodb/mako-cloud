@@ -24,6 +24,7 @@ ordinary restart or failed open.
 ### Requirement: Recovery is single-node and operator controlled
 For a single server, crash recovery on the same volume SHALL use RocksDB and
 Mako log recovery followed by sequencer and acknowledged-high-water recovery.
+Startup SHALL check the log for unresolved internal writes before serving.
 Physical replacement MUST use an operator-approved transfer of the complete
 fenced original volume including the journal. A replicated service SHALL
 instead follow storage/embedded-raft for quorum failover and voter replacement.

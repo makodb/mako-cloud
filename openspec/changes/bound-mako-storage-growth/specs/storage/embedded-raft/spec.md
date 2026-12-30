@@ -30,7 +30,25 @@ the reason a stalled replica cannot advance.
 #### Scenario: Application replicas grow in place and replace a voter
 - **WHEN** a single server adds two empty learners, promotes them, loses leaders and quorum, restarts peers and replaces a voter
 - **THEN** original rows and acknowledged transactions survive, sequencer recovery precedes serving, isolated writes fail, and stale membership edits are rejected
+- **AND** after three election timeouts without contact the isolated voter reports why it is unhealthy and cannot serve, and the surviving voters recover health after contact resumes
 
 #### Scenario: Recovery worker exits unexpectedly
 - **WHEN** the recovery worker unwinds after publishing a serving term
 - **THEN** admission is revoked and its companion worker is signalled to stop
+
+### Requirement: Membership changes distinguish refusal from uncertainty
+The operator interface SHALL identify a repeatable refusal and SHALL report
+an uncertain membership outcome without advising automatic replay. A group
+that commits a change to one voter SHALL allow that voter to recover and serve.
+
+#### Scenario: An offline learner cannot be promoted
+- **WHEN** the promotion deadline expires while the learner is offline and the change has not been submitted
+- **THEN** the operator receives a retryable Busy response with the learner's entries and bytes behind and the voter set stays unchanged
+
+#### Scenario: A membership reply cannot confirm the decision
+- **WHEN** a membership change may have committed
+- **THEN** the operator receives a non-retryable Incomplete response and must inspect committed membership on the recovered leader
+
+#### Scenario: A two-voter group removes its leader
+- **WHEN** both voters participate in removing the leader and the survivor learns the committed decision
+- **THEN** the remaining voter serves alone with the original group identity and acknowledged data and accepts new writes

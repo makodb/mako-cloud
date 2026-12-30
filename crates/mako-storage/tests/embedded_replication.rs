@@ -60,7 +60,9 @@ fn linked_replica_child() {
         let reply = match r["command"].as_str().unwrap() {
             "status" => {
                 let s = db.replica_status().unwrap().unwrap();
-                json!({"group_id":s.group_id, "healthy":s.healthy, "stalled":s.stalled, "serving":db.accepts_requests(),
+                json!({"group_id":s.group_id, "replica_id":s.replica_id, "leader_id":s.leader_id,
+                    "contact_age_ms":s.contact_age_ms, "awaiting_snapshot":s.awaiting_snapshot,
+                    "healthy":s.healthy, "stalled":s.stalled, "serving":db.accepts_requests(),
                     "health":format!("{:?}",block_on(db.health()).unwrap().status)})
             }
             "write" => {
@@ -187,18 +189,73 @@ impl Drop for Application {
 }
 
 fn leader(apps: &mut [Option<Application>]) -> usize {
+    leader_before(apps, Instant::now() + TIMEOUT)
+}
+
+// A killed leader or a lost majority can leave an installed voter without
+// contact for three election timeouts. Verify both sides of that boundary.
+fn contact_expired(i: usize, status: &Value) -> bool {
+    assert_eq!(status["replica_id"], i + 1, "{status}");
+    assert_eq!(status["awaiting_snapshot"], false, "{status}");
+    let reason = status["stalled"].as_str().unwrap_or_default();
+    let expired = match &status["contact_age_ms"] {
+        Value::Null => reason.contains("(none since startup)"),
+        age => age.as_u64().unwrap() >= 9_000,
+    };
+    if expired {
+        assert_eq!(status["healthy"], false, "{status}");
+        assert_eq!(status["serving"], false, "{status}");
+        let expected = if status["leader_id"] == status["replica_id"] {
+            "no contact with a voting majority for three election timeouts"
+        } else {
+            "no contact with a leader for three election timeouts"
+        };
+        assert!(reason.starts_with(expected), "{status}");
+    } else {
+        assert_eq!(status["healthy"], true, "{status}");
+    }
+    expired
+}
+
+// After a deliberate outage, require every survivor to regain contact
+// before checking leadership. Both phases share the original deadline.
+fn leader_after_loss(apps: &mut [Option<Application>]) -> usize {
     let end = Instant::now() + TIMEOUT;
     loop {
+        let mut recovered = true;
+        let mut serving = false;
+        for (i, app) in apps.iter_mut().enumerate() {
+            if let Some(app) = app {
+                let status = app.request(json!({"command":"status"}));
+                recovered &= !contact_expired(i, &status) && status["leader_id"].is_number();
+                serving |= status["serving"] == true;
+            }
+        }
+        assert!(Instant::now() < end, "leader contact deadline");
+        if recovered && serving {
+            return leader_before(apps, end);
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn leader_before(apps: &mut [Option<Application>], end: Instant) -> usize {
+    loop {
+        let mut serving = None;
         for (i, app) in apps.iter_mut().enumerate() {
             if let Some(app) = app {
                 let status = app.request(json!({"command":"status"}));
                 assert_eq!(status["healthy"], true, "{status}");
                 if status["serving"] == true {
-                    return i;
+                    assert_eq!(status["leader_id"], i + 1, "{status}");
+                    assert!(serving.replace(i).is_none(), "multiple serving leaders");
                 }
             }
         }
         assert!(Instant::now() < end, "leader election deadline");
+        if let Some(i) = serving {
+            return i;
+        }
         thread::sleep(Duration::from_millis(40));
     }
 }
@@ -272,6 +329,7 @@ fn change(
 
 fn member(app: &Application, action: &str, id: u16, peer: Option<&ReplicaPeerSettings>) -> Value {
     let until = Instant::now() + TIMEOUT;
+    let mut uncertain = false;
     loop {
         let status = admin(app);
         let field = match action {
@@ -283,17 +341,21 @@ fn member(app: &Application, action: &str, id: u16, peer: Option<&ReplicaPeerSet
         if status[field].as_array().unwrap().contains(&json!(id)) {
             return status;
         }
-        let reply = change(app, &status, action, id, peer);
-        if reply["ok"] != true {
-            assert!(
-                matches!(
-                    reply["error"].as_str(),
-                    Some("Busy" | "TryAgain" | "Incomplete")
-                ),
-                "{reply}"
-            );
+        if !uncertain {
+            let reply = change(app, &status, action, id, peer);
+            if reply["ok"] != true {
+                match reply["error"].as_str() {
+                    Some("Busy" | "TryAgain") => assert_eq!(reply["retryable"], true, "{reply}"),
+                    Some("Incomplete") => {
+                        assert_eq!(reply["retryable"], false, "{reply}");
+                        // Observe the original change without resubmitting it.
+                        uncertain = true;
+                    }
+                    _ => panic!("unexpected membership reply: {reply}"),
+                }
+            }
         }
-        assert!(Instant::now() < until, "membership deadline: {reply}");
+        assert!(Instant::now() < until, "membership deadline: {status}");
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -407,7 +469,12 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
         if i == 1 {
             let denied = change(founder, &admin(founder), "promote", 2, None);
             assert_eq!(denied["ok"], false, "{denied}");
+            assert_eq!(denied["error"], "Busy", "{denied}");
+            assert_eq!(denied["retryable"], true);
+            assert_eq!(denied["learner_status"][0]["id"], 2);
             assert_eq!(denied["learner_status"][0]["offline"], true);
+            assert!(denied["learner_status"][0]["entries_behind"].is_number());
+            assert!(denied["learner_status"][0]["bytes_behind"].is_number());
             assert_eq!(admin(founder)["voters"], json!([1]));
             // This remains a live group even with just one voting member.
             // A restart without the settings must not bypass term recovery.
@@ -485,7 +552,7 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
         &root.join(format!("db-{}", first + 1)),
         Some(&settings[first]),
     );
-    let next = leader(&mut apps);
+    let next = leader_after_loss(&mut apps);
     let read = apps[next]
         .as_mut()
         .unwrap()
@@ -514,10 +581,15 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
     loop {
         let status = admin(apps[next].as_ref().unwrap());
         assert_eq!(status["serving"], false, "{status}");
-        if status["stalled"]
-            .as_str()
-            .is_some_and(|reason| !reason.trim().is_empty())
-        {
+        if contact_expired(next, &status) {
+            assert_eq!(status["leader_id"], next + 1, "{status}");
+            assert!(status["contact_age_ms"].is_number(), "{status}");
+            assert!(
+                status["stalled"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.trim().is_empty()),
+                "{status}"
+            );
             break;
         }
         assert!(
@@ -529,7 +601,7 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
     for i in [first, other] {
         apps[i] = Some(Application::start(root, i + 1, Some(&settings[i])));
     }
-    let current = leader(&mut apps);
+    let current = leader_after_loss(&mut apps);
     let replacement = add(apps[current].as_ref().unwrap(), &peers[3]);
     assert_eq!(replacement.group_id, group);
     apps[3] = Some(Application::start(root, 4, Some(&replacement)));
@@ -557,12 +629,63 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
     );
     drop(apps[current].take());
     drop(apps[removed].take());
-    let final_leader = leader(&mut apps);
+    let final_leader = leader_after_loss(&mut apps);
     let read = apps[final_leader]
         .as_mut()
         .unwrap()
         .request(json!({"command":"read"}));
     assert_eq!(read["left"], json!(b"replacement".to_vec()));
+    assert_eq!(read["right"], read["left"]);
+
+    // Remove the absent voter, then the leader itself. Both voters must
+    // stay up until the survivor has learned the committed removal.
+    let departing = apps[final_leader].as_ref().unwrap();
+    let mut pair = member(departing, "remove", peers[current].id, None);
+    assert_eq!(pair["voters"].as_array().unwrap().len(), 2);
+    let survivor = (0..apps.len())
+        .find(|&i| i != final_leader && apps[i].is_some())
+        .unwrap();
+    let until = Instant::now() + TIMEOUT;
+    // A subsequent proposal is refused while the earlier configuration
+    // is still propagating. Wait for both voters to confirm it.
+    while pair["membership_confirmed"] != 2 {
+        assert!(Instant::now() < until, "unconfirmed pair: {pair}");
+        thread::sleep(Duration::from_millis(40));
+        pair = admin(departing);
+    }
+    let reply = change(departing, &pair, "remove", peers[final_leader].id, None);
+    if reply["ok"] != true {
+        assert_eq!(reply["error"], "Incomplete", "{reply}");
+        assert_eq!(reply["retryable"], false, "{reply}");
+    }
+    let remaining = apps[survivor].as_mut().unwrap();
+    loop {
+        let status = admin(remaining);
+        if status["serving"] == true && status["voters"] == json!([peers[survivor].id]) {
+            assert_eq!(status["group_id"], group);
+            assert!(
+                status["removed"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(peers[final_leader].id))
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "single voter did not recover: {status}"
+        );
+        thread::sleep(Duration::from_millis(40));
+    }
+    let read = remaining.request(json!({"command":"read"}));
+    assert_eq!(read["left"], json!(b"replacement".to_vec()));
+    assert_eq!(read["right"], read["left"]);
+    assert_eq!(
+        remaining.request(json!({"command":"write","value":"alone"}))["ok"],
+        true
+    );
+    let read = remaining.request(json!({"command":"read"}));
+    assert_eq!(read["left"], json!(b"alone".to_vec()));
     assert_eq!(read["right"], read["left"]);
     drop(apps);
 }

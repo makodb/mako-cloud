@@ -191,16 +191,32 @@ fn execute(adapter: &RocksDbAdapter, request: Request) -> Value {
         .change_membership(term, index, change, Duration::from_secs(2))
     {
         Ok(_) => status(adapter),
-        Err(e) => {
-            let mut reply = status(adapter);
-            reply["ok"] = json!(false);
-            reply["error"] = json!(format!("{:?}", e.kind()));
-            reply["instruction"] = json!(
-                "inspect current membership before retrying, an incomplete result may have committed"
-            );
-            reply
-        }
+        Err(error) => membership_failure(status(adapter), error.kind()),
     }
+}
+
+// Incomplete on a membership change has a different meaning from a scan
+// exceeding its bounds. Keep the leader's structured learner gaps in the reply.
+fn membership_failure(mut reply: Value, kind: RocksErrorKind) -> Value {
+    let (retryable, instruction) = match kind {
+        RocksErrorKind::Busy | RocksErrorKind::TryAgain => (
+            true,
+            "this attempt did not commit. Check learner_status and retry with the current leader's term and membership index",
+        ),
+        RocksErrorKind::Incomplete | RocksErrorKind::UnknownCommit => (
+            false,
+            "membership outcome unknown. Inspect committed membership on the recovered leader before any further change",
+        ),
+        _ => (
+            false,
+            "inspect the request and current membership before continuing",
+        ),
+    };
+    reply["ok"] = json!(false);
+    reply["error"] = json!(format!("{kind:?}"));
+    reply["retryable"] = json!(retryable);
+    reply["instruction"] = json!(instruction);
+    reply
 }
 
 /// One bounded operator request, not a remote database API.
@@ -228,4 +244,41 @@ pub fn replica_admin_request(socket: &Path, request: &Value) -> Result<Value, St
         return Err("admin response exceeds limit".into());
     }
     serde_json::from_slice(&reply).map_err(|_| "invalid admin response".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn membership_errors_distinguish_refusal_from_an_unknown_outcome() {
+        for kind in [RocksErrorKind::Busy, RocksErrorKind::TryAgain] {
+            let reply = membership_failure(json!({"ok": true}), kind);
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["error"], format!("{kind:?}"));
+            assert_eq!(reply["retryable"], true);
+            assert!(
+                reply["instruction"]
+                    .as_str()
+                    .unwrap()
+                    .contains("did not commit")
+            );
+        }
+        for kind in [RocksErrorKind::Incomplete, RocksErrorKind::UnknownCommit] {
+            // A status failure must not erase uncertainty about the edit.
+            let reply =
+                membership_failure(json!({"ok": false, "error": "status unavailable"}), kind);
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["error"], format!("{kind:?}"));
+            assert_eq!(reply["retryable"], false);
+            assert!(
+                reply["instruction"]
+                    .as_str()
+                    .unwrap()
+                    .contains("outcome unknown")
+            );
+        }
+        let invalid = membership_failure(json!({}), RocksErrorKind::InvalidArgument);
+        assert_eq!(invalid["retryable"], false);
+    }
 }

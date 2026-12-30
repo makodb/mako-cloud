@@ -234,6 +234,8 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 | DE-21 | Concurrent write occurs during a page read | `crates/mako-documents/src/read.rs::multi_key_reads_remain_on_one_snapshot_during_concurrent_writes` | Automated |
 | DE-22 | A read outlives its snapshot | `crates/mako-storage/src/rocks.rs::expired_snapshot_refuses_get_and_scan_and_a_fresh_view_succeeds`, `services/mako-data-plane/src/replication_http.rs::expired_pull_snapshot_is_distinct_from_an_expired_checkpoint`, `services/mako-data-plane/src/document_http.rs::expired_document_views_advise_a_fresh_read_without_storage_details`, `services/mako-data-plane/src/internal_http.rs::engine_snapshot_expiry_restarts_an_export_before_its_idle_lease_ends`, `crates/mako-control-plane/src/data_job.rs::snapshot_loss_discards_all_old_parts_and_upload_intents`, `packages/rxdb-client/test/pull.test.mjs` | Automated |
 | DE-23 | The engine session has expired | `crates/mako-storage/src/rocks.rs::expired_sessions_and_snapshots_are_distinct_retryable_failures`, `crates/mako-storage/src/rocks.rs::uncertain_commit_resolution_never_reexecutes_the_body` | Automated |
+| DE-24 | An interrupted point read runs out of time | `crates/mako-storage/src/rocks.rs::interrupted_plain_reads_are_retryable_and_leave_no_decision` | Automated |
+| DE-25 | Resolution of a write is interrupted | `crates/mako-storage/src/rocks.rs::uncertain_commit_resolution_never_reexecutes_the_body` | Automated |
 
 ## Sync / RxDB replication
 
@@ -451,6 +453,9 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 | BR-03 | Data-plane graph starts before quorum | `services/mako-data-plane/src/graph.rs::replicated_graph_opens_before_quorum_and_keeps_admission_closed` | Automated |
 | BR-04 | Application replicas grow in place and replace a voter | `crates/mako-storage/tests/embedded_replication.rs::cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter` | Automated |
 | BR-05 | Recovery worker exits unexpectedly | `crates/mako-storage/src/rocks/replication.rs::unwinding_recovery_revokes_admission` | Automated |
+| BR-06 | An offline learner cannot be promoted | `crates/mako-storage/tests/embedded_replication.rs::cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter` | Automated |
+| BR-07 | A membership reply cannot confirm the decision | `crates/mako-storage/src/rocks/replica_admin.rs::membership_errors_distinguish_refusal_from_an_unknown_outcome` | Automated |
+| BR-08 | A two-voter group removes its leader | `crates/mako-storage/tests/embedded_replication.rs::cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter` | Automated |
 
 ## Storage / production RocksDB
 
@@ -471,7 +476,7 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 | PR-13 | Storage node is permanently lost | `crates/mako-storage/tests/production_startup.rs::active_volume_requires_data_and_recovery_directories_on_the_same_volume`, `crates/mako-storage/tests/production_startup.rs::missing_unprovisioned_wrong_owner_and_wrong_format_fail_closed`, `crates/mako-storage/tests/native_migration.rs::local_open_rejects_a_journal_from_another_database_before_replay` | Automated |
 | PR-14 | Disk approaches the configured safety threshold | `crates/mako-storage/tests/production_startup.rs::configured_disk_exhaustion_fails_before_database_open`, `scripts/validate-observability-assets.js` | Automated |
 | PR-15 | RocksDB reports possible corruption | `services/mako-data-plane/src/graph.rs::a_storage_corruption_signal_names_the_runbook_in_the_readiness_detail` | Automated |
-| PR-16 | Production release candidate is evaluated | `scripts/validate-production-release.js` | Automated |
+| PR-16 | Production release candidate is evaluated | `scripts/run-production-rocksdb-qualification.sh`, `scripts/validate-production-release.js`, `scripts/validate-release-gates.js` | Automated |
 | PR-17 | A read meets a damaged block | `crates/mako-storage/src/rocks.rs::a_read_that_meets_a_damaged_block_stops_mutations_and_readiness` | Automated |
 | PR-18 | Reads continue after the signal | `crates/mako-storage/src/rocks.rs::a_corruption_signal_refuses_every_mutation_and_keeps_reads` | Automated |
 | PR-19 | The state lasts until restart | `crates/mako-storage/src/rocks.rs::a_corruption_signal_fails_health_and_readiness_until_restart` | Automated |

@@ -5,7 +5,10 @@ use mako_storage::{
     AtomicWrite, CompareAndWriteResult, Durability, KeyCondition, KvAdapter, RocksDbAdapter,
     RocksDbConfig, SqliteAdapter, SqliteConfig, StorageErrorKind, WriteBatch,
 };
-use proptest::prelude::*;
+use proptest::{
+    prelude::*,
+    test_runner::{RngSeed, TestCaseResult, TestRunner},
+};
 use tempfile::TempDir;
 
 #[derive(Clone, Debug)]
@@ -15,24 +18,96 @@ enum TraceOperation {
     Compare(Vec<u8>, Option<Vec<u8>>, Vec<u8>),
 }
 
-proptest! {
-    #[test]
-    fn rocksdb_and_sqlite_have_identical_control_trace_outcomes(
-        raw in prop::collection::vec(
+// The native runner gives each libtest case 180 seconds in a fresh process.
+// Split the generated traces, never the operations or comparisons within one.
+mod rocksdb_and_sqlite_have_identical_control_trace_outcomes {
+    use super::*;
+
+    // Give each default trace its own deadline. Two levels of libtest
+    // names enumerate 16 x 16 cases without a generated source file.
+    macro_rules! traces {
+        ($group:literal; $($test:ident = $offset:literal),+ $(,)?) => {
+            $(
+                #[test]
+                fn $test() {
+                    super::run_case(
+                        $group * 16 + $offset,
+                        concat!(module_path!(), "::", stringify!($test)),
+                    );
+                }
+            )+
+        };
+    }
+
+    macro_rules! groups {
+        ($($module:ident = $group:literal),+ $(,)?) => {
+            $(
+                mod $module {
+                    traces!($group;
+                        trace_00 = 0, trace_01 = 1, trace_02 = 2, trace_03 = 3,
+                        trace_04 = 4, trace_05 = 5, trace_06 = 6, trace_07 = 7,
+                        trace_08 = 8, trace_09 = 9, trace_10 = 10, trace_11 = 11,
+                        trace_12 = 12, trace_13 = 13, trace_14 = 14, trace_15 = 15,
+                    );
+                }
+            )+
+        };
+    }
+
+    groups!(
+        group_00 = 0,
+        group_01 = 1,
+        group_02 = 2,
+        group_03 = 3,
+        group_04 = 4,
+        group_05 = 5,
+        group_06 = 6,
+        group_07 = 7,
+        group_08 = 8,
+        group_09 = 9,
+        group_10 = 10,
+        group_11 = 11,
+        group_12 = 12,
+        group_13 = 13,
+        group_14 = 14,
+        group_15 = 15,
+    );
+
+    fn run_case(index: u32, name: &'static str) {
+        const CASES: u32 = 16 * 16;
+        let mut config = ProptestConfig::default();
+        let total = config.cases.max(CASES);
+        // Preserve the original shrink budget, regression file and fork support.
+        config.max_shrink_iters = config.max_shrink_iters();
+        config.cases = total / CASES + u32::from(index < total % CASES);
+        config.source_file = Some(file!());
+        config.test_name = Some(name);
+        // Give each case a distinct stream even with a fixed PROPTEST_RNG_SEED.
+        if let RngSeed::Fixed(seed) = config.rng_seed {
+            config.rng_seed = RngSeed::Fixed(seed.wrapping_add(u64::from(index)));
+        }
+
+        let traces = prop::collection::vec(
             (
                 0_u8..3,
                 prop::collection::vec(any::<u8>(), 1..24),
                 prop::collection::vec(any::<u8>(), 0..48),
                 prop::option::of(prop::collection::vec(any::<u8>(), 0..48)),
-            ),
+            )
+                .prop_map(|(kind, key, value, expected)| match kind {
+                    0 => TraceOperation::Put(key, value),
+                    1 => TraceOperation::Delete(key),
+                    _ => TraceOperation::Compare(key, expected, value),
+                }),
             1..100,
-        )
-    ) {
-        let trace = raw.into_iter().map(|(kind, key, value, expected)| match kind {
-            0 => TraceOperation::Put(key, value),
-            1 => TraceOperation::Delete(key),
-            _ => TraceOperation::Compare(key, expected, value),
-        }).collect::<Vec<_>>();
+        );
+        let mut runner = TestRunner::new(config);
+        runner
+            .run(&traces, compare_trace)
+            .unwrap_or_else(|error| panic!("{error}\n{runner}"));
+    }
+
+    fn compare_trace(trace: Vec<TraceOperation>) -> TestCaseResult {
         let directory = TempDir::new().expect("temporary directory");
         let rocks = RocksDbAdapter::open(RocksDbConfig::new(directory.path().join("rocks")))
             .expect("RocksDB");
@@ -63,7 +138,10 @@ proptest! {
                 }
                 TraceOperation::Compare(key, expected, value) => {
                     let condition = match expected {
-                        Some(expected) => KeyCondition::ValueEquals { key: key.clone(), value: expected },
+                        Some(expected) => KeyCondition::ValueEquals {
+                            key: key.clone(),
+                            value: expected,
+                        },
                         None => KeyCondition::Missing { key: key.clone() },
                     };
                     let mut batch = WriteBatch::new();
@@ -73,8 +151,10 @@ proptest! {
                         batch,
                         durability: Durability::Sync,
                     };
-                    let rocks_outcome = block_on(rocks.compare_and_write(request.clone())).expect("RocksDB compare");
-                    let sqlite_outcome = block_on(sqlite.compare_and_write(request)).expect("SQLite compare");
+                    let rocks_outcome = block_on(rocks.compare_and_write(request.clone()))
+                        .expect("RocksDB compare");
+                    let sqlite_outcome =
+                        block_on(sqlite.compare_and_write(request)).expect("SQLite compare");
                     prop_assert_eq!(normalize(&rocks_outcome), normalize(&sqlite_outcome));
                     known_keys.insert(key, ());
                 }
@@ -86,6 +166,7 @@ proptest! {
                 block_on(sqlite.get(key)).expect("SQLite get"),
             );
         }
+        Ok(())
     }
 }
 

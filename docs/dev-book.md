@@ -312,13 +312,15 @@ Engine separation prevents a tenant RocksDB outage from becoming the control aut
 
 ### The adapter contract
 
-The document engine requires point reads, lexicographically ordered bounded scans, retained-version read views, atomic batches, atomic conditional writes, and durable restart behavior. `KvAdapter` exposes exactly those (`get`, `scan` with `KeyRange`/`ScanDirection`/bounded items, `snapshot`, `write` of a `WriteBatch`, `compare_and_write` with `KeyCondition`s), plus `health` and capability reporting; `Durability` names the strongest acknowledgement the adapter makes. Batch and scan sizes are bounded by configuration. Mako accepts up to 10,000 operations and 32 MiB of key/value bytes per batch, with 1 MiB keys and 16 MiB values; encoded prepare overhead can reduce the usable byte budget. Raw iterators page through larger ranges without a total row/byte cap. Standalone point reads use fresh HLC views without write certification. Writes retry definite OCC aborts, bounded by 64 retries and `transaction_lock_timeout`. Unknown commits are resolved by their original identity and never blindly replayed. The legacy expiration field remains a validated configuration compatibility field.
+The document engine requires point reads, lexicographically ordered bounded scans, retained-version read views, atomic batches, atomic conditional writes, and durable restart behavior. `KvAdapter` exposes exactly those (`get`, `scan` with `KeyRange`/`ScanDirection`/bounded items, `snapshot`, `write` of a `WriteBatch`, `compare_and_write` with `KeyCondition`s), plus `health` and capability reporting; `Durability` names the strongest acknowledgement the adapter makes. Batch and scan sizes are bounded by configuration. Mako accepts up to 10,000 operations and 32 MiB of key/value bytes per batch, with 1 MiB keys and 16 MiB values; encoded prepare overhead can reduce the usable byte budget. Raw iterators page through larger ranges without a total row/byte cap. Writes retry definite OCC aborts, bounded by 64 retries and `transaction_lock_timeout`. Unknown commits are resolved by their original identity and never blindly replayed. The legacy expiration field remains a validated configuration compatibility field.
 
-Mako certifies every condition and staged effect of a conditional write in one OCC+2PC transaction. A definite abort permits another attempt. To resolve an uncertain commit, pass the same engine-issued transaction identity, including its session ID, number, coordinator, worker and private token. Never log the token. A missing result, expired session or previously acknowledged number cannot prove an abort. Keep the outcome unresolved and block new writes until recovery establishes the decision. A fresh operation can acquire a new storage session. Storage sessions are independent of authentication.
+A standalone point read uses Mako's current `DB::get`. The engine validates the whole answer and saves no transaction result. The same rule applies to the engine's `multi_get`, including every key in the batch. The Mako client and gateway signal an interrupted read with `RouteChanged`. Cloud uses the embedded facade, where the engine can repeat a read within a single ten-second deadline. If it still cannot finish, `TryAgain` has no transaction ID. The adapter returns retryable `Unavailable` and the caller can repeat the entire read.
+
+Mako certifies every condition and staged effect of a conditional write in one OCC+2PC transaction. A definite abort permits another attempt. To resolve an uncertain commit, pass the same engine-issued transaction identity, including its session ID, number, coordinator, worker and private token. Never log the token. A missing result, expired session or previously acknowledged number cannot prove an abort. Even a retryable failure while looking up the decision leaves the original write at `UnknownCommit`. Keep the outcome unresolved and block new writes until recovery establishes the decision. A fresh operation can acquire a new storage session. Storage sessions are independent of authentication.
 
 Read-only `snapshot()` views retain old versions under a hybrid logical clock (HLC) boundary. Updates and deletes with newer timestamps are excluded. A late publication below the boundary may appear on a later read. Mako advertises `RetainedSnapshots`. Only the memory and SQLite adapters advertise `StableSnapshots`. A read that holds its view past the maximum age fails with `SnapshotTooOld`. Restart the whole query with a fresh view. For public reads, `503 snapshot_too_old` carries immediate retry advice. A sync client repeats the same pull from its last checkpoint. An export page renews the worker’s idle lease only. If the engine expires the underlying view, the internal data-job route returns the existing `409 checkpoint_expired` signal. The worker discards that generation and starts a new export from the first page.
 
-The shared conformance suite (`crates/mako-storage/tests/adapter_conformance.rs`) runs every adapter — memory, RocksDB, SQLite — through the same semantics, including conditional races and retained-version reads. `sqlite_differential.rs` checks SQLite against Mako over RocksDB operation by operation.
+The shared conformance suite (`crates/mako-storage/tests/adapter_conformance.rs`) runs every adapter — memory, RocksDB, SQLite — through the same semantics, including conditional races and retained-version reads. `sqlite_differential.rs` runs the same puts, deletes and conditional writes on a fresh pair of databases for each trace. It compares each conditional result and then reads every touched key from both databases. The native runner gives each test process 180 seconds. Each of the 256 default traces has its own test name and deadline. The 16 groups of 16 cases use distinct seeds when `PROPTEST_RNG_SEED` is fixed. Larger `PROPTEST_CASES` totals are distributed across the same tests.
 
 ### The readiness contract
 
@@ -350,6 +352,8 @@ remain separate; this report grants no production release eligibility.
 Cloud volume format 3 keeps the row image at `VOLUME/data` and the journal and recovery state at `VOLUME/data.mako`. Preserve the entire volume, including `mako-volume.json`. Mako can publish `data` as a relative link to a generation inside `data.mako`. An image and log from different databases or histories cannot be paired. Earlier tenant formats are incompatible. Leave those volumes untouched and provision a new, empty volume for a new database.
 
 `ProductionRocksDb::open` checks service and database identity, format, exclusive ownership, disk reserves and synchronous durability. Each replica has its own volume and a single owning process. Only the operator's `fresh` marker authorizes first creation. The engine records interrupted creation for verified recovery. Once the image and journal exist, Cloud records `provisioned`, then `active` after startup checks. Both states require the image and journal on every restart. A replicated process may be active on disk while recovery still keeps serving admission closed.
+
+During startup Mako checks the log for its own unfinished internal writes. An interrupted reply alone cannot settle the decision. Cloud keeps admission closed until recovery completes.
 
 The **sequencer** allocates commit positions; a position that is neither committed nor aborted is a *gap* that holds committed high water back (readers, pulls, and live streams see only proven high water). Lease expiry classifies a gap from durable transaction evidence — abort only when the mutation transaction is proven absent, commit only when every atomic artifact is present. `production_crash.rs` and the soak suite exercise this recovery.
 
@@ -1422,7 +1426,7 @@ These alerts describe the private beta VM. Keep public admission disabled while 
 
 ### Release gates
 
-Physical RocksDB and SQLite backup/restore requirements below belong to the historical release baseline and are retired. Current gates retain zero acknowledged-write loss, integrity, intact-volume recovery, security and performance requirements. The Mako engine needs new release measurements; historical native RocksDB results cannot satisfy its gate.
+Physical RocksDB and SQLite backup/restore requirements below belong to the historical release baseline and are retired. Current gates retain zero acknowledged-write loss, integrity, intact-volume recovery, security and performance requirements. The stages in the table describe the recorded releases. A new Mako engine revision needs [fresh qualification](#production-rocksdb-qualification).
 
 The machine-readable source is [`release-gates.json`](release-gates.json), validated by `npm run validate:release-gates`. A component or storage qualification does not by itself authorize customer traffic: each stage is a separate decision for an exact image, configuration, region, storage class, runtime, workload, and cost measurement window.
 
@@ -1472,7 +1476,37 @@ The default output is `.playwright-tmp/performance-benchmark.json`. The runner a
 
 ### Production RocksDB qualification
 
-The results below describe the retired native RocksDB adapter. They do not qualify the Mako engine. New release eligibility requires a new exact-engine durability, recovery and performance report; backup/restore is no longer a release requirement. Performance and soak campaigns remain separate from the development gate.
+Qualify the published, locked engine on the target storage class. Record the
+candidate digest, filesystem, device, persistent volume and free bytes. Use
+`single-node-mako-rocksdb`, synchronous writes and a dedicated directory on
+that volume. Run the following from a checkout on persistent storage.
+
+```bash
+export MAKO_STORAGE_TMPDIR=/path/on/the/volume/under/test
+export MAKO_STORAGE_SOAK_ITERATIONS=25
+export MAKO_BENCH_OUTPUT="$MAKO_STORAGE_TMPDIR/performance-benchmark.json"
+bash scripts/run-production-rocksdb-qualification.sh
+```
+
+The script runs storage tests, complete storage and document soak cycles and
+the release benchmark. Its final step validates the checked-in reports.
+It writes only the benchmark to the selected output path. Retain the logs,
+verify that retired backup commands leave files untouched and time recovery
+with the complete format-3 volume. Check that acknowledged data survives and
+that the previous compatible release can use the same volume. A release that
+only understands an earlier volume format cannot take part in this drill.
+
+Review the measurements for `production-rocksdb-qualification.json` and
+`performance-baseline.json`. Require `mako-occ-2pc-rocksdb` with sync durability
+and all eleven paths. Run `npm run validate:performance`,
+`npm run validate:production-release` and `npm run validate:release-gates`
+after recording current evidence, including the security and capacity checks
+in [Release gates](#release-gates). The one-minute growth tests run during
+development. They cannot establish release eligibility.
+
+#### Historical native RocksDB qualification
+
+The following observations and thresholds describe the retired adapter.
 
 Status: **PASS — eligible for the tested single-node topology**, recorded 2026-08-07; retained in [`production-rocksdb-qualification.json`](production-rocksdb-qualification.json).
 
@@ -1481,10 +1515,6 @@ Qualified topology: Linux 7.0.14-5-pve on x86_64, Rust/Cargo 1.97.1, Node.js 24.
 Results: 25 consecutive local-storage cycles passed, each with 52 storage and 43 document tests (2 375 executions, zero failures, zero acknowledged-write losses, zero integrity failures); adapter conformance, conditional races, synchronous process-crash restart, startup readiness, I/O and capacity faults, lock contention, compaction/retention, and acknowledged-high-water recovery passed; authenticated checkpoint backup, read-back verification, corruption and stale-artifact rejection, tenant inventory, empty-target restore, explicit promotion/fencing, and interrupted restore passed; same-volume recovery 1.43 s and replacement restore plus verification 1.72 s including test-process startup; the backup tests verified a 50-second-old artifact under a 100-second policy and restored every acknowledged position present at checkpoint time; previous-format-compatible binary rollback read and wrote the same non-empty volume, and a missing path with create-if-missing disabled stayed empty; all 11 performance paths passed their budgets.
 
 Thresholds: no acknowledged-write loss or integrity failure; a verified backup at most 15 minutes old and 15 minutes of recovery-point exposure; same-volume recovery within 5 minutes; verified replacement restore and promotion within 30 minutes; free capacity above the 2 GiB warning reserve, failing closed at the 1 GiB critical reserve; storage/RxDB p95 budgets of 50 ms for writes and 100 ms for pull, hidden scans, push conflicts, and live fan-out; 500 ms for index build; the remaining per-component budgets are in the JSON.
-
-```bash
-MAKO_STORAGE_TMPDIR=/path/on/the/volume/under/test bash scripts/run-production-rocksdb-qualification.sh
-```
 
 ### Rollback qualification
 
@@ -1842,9 +1872,17 @@ The engine decides when the learner is close enough. By default it must be
 within both 2 MiB and 5,000 log entries, have responded within the election
 timeout and have the needed snapshot. The promoted voter can copy the remaining
 entries while writes continue. A membership call waits up to two seconds.
-An incomplete call may already have committed. Inspect the current leader's
-status before retrying, including after cancellation. If the leader trimmed
-needed entries, let Mako send another snapshot.
+Check the local admin reply before issuing another change.
+
+- `Busy` or `TryAgain` with `retryable: true` means this attempt did not commit.
+  For a refused promotion, check `entries_behind`, `bytes_behind`, `offline` and
+  `snapshot_required` in `learner_status`. When the log has been trimmed the
+  byte gap is a lower bound. Let Mako send a snapshot if needed. Once the
+  learner is ready, fetch the leader's current term and membership index again.
+- `Incomplete` with `retryable: false` means the change may have committed.
+  Treat cancellation or a lost reply with the same caution. Inspect committed
+  membership on the recovered leader before making any further change.
+  Never resubmit an uncertain change automatically.
 
 Confirm server 2 in `voters`, then repeat the add, file generation, empty
 provision and promotion for server 3 at `10.0.0.3:9200` and
@@ -1868,6 +1906,11 @@ Confirm `voters` contains 1, 3 and 4 and `removed` contains 2 before retiring
 the old process. Removed IDs cannot be reused. A group admits up to 256 distinct
 server IDs over its lifetime. Keep the old volume isolated.
 
+A two-voter group needs both servers to commit a removal. If the leader is
+leaving, keep both servers reachable until the survivor reports itself as the
+sole voter and is serving in the original group. Verify the removed ID on the
+survivor before stopping the departing server.
+
 ### Routing and diagnosis
 
 Route each service to its own ready leader. Followers and learners can open
@@ -1879,7 +1922,13 @@ and retained read also checks its own term. Losing quorum, worker failure or
 shutdown closes admission. A separate worker keeps operator status available.
 
 If progress stops, check `healthy`, `stalled`, `contact_age_ms` and
-`peer_errors` on each server. Compare committed and applied indexes, the
+`peer_errors` on each server. After three election timeouts (nine seconds
+by default) without contact, a follower reports a missing leader and a
+leader reports a missing voting majority. An expired replica is unhealthy
+and cannot serve. Restored contact can clear that diagnostic before the
+new leader is ready. Check `serving` before routing requests.
+
+Compare committed and applied indexes, the
 checkpoint index, `retained_log_bytes` and `checkpoint_error`. Verify quorum,
 disk capacity, latency and both private endpoints before retrying. Preserve
 the original volume on an identity, history or missing-image error. Never
@@ -1892,8 +1941,9 @@ and browser-origin checks read committed state. External side effects still
 require durable claims and idempotency.
 
 The process test in `crates/mako-storage/tests/embedded_replication.rs` covers
-in-place growth, offline promotion refusal, quorum loss, restart, replacement
-and stale membership requests. The data-plane graph tests overwrite a fixed
+in-place growth, offline promotion refusal, contact expiry after quorum loss,
+restart, replacement, stale membership requests and removal of the leader
+of a two-voter group. The data-plane graph tests overwrite a fixed
 set of canonical documents for one minute on one and three servers. They check
 retained row estimates, table and memory bytes, checkpoint advancement, log
 size and the latest values. The [earlier development record](evidence/embedded-raft/README.md)

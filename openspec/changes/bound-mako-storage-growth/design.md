@@ -10,10 +10,13 @@ Preserve acknowledged data, the leadership gate and the synchronous write contra
 
 - Give fresh volumes an explicit first-creation state. A provisioned or active volume requires its image and journal before engine open. Bump the tenant volume format and refuse older markers before touching storage.
 - Configure service opens with checked settings. Offline recovery retains history and leaves the stored checkpoint threshold unchanged. Pool tenants share one history window. Keep the read lifetime independent of the transaction lock timeout.
+- Use a current read for a standalone key. The engine validates the full answer and can repeat an interrupted read within its ten-second budget. It saves no result. The embedded API translates `RouteChanged` to `TryAgain`. Return retryable `Unavailable` without another round of conflict retries. Explicit views and paged scans retain their original read boundary.
 - Pass the full engine-issued identity back to resolution. Expiration of an old result cannot establish an abort. Return safe retry instructions for expired read views and fresh operations.
+- Let the engine resolve its own pending startup writes from the log. Cloud still waits for application recovery and leader authority before serving.
 - Reopen an existing single server as its own initial voter. Add a learner with both IPv4 addresses, inspect its progress and request engine promotion using the observed term and membership index. Each server retains its bootstrap file.
+- Return `Busy` with the current learner gap when promotion times out before admission. On `Incomplete`, check committed membership before taking further action. When removing the leader of a pair, keep both peers available until the survivor learns the decision and serves alone.
 - Measure physical row versions and retained journal bytes separately. Use a fixed set of document keys to isolate storage cleanup from application changes and receipts.
 
 ## Risks / Trade-offs
 
-A longer window costs disk and cannot recover retired history. A slow query may need a new view. A two-voter group requires both servers until a third joins. Rollback needs a release that understands the new volume format.
+A longer window costs disk and cannot recover retired history. A slow query may need a new view. A two-voter group requires both servers to change membership. Rollback needs a release that understands the new volume format.

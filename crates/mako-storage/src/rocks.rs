@@ -547,11 +547,10 @@ impl KvAdapter for RocksDbAdapter {
         if key.is_empty() {
             return Err(StorageError::invalid("get", "key cannot be empty"));
         }
-        // A standalone read has no write set to certify. Read one published
-        // version under a fresh HLC boundary, without contending with writers.
+        // The engine retries an interrupted current read within one deadline.
+        // Only contention can enter our conflict loop. TryAgain ends this call.
         self.retry_conflicts(|| {
             self.db
-                .snapshot()
                 .get(key)
                 .map_err(|error| self.map_error("get", error))
         })
@@ -1074,23 +1073,33 @@ fn map_rocks_error(
         && error.to_string().starts_with(
             r#"UnknownCommit: Unknown: journal completion: StorageFailed("Corruption("#,
         );
-    let source = if corruption
-        && matches!(
-            operation,
-            "accounting_open"
-                | "accounting_reconcile"
-                | "accounting_total"
-                | "get"
-                | "scan"
-                | "snapshot_get"
-                | "count_keys"
-                | "stored_bytes"
-        ) {
-        RocksErrorKind::Corruption
+    let read = matches!(
+        operation,
+        "accounting_open"
+            | "accounting_reconcile"
+            | "accounting_total"
+            | "get"
+            | "multi_get"
+            | "scan"
+            | "snapshot"
+            | "snapshot_get"
+            | "count_keys"
+            | "stored_bytes"
+            | "health"
+    );
+    let (kind, retryable, message) = if read && corruption {
+        classify_rocks_error(RocksErrorKind::Corruption)
+    } else if read && error.kind() == RocksErrorKind::TryAgain {
+        // RouteChanged reaches the embedded API as TryAgain. A read has
+        // no saved decision for the caller to resolve.
+        (
+            StorageErrorKind::Unavailable,
+            true,
+            "Mako read interrupted, try again",
+        )
     } else {
-        error.kind()
+        classify_rocks_error(error.kind())
     };
-    let (kind, retryable, message) = classify_rocks_error(source);
     if let Some(counters) = counters {
         counters.record(if corruption {
             StorageErrorKind::Corruption
@@ -1125,7 +1134,8 @@ fn classify_rocks_error(kind: RocksErrorKind) -> (StorageErrorKind, bool, &'stat
             false,
             "Mako does not support the operation",
         ),
-        RocksErrorKind::Busy | RocksErrorKind::TryAgain | RocksErrorKind::Aborted => {
+        RocksErrorKind::Busy => (StorageErrorKind::Conflict, true, "Mako is busy, try again"),
+        RocksErrorKind::TryAgain | RocksErrorKind::Aborted => {
             (StorageErrorKind::Conflict, true, "Mako transaction aborted")
         }
         RocksErrorKind::IOError => (StorageErrorKind::Io, true, "Mako storage is unavailable"),
@@ -1316,6 +1326,12 @@ mod tests {
         assert_eq!((io, retryable), (StorageErrorKind::Io, true));
         let (busy, retryable, _) = classify_rocks_error(RocksErrorKind::Busy);
         assert_eq!((busy, retryable), (StorageErrorKind::Conflict, true));
+        let scan = map_rocks_error(
+            "scan",
+            RocksError::new(RocksErrorKind::Incomplete, "scan limit"),
+            None,
+        );
+        assert_eq!((scan.kind, scan.retryable), (StorageErrorKind::Io, false));
         // The text an operator reads fits the readiness detail a service may
         // publish: bounded and without control characters.
         assert!(ROCKSDB_CORRUPTION_DIAGNOSTIC.len() < 256);
@@ -1618,6 +1634,71 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_plain_reads_are_retryable_and_leave_no_decision() {
+        let root = TempDir::new().unwrap();
+        let mut config = RocksDbConfig::new(root.path().join("db"));
+        // Observe the log without unrelated background history advances.
+        config.cleanup.as_mut().unwrap().history_window_seconds = None;
+        let mut adapter = RocksDbAdapter::open(config).unwrap();
+        block_on(adapter.write(put(b"a", b"saved"), Durability::Sync)).unwrap();
+        let db = adapter.db.clone();
+        let before = db.replica_status().unwrap().committed_index;
+
+        // Lose admission after reading one key. Both the single read and
+        // the entire batch must discard their buffered answers on every try.
+        let interrupted = |persistent: bool| {
+            let checks = AtomicU64::new(0);
+            db.with_transaction_admission(Arc::new(move |_| {
+                let check = checks.fetch_add(1, Ordering::Relaxed);
+                if check == 1 || (persistent && !check.is_multiple_of(2)) {
+                    Err(RocksError::new(RocksErrorKind::TryAgain, "private route"))
+                } else {
+                    Ok(())
+                }
+            }))
+        };
+        adapter.db = Arc::new(interrupted(true));
+        let batch = interrupted(true);
+        let (single, results) = thread::scope(|scope| {
+            let reads = scope.spawn(|| batch.multi_get([b"a", b"b"]));
+            (
+                block_on(adapter.get(b"a")).unwrap_err(),
+                reads.join().unwrap(),
+            )
+        });
+        assert_eq!(results.len(), 2);
+        let check = |error: StorageError| {
+            assert_eq!(error.kind, StorageErrorKind::Unavailable);
+            assert!(error.retryable);
+            assert!(!error.message.contains("private"));
+            assert!(!error.message.contains("session="));
+        };
+        check(single);
+        for result in results {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), RocksErrorKind::TryAgain);
+            assert_eq!(error.transaction_id(), None);
+            check(adapter.map_error("multi_get", error));
+        }
+        assert!(db.pending_transactions().is_empty());
+        // A transient interruption repeats the whole operation and publishes
+        // only the validated result, still without a receipt or a log entry.
+        adapter.db = Arc::new(interrupted(false));
+        assert_eq!(
+            block_on(adapter.get(b"a")).unwrap(),
+            Some(b"saved".to_vec())
+        );
+        let values = interrupted(false)
+            .multi_get([b"a", b"b"])
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(values, [Some(b"saved".to_vec()), None]);
+        assert!(db.pending_transactions().is_empty());
+        assert_eq!(db.replica_status().unwrap().committed_index, before);
+    }
+
+    #[test]
     fn uncertain_commit_resolution_never_reexecutes_the_body() {
         struct Resolver(mako_rocksdb::TransactionId, Result<Outcome, RocksErrorKind>);
         impl mako_rocksdb::backend::Backend for Resolver {
@@ -1629,6 +1710,12 @@ mod tests {
             }
             fn begin(&self) -> Result<Box<dyn mako_rocksdb::backend::Session>, RocksError> {
                 panic!("resolution must not start a replacement transaction")
+            }
+            fn begin_read(
+                &self,
+                _: Instant,
+            ) -> Result<Box<dyn mako_rocksdb::backend::Session>, RocksError> {
+                panic!("resolution must not start a replacement read")
             }
             fn resolve(&self, id: mako_rocksdb::TransactionId) -> Result<Outcome, RocksError> {
                 assert_eq!(
@@ -1650,6 +1737,9 @@ mod tests {
             Ok(Outcome::Commit),
             Ok(Outcome::Abort),
             Err(RocksErrorKind::UnknownCommit),
+            Err(RocksErrorKind::TryAgain),
+            Err(RocksErrorKind::Busy),
+            Err(RocksErrorKind::Incomplete),
             Err(RocksErrorKind::SessionExpired),
             Err(RocksErrorKind::OldNumber),
         ] {
@@ -1667,11 +1757,23 @@ mod tests {
                 next_snapshot_id: Arc::new(AtomicU64::new(1)),
                 error_counters: Arc::new(RocksErrorCounters::default()),
             };
-            let result = adapter.finish_commit(Err(RocksError::new(
-                RocksErrorKind::UnknownCommit,
-                "lost reply",
-            )
-            .with_transaction(id)));
+            let finish = || {
+                adapter.finish_commit(Err(RocksError::new(
+                    RocksErrorKind::UnknownCommit,
+                    "lost reply",
+                )
+                .with_transaction(id)))
+            };
+            let result = if outcome.is_err() {
+                let mut attempts = 0;
+                adapter.retry_conflicts(|| {
+                    attempts += 1;
+                    assert_eq!(attempts, 1, "a lost decision must never replay the write");
+                    finish()
+                })
+            } else {
+                finish()
+            };
             match outcome {
                 Ok(Outcome::Commit) => assert!(result.is_ok()),
                 Ok(Outcome::Abort) => {
