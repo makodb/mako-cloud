@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
+    net::SocketAddrV4,
     os::unix::{
         fs::{FileTypeExt, PermissionsExt},
         net::{UnixListener, UnixStream},
@@ -18,6 +19,8 @@ enum Request {
     Status,
     AddLearner {
         replica_id: u16,
+        raft_address: Option<SocketAddrV4>,
+        transaction_address: Option<SocketAddrV4>,
         term: u64,
         membership_index: u64,
     },
@@ -107,15 +110,38 @@ impl Drop for Listener {
 }
 
 fn status(adapter: &RocksDbAdapter) -> Value {
-    match adapter.replica_status() {
-        Ok(Some(s)) => json!({"ok": true, "group_id": s.group_id, "replica_id": s.replica_id,
-            "leader_id": s.leader_id, "term": s.term, "healthy": s.healthy,
-            "serving": adapter.accepts_requests(), "committed_index": s.committed_index,
-            "applied_index": s.applied_index, "apply_lag": s.apply_lag(),
-            "membership_index": s.membership_index, "voters": s.voters,
-            "learners": s.learners, "removed": s.removed}),
-        _ => json!({"ok": false, "error": "replica status unavailable"}),
-    }
+    let Ok(Some(s)) = adapter.replica_status() else {
+        return json!({"ok": false, "error": "replica status unavailable"});
+    };
+    let peers: Vec<_> = s
+        .peers
+        .iter()
+        .map(|peer| {
+            json!({
+                "id": peer.id, "raft_address": peer.raft_address,
+                "transaction_address": peer.transaction_address,
+            })
+        })
+        .collect();
+    // The socket is local and private. Keep endpoint and failure details
+    // here, out of public readiness and request errors.
+    json!({
+        "ok": true, "group_id": s.group_id, "replica_id": s.replica_id,
+        "leader_id": s.leader_id, "term": s.term, "healthy": s.healthy,
+        "stalled": s.stalled, "contact_age_ms": s.contact_age_ms, "peer_errors": s.peer_errors,
+        "serving": adapter.accepts_requests(), "committed_index": s.committed_index,
+        "applied_index": s.applied_index, "apply_lag": s.apply_lag(),
+        "membership_index": s.membership_index, "membership_confirmed": s.membership_confirmed,
+        "membership_confirmation_index": s.membership_confirmation_index,
+        "peers": peers, "voters": s.voters, "learners": s.learners, "removed": s.removed,
+        "learner_status": s.learner_status, "promotion": s.promotion,
+        "awaiting_snapshot": s.awaiting_snapshot, "receiving_snapshot_index": s.receiving_snapshot_index,
+        "installed_snapshot_index": s.installed_snapshot_index,
+        "checkpoint_index": s.checkpoint_index, "checkpoint_bytes": s.checkpoint_bytes,
+        "checkpointing": s.checkpointing, "checkpoint_error": s.checkpoint_error,
+        "retained_log_bytes": s.retained_log_bytes, "applied_log_bytes": s.applied_log_bytes,
+        "hard_log_limit_bytes": s.hard_log_limit_bytes,
+    })
 }
 fn execute(adapter: &RocksDbAdapter, request: Request) -> Value {
     use mako_rocksdb::MembershipChange;
@@ -123,13 +149,25 @@ fn execute(adapter: &RocksDbAdapter, request: Request) -> Value {
         Request::Status => return status(adapter),
         Request::AddLearner {
             replica_id,
+            raft_address,
+            transaction_address,
             term,
             membership_index,
-        } => (
-            term,
-            membership_index,
-            MembershipChange::AddLearner(replica_id),
-        ),
+        } => {
+            let change = match (raft_address, transaction_address) {
+                (Some(raft), Some(transaction)) => {
+                    MembershipChange::AddPeer(mako_rocksdb::ReplicaPeer {
+                        id: replica_id,
+                        raft_address: raft.to_string(),
+                        transaction_address: transaction.to_string(),
+                    })
+                }
+                // A peer already declared in the bootstrap directory.
+                (None, None) => MembershipChange::AddLearner(replica_id),
+                _ => return json!({"ok": false, "error": "supply both replica addresses"}),
+            };
+            (term, membership_index, change)
+        }
         Request::Promote {
             replica_id,
             term,
@@ -153,8 +191,15 @@ fn execute(adapter: &RocksDbAdapter, request: Request) -> Value {
         .change_membership(term, index, change, Duration::from_secs(2))
     {
         Ok(_) => status(adapter),
-        Err(e) => json!({"ok": false, "error": format!("{:?}", e.kind()),
-            "instruction": "inspect current membership before retrying; an incomplete result may have committed"}),
+        Err(e) => {
+            let mut reply = status(adapter);
+            reply["ok"] = json!(false);
+            reply["error"] = json!(format!("{:?}", e.kind()));
+            reply["instruction"] = json!(
+                "inspect current membership before retrying, an incomplete result may have committed"
+            );
+            reply
+        }
     }
 }
 

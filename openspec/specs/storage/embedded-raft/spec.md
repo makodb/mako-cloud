@@ -9,12 +9,13 @@ owning its own RocksDB volume, while preserving the existing local default.
 
 ### Requirement: Replica configuration is explicit and bounded
 Replication SHALL validate group, replica, voters and distinct peer endpoints.
+Raft and transaction addresses MUST use numeric IPv4 and a nonzero port.
 Control-plane SQLite SHALL NOT accept these settings. No remote database backend
 or application transaction socket SHALL be introduced.
 
 #### Scenario: Replica configuration is validated
 - **WHEN** an operator supplies a replica configuration
-- **THEN** invalid identities, voters, duplicate endpoints and unknown fields are rejected
+- **THEN** invalid identities, voters, non-IPv4 addresses, duplicate endpoints and unknown fields are rejected
 
 ### Requirement: Followers stay live without serving
 A healthy follower SHALL open before election. Serving SHALL require current
@@ -29,15 +30,18 @@ requests before handler or middleware side effects when admission is closed.
 - **WHEN** the first configured data-plane replica starts without a majority
 - **THEN** its graph opens, storage admission remains closed, and it can shut down cleanly
 
-### Requirement: Durable application state survives replica changes
+### Requirement: Durable application state survives in-place replica changes
 A new leader SHALL recover accounting and sequencers before serving. Acknowledged
 atomic writes SHALL survive leader loss while quorum is retained. Membership
-changes SHALL require the expected term and membership index. Local-to-Raft
-cutover SHALL use identical fresh native seeds and preserve the fenced source.
+changes SHALL require the expected term and membership index. A single server
+SHALL retain its group and journal when adding an empty learner. The engine
+SHALL transfer its snapshot and promote only a sufficiently current, responsive
+learner. Operator status SHALL report committed endpoints, learner progress and
+the reason a stalled replica cannot advance.
 
-#### Scenario: Seeded application replicas fail over and replace a voter
-- **WHEN** a stopped local database seeds a group that loses leaders and quorum, restarts peers and replaces a voter
-- **THEN** seed rows and acknowledged transactions survive, sequencer recovery precedes serving, isolated writes fail, and stale membership edits are rejected
+#### Scenario: Application replicas grow in place and replace a voter
+- **WHEN** a single server adds two empty learners, promotes them, loses leaders and quorum, restarts peers and replaces a voter
+- **THEN** original rows and acknowledged transactions survive, sequencer recovery precedes serving, isolated writes fail, and stale membership edits are rejected
 
 #### Scenario: Recovery worker exits unexpectedly
 - **WHEN** the recovery worker unwinds after publishing a serving term

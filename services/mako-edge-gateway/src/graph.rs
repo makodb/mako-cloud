@@ -64,6 +64,7 @@ impl StorageOwner {
                 format!("{}-{}", config.service.name(), config.region),
             )?;
             return block_on(ProductionRocksDb::open(ProductionRocksDbConfig {
+                cleanup: Some(config.rocksdb.cleanup),
                 replication: config.rocksdb.replication.clone(),
                 database_path: config.rocksdb.path.clone(),
                 identity,
@@ -78,6 +79,7 @@ impl StorageOwner {
             .map(Self::Production);
         }
         let mut rocks = RocksDbConfig::new(&config.rocksdb.path);
+        rocks.cleanup = Some(config.rocksdb.cleanup);
         rocks.replication = config.rocksdb.replication.clone();
         rocks.minimum_durability = Durability::Sync;
         rocks.maximum_batch_operations = config.rocksdb.maximum_batch_operations;
@@ -850,6 +852,12 @@ pub enum EdgeGatewayGraphError {
 
 impl fmt::Display for EdgeGatewayGraphError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::Storage(error) = self {
+            return write!(
+                formatter,
+                "edge gateway storage could not be opened: {error}"
+            );
+        }
         formatter.write_str("edge gateway production composition failed")
     }
 }

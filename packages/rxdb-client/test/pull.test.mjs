@@ -149,6 +149,41 @@ test("a session the service keeps refusing is terminal and bounded, never a retr
   assert.deepEqual(counts, { pull: 4, token: 1 });
 });
 
+test("an expired read retries the same checkpoint without refreshing the login", async () => {
+  const pulls = [];
+  const fetch = async (input, init) => {
+    if (String(input).endsWith("/auth/signin")) return Response.json(session());
+    assert.ok(String(input).endsWith("/replication/pull"));
+    pulls.push(JSON.parse(init.body).checkpoint);
+    if (pulls.length === 1) {
+      return Response.json(
+        {
+          apiVersion: "v1",
+          error: {
+            code: "snapshot_too_old",
+            message: "restart the read",
+            requestId: "req_snapshot",
+            retry: { kind: "immediate" },
+          },
+        },
+        { status: 503 },
+      );
+    }
+    return Response.json({ documents: [], checkpoint: "mcp1.next" });
+  };
+  const auth = signedInAuth(fetch);
+  await auth.signInWithPassword("user@example.test", "password");
+  const pull = createMakoPullHandler(config(), auth, { fetch });
+  const checkpoint = { token: "mcp1.previous" };
+  await assert.rejects(
+    () => pull(checkpoint, 25),
+    (error) =>
+      error instanceof MakoReplicationError && error.code === "snapshot_too_old" && error.retryable,
+  );
+  assert.deepEqual((await pull(checkpoint, 25)).checkpoint, { token: "mcp1.next" });
+  assert.deepEqual(pulls, ["mcp1.previous", "mcp1.previous"]);
+});
+
 test("carries an after_delay advice through to the error so RxDB can back off", async () => {
   const counts = { pull: 0, token: 0 };
   const fetch = async (input) => {

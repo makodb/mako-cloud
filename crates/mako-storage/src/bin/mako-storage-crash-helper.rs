@@ -5,7 +5,19 @@ use mako_storage::{
     Durability, KvAdapter, ProductionRocksDb, ProductionRocksDbConfig, ProductionVolumeIdentity,
     WriteBatch,
 };
-use rocksdb::{DB, Options};
+use std::io::Write;
+
+#[path = "../rocks/native_fixture.rs"]
+mod native_fixture;
+
+// The parent kills the process without running C++ exit handlers concurrently
+// with live RocksDB workers. Losing the parent closes the pipe and fails.
+fn await_kill() -> ExitCode {
+    println!("ready-to-crash");
+    std::io::stdout().flush().unwrap();
+    let _ = std::io::stdin().read_line(&mut String::new());
+    ExitCode::FAILURE
+}
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -24,6 +36,7 @@ fn main() -> ExitCode {
             Err(_) => return ExitCode::FAILURE,
         };
     let storage = match block_on(ProductionRocksDb::open(ProductionRocksDbConfig {
+        cleanup: Some(Default::default()),
         replication: None,
         database_path: database_path.clone(),
         identity,
@@ -44,7 +57,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if mode == "ack-crash" {
-        std::process::exit(0);
+        return await_kill();
     }
     if mode != "compaction-crash" {
         return ExitCode::FAILURE;
@@ -68,14 +81,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let mut options = Options::default();
-    options.create_if_missing(false);
-    let database_path = database_path.join("data");
-    let families = match DB::list_cf(&options, &database_path) {
-        Ok(families) => families,
-        Err(_) => return ExitCode::FAILURE,
-    };
-    let database = match DB::open_cf(&options, database_path, families) {
+    let database = match native_fixture::open(&database_path.join("data")) {
         Ok(database) => Arc::new(database),
         Err(_) => return ExitCode::FAILURE,
     };
@@ -84,5 +90,5 @@ fn main() -> ExitCode {
         compactor.compact_range::<&[u8], &[u8]>(None, None);
     });
     std::thread::sleep(Duration::from_millis(1));
-    std::process::exit(0);
+    await_kill()
 }

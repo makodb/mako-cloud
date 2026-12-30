@@ -31,6 +31,7 @@ export const ERROR_CODES = {
   CONFLICT: "conflict",
   SCHEMA_MISMATCH: "schema_mismatch",
   CHECKPOINT_EXPIRED: "checkpoint_expired",
+  SNAPSHOT_TOO_OLD: "snapshot_too_old",
   RATE_LIMITED: "rate_limited",
   QUOTA_EXCEEDED: "quota_exceeded",
   UNAVAILABLE: "unavailable",

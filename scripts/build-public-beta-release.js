@@ -49,7 +49,7 @@ const identity = {
   schemaVersion: 1,
   storageCompatibility: {
     controlSqlite: [1],
-    tenantRocksDb: [2],
+    tenantRocksDb: [3],
   },
   planHash: plan.planHash,
   source,

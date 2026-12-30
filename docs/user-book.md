@@ -1039,7 +1039,9 @@ Every failure is the versioned `ApiErrorEnvelope`:
              "retry": { "kind": "never" }, "details": [ … ] } }
 ```
 
-Codes: `invalid_request`, `unauthenticated`, `operator_step_up_required`, `permission_denied`, `not_found`, `conflict`, `precondition_failed`, `schema_mismatch`, `checkpoint_expired`, `rate_limited`, `quota_exceeded`, `unavailable`, `internal`. Retry advice is `never`, `immediate`, or `after_delay` with `afterMs`. Clients must not parse arbitrary server text; log the request identifier, not credentials or document bodies. Honor the advice: retry throttling only after the returned delay, refresh an expiring session through the auth token endpoint, stop on permission, schema, or authentication errors, and treat `checkpoint_expired` and stream gaps as secure full-resync states.
+The public error codes are `invalid_request`, `unauthenticated`, `operator_step_up_required`, `permission_denied`, `not_found`, `conflict`, `precondition_failed`, `schema_mismatch`, `checkpoint_expired`, `snapshot_too_old`, `rate_limited`, `quota_exceeded`, `unavailable` and `internal`. Retry advice is `never`, `immediate` or `after_delay` with `afterMs`. Use the code and retry advice instead of parsing server text. Log the request identifier and keep credentials and document bodies private.
+
+Wait for the returned delay on throttling. Refresh an expiring sign-in session through the auth token endpoint. Stop on permission, schema or authentication errors. A `503 snapshot_too_old` means a running read exceeded its time limit. Retry the query on a fresh view, or repeat a pull with the same checkpoint. A `409 checkpoint_expired` or a stream gap calls for secure resynchronization.
 
 ### Where this is tested
 
@@ -1554,7 +1556,7 @@ Every pull, push, and live-stream failure is a `MakoReplicationError` carrying t
 | --- | --- | --- |
 | `401`, or `403` with `unauthenticated`, with or without an envelope | `unauthenticated` | no |
 | Any status whose envelope advises `never` — `403 permission_denied`, `409 schema_mismatch`, `409 checkpoint_expired`, `500 internal` | the envelope's code | no |
-| Any status whose envelope advises `immediate` or `after_delay` — `429 rate_limited`, `503 unavailable` | the envelope's code | yes |
+| Any status whose envelope advises `immediate` or `after_delay` — `429 rate_limited`, `503 unavailable`, `503 snapshot_too_old` | the envelope's code | yes |
 | `5xx` with no envelope (a proxy or gateway answered) | `unavailable` | yes, `immediate` |
 | `408` or `429` with no envelope | `internal` | yes, `after_delay` 1 s |
 | Any other `4xx` with no envelope | `internal` | no |
@@ -2384,7 +2386,7 @@ Limits are 1 MiB per document, 512 MiB per import upload, at most 4096 bounded p
 
 The public proxy permits the same 512 MiB bound only for `PUT` requests to a data job's artifact route. Other management requests, function calls, and custom-domain traffic retain their existing request limits. Uploads still require the developer session and a job-scoped artifact grant.
 
-Large exports use manifest format 2 with ordered SHA-256-verified parts, each at most 20 MiB. The worker checkpoints after each part and renews its snapshot while reading; a lost snapshot restarts the entire capture, never mixes snapshots. Use an updated CLI for multipart exports. Repeat `mako-cloud data export --job <job-id> --output ./collection.jsonl` with the same tenant flags to resume: the CLI verifies the saved prefix in the protected `.part` file, downloads the remaining parts using fresh grants, verifies the full digest, then atomically publishes the output. Keep the matching `.mako-export.json` sidecar until completion. The console provides the CLI command for multipart exports. Long-running CLI management calls renew the stored developer session before polling or requesting another grant; concurrent requests in one process share renewal. The 512 MiB import limit and per-request authorization remain unchanged.
+Large exports use manifest format 2 with ordered SHA-256-verified parts, each at most 20 MiB. The worker checkpoints after each part. Each page renews the idle lease, but the database still limits the total age of the read. If the snapshot expires, the worker discards the partial capture and starts again from the first page. Use an updated CLI for multipart exports. Repeat `mako-cloud data export --job <job-id> --output ./collection.jsonl` with the same tenant flags to resume: the CLI verifies the saved prefix in the protected `.part` file, downloads the remaining parts using fresh grants, verifies the full digest, then atomically publishes the output. Keep the matching `.mako-export.json` sidecar until completion. The console provides the CLI command for multipart exports. Long-running CLI management calls renew the stored developer session before polling or requesting another grant; concurrent requests in one process share renewal. The 512 MiB import limit and per-request authorization remain unchanged.
 
 Bulk import batches and export pages use a 30-second socket I/O budget on the control-to-data hop, while ordinary interactive calls retain their configured shorter budget. Connect and response-size bounds still apply. A timeout can occur after writes commit, so workers retain the same batch idempotency key when retrying.
 
@@ -2619,6 +2621,7 @@ Against a real stack, `examples/rational/scripts/bootstrap.mjs` creates the proj
 | Every request answers `403 permission_denied` on a new collection | No active policy — collections are default deny | Draft, validate, and activate a policy ([Document policies](#document-policies)) |
 | `409 conflict` on a document write with "idempotency key" in the message | `Idempotency-Key` differs from the body's `mutationId` | Send one value in both places |
 | `409 conflict` naming a reused request id | Two data-plane requests carried the same `X-Mako-Request-Id` | Derive a distinct id per call (`${requestId}r`, `${requestId}w`); do not retry |
+| `503 snapshot_too_old` on a query or pull | The read held its view too long | Retry the read. Keep the existing pull checkpoint and local data |
 | `409 checkpoint_expired` on pull | The checkpoint's history has been compacted away | Treat as a full resync: clear the collection, new replication identifier, pull from the beginning |
 | `409 schema_mismatch` | The client's `schemaVersion` is not the collection's active one | Run the application's migration and create replication bound to the required version |
 | The browser blocks the request with a CORS error | The page's origin is not in the environment's allowed origins, or the route is a management route | List the exact origin (`mako-cloud allowed-origins set --origin …`); management and operator routes are never answered cross-origin |
@@ -2701,5 +2704,5 @@ services. Every replica links the database engine and owns local RocksDB files.
 Followers remain alive for replication and report unavailable for application
 requests until they become the recovered leader. Client API shapes are unchanged.
 See [Embedded Raft replicas](dev-book.md#embedded-raft-replicas) for configuration,
-cutover and membership operations. SQLite control-plane replication and automatic
+adding a server and changing membership. SQLite control-plane replication and automatic
 whole-site failover are outside this feature.

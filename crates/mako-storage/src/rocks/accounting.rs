@@ -146,6 +146,10 @@ impl Accounting {
             }
         };
         check()?;
+        // Even a read-only registry scan may open a new numbered session.
+        // Validate the predecessor's marker before the first such read.
+        let fence_path = path.join(".cloud-accounting-clean");
+        let trusted = stopping.is_none() && CleanFence::matches(&db, &fence_path);
         let range = TenantKeyspace::system_domain_range(REGISTRY).map_err(|_| invalid())?;
         let mut options = ReadOptions::default();
         options.set_iterate_lower_bound(range.start_inclusive.clone());
@@ -177,14 +181,7 @@ impl Accounting {
             .map_err(|e| map_rocks_error("accounting_open", e, None))?;
         drop(iterator);
         let active = !ranges.is_empty();
-        let fence_path = path.join(".cloud-accounting-clean");
         if active {
-            let fence = std::fs::read(&fence_path).ok();
-            let trusted = fence
-                .as_deref()
-                .and_then(|v| <[u8; 8]>::try_from(v).ok())
-                .map(u64::from_be_bytes)
-                == Some(sequence(&db)?);
             if fence_path.exists() {
                 std::fs::remove_file(&fence_path).map_err(|_| invalid())?;
                 std::fs::File::open(path)
@@ -331,9 +328,80 @@ impl Accounting {
     }
 }
 
-// Engine commits and counter updates are durable before acknowledgement. Keep
-// the clean fence outside RocksDB so writing it does not itself advance the
-// native sequence. A crash, a foreign writer or a replay invalidates the fence.
+// Closing the last engine handle appends a session close *after* Drop.
+// Bind a local clean marker to this group's exact log position. Trust a
+// single later position only when it ended the still-live session recorded
+// there. No position is available for a foreign write. Any extra work (even
+// background history maintenance) conservatively rebuilds derived totals.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CleanFence {
+    group: u64,
+    applied: u64,
+    sequence: u64,
+    probe: mako_rocksdb::TransactionId,
+}
+
+impl CleanFence {
+    fn capture(db: &OptimisticTransactionDB) -> Option<Self> {
+        // A final read identifies the session. It is explicitly rolled
+        // back here, so there is no uncertain application commit to infer.
+        let read = db.transaction();
+        read.get(system_key(FENCE, b"clean")).ok()?;
+        let probe = read.transaction_id()?;
+        // Capture the position while the transaction still pins its session.
+        let status = db.replica_status().ok()?;
+        let sequence = sequence(db).ok()?;
+        read.rollback().ok()?;
+        if !status.serving || status.applied_index != status.committed_index {
+            return None;
+        }
+        Some(Self {
+            group: status.group_id?,
+            applied: status.applied_index,
+            sequence,
+            probe,
+        })
+    }
+
+    fn matches(db: &OptimisticTransactionDB, path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(metadata) = path.symlink_metadata() else {
+            return false;
+        };
+        if !metadata.is_file()
+            || metadata.len() > 4096
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return false;
+        }
+        let Some(saved) = std::fs::read(path)
+            .ok()
+            .and_then(|v| serde_json::from_slice::<Self>(&v).ok())
+        else {
+            return false;
+        };
+        let (Ok(status), Ok(sequence)) = (db.replica_status(), sequence(db)) else {
+            return false;
+        };
+        if !status.serving
+            || status.group_id != Some(saved.group)
+            || status.applied_index != status.committed_index
+            || !db.pending_transactions().is_empty()
+        {
+            return false;
+        }
+        if status.applied_index == saved.applied {
+            return sequence == saved.sequence;
+        }
+        saved.applied.checked_add(1) == Some(status.applied_index)
+            && sequence > saved.sequence
+            && db
+                .resolve(saved.probe)
+                .is_err_and(|error| error.kind() == RocksErrorKind::SessionExpired)
+    }
+}
+
 fn sequence(db: &OptimisticTransactionDB) -> StorageResult<u64> {
     db.property_int_value("mako.native-sequence-number")
         .map_err(|e| map_rocks_error("accounting_sequence", e, None))?
@@ -344,11 +412,21 @@ impl Drop for Accounting {
         if !self.active.load(Ordering::Acquire) || !self.db.pending_transactions().is_empty() {
             return;
         }
+        if thread::panicking() {
+            return;
+        }
+        let Some(fence) = CleanFence::capture(&self.db) else {
+            return;
+        };
         let result = (|| -> std::io::Result<()> {
-            use std::io::Write;
-            let seq = sequence(&self.db).map_err(std::io::Error::other)?;
-            let mut file = std::fs::File::create(&self.fence_path)?;
-            file.write_all(&seq.to_be_bytes())?;
+            use std::os::unix::fs::OpenOptionsExt;
+            // Contains a private session token, never include it in diagnostics.
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&self.fence_path)?;
+            serde_json::to_writer(&file, &fence)?;
             file.sync_all()?;
             std::fs::File::open(self.fence_path.parent().unwrap())?.sync_all()
         })();
@@ -591,6 +669,36 @@ mod tests {
     }
 
     #[test]
+    fn clean_fence_is_private_and_never_transfers_between_databases() {
+        use std::os::unix::fs::PermissionsExt;
+        let range = tenant(b"one");
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+        let marker = |dir: &TempDir| dir.path().join(".cloud-accounting-clean");
+        for dir in [&first, &second] {
+            let adapter = open(dir.path());
+            put(&adapter, &range, b"row", b"preserved");
+            finish(&adapter, &range);
+            drop(adapter);
+            assert_eq!(
+                marker(dir).metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let bytes = std::fs::read(marker(&first)).unwrap();
+        for invalid in [bytes, vec![0; 8], vec![0; 4097]] {
+            std::fs::write(marker(&second), invalid).unwrap();
+            let adapter = open(second.path());
+            assert!(!adapter.accounting.ranges.read().unwrap()[&range.start_inclusive].ready);
+            assert_eq!(finish(&adapter, &range), exact(&adapter, &range));
+            assert_eq!(
+                block_on(adapter.get(&key(&range, b"row"))).unwrap(),
+                Some(b"preserved".to_vec())
+            );
+        }
+    }
+
+    #[test]
     fn missing_clean_fence_rebuilds_without_modifying_tenant_data() {
         let dir = TempDir::new().unwrap();
         let range = tenant(b"one");
@@ -614,7 +722,11 @@ mod tests {
     #[test]
     fn reconciliation_is_bounded_throttled_and_steady_samples_do_not_advance() {
         let dir = TempDir::new().unwrap();
-        let adapter = open(dir.path());
+        // Isolate accounting writes. A history cutoff also writes native
+        // metadata and would contaminate the exact sequence comparison.
+        let mut config = RocksDbConfig::new(dir.path());
+        config.cleanup.as_mut().unwrap().history_window_seconds = None;
+        let adapter = RocksDbAdapter::open(config).unwrap();
         let range = tenant(b"one");
         for i in 0..4 {
             put(&adapter, &range, &[i], &vec![0; 1024 * 1024]);

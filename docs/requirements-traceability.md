@@ -232,6 +232,8 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 | DE-19 | Writes occur during index build | `crates/mako-documents/src/index_build.rs::change_log_catch_up_precedes_atomic_activation` | Automated |
 | DE-20 | Process restarts after acknowledgement | `crates/mako-documents/tests/document_invariants.rs::concurrent_revision_change_and_acknowledgement_invariants_survive_restart` | Automated |
 | DE-21 | Concurrent write occurs during a page read | `crates/mako-documents/src/read.rs::multi_key_reads_remain_on_one_snapshot_during_concurrent_writes` | Automated |
+| DE-22 | A read outlives its snapshot | `crates/mako-storage/src/rocks.rs::expired_snapshot_refuses_get_and_scan_and_a_fresh_view_succeeds`, `services/mako-data-plane/src/replication_http.rs::expired_pull_snapshot_is_distinct_from_an_expired_checkpoint`, `services/mako-data-plane/src/document_http.rs::expired_document_views_advise_a_fresh_read_without_storage_details`, `services/mako-data-plane/src/internal_http.rs::engine_snapshot_expiry_restarts_an_export_before_its_idle_lease_ends`, `crates/mako-control-plane/src/data_job.rs::snapshot_loss_discards_all_old_parts_and_upload_intents`, `packages/rxdb-client/test/pull.test.mjs` | Automated |
+| DE-23 | The engine session has expired | `crates/mako-storage/src/rocks.rs::expired_sessions_and_snapshots_are_distinct_retryable_failures`, `crates/mako-storage/src/rocks.rs::uncertain_commit_resolution_never_reexecutes_the_body` | Automated |
 
 ## Sync / RxDB replication
 
@@ -444,8 +446,36 @@ Run `npm run validate:traceability` whenever a scenario or row changes. The vali
 
 | ID | Scenario | Primary automated evidence | Status |
 | --- | --- | --- | --- |
-| BR-01 | Replica configuration is validated | `crates/mako-config/src/replication.rs::replica_configuration_checks_identity_membership_and_endpoint_collisions` | Automated |
+| BR-01 | Replica configuration is validated | `crates/mako-config/src/replication.rs::replica_configuration_checks_identity_membership_and_endpoint_collisions`, `crates/mako-config/src/lib.rs::invalid_replica_endpoints_are_addressed_in_both_config_files`, `crates/mako-storage/tests/ops_cli.rs::adding_a_peer_requires_a_pair_of_distinct_ipv4_endpoints` | Automated |
 | BR-02 | Follower HTTP requests are fenced | `crates/mako-service-runtime/src/lib.rs::follower_stays_live_but_does_not_dispatch_requests` | Automated |
 | BR-03 | Data-plane graph starts before quorum | `services/mako-data-plane/src/graph.rs::replicated_graph_opens_before_quorum_and_keeps_admission_closed` | Automated |
-| BR-04 | Seeded application replicas fail over and replace a voter | `crates/mako-storage/tests/embedded_replication.rs::seeded_cloud_replicas_recover_application_state_and_replace_a_voter` | Automated |
+| BR-04 | Application replicas grow in place and replace a voter | `crates/mako-storage/tests/embedded_replication.rs::cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter` | Automated |
 | BR-05 | Recovery worker exits unexpectedly | `crates/mako-storage/src/rocks/replication.rs::unwinding_recovery_revokes_admission` | Automated |
+
+## Storage / production RocksDB
+
+| ID | Scenario | Primary automated evidence | Status |
+| --- | --- | --- | --- |
+| PR-01 | Production service starts with local storage | `services/mako-data-plane/src/graph.rs::production_opens_only_its_provisioned_owned_volume`, `crates/mako-storage/tests/production_startup.rs::provisioned_volume_opens_sync_and_becomes_active` | Automated |
+| PR-02 | Production control plane starts | `crates/mako-config/src/lib.rs::production_control_plane_requires_sqlite_and_rejects_legacy_rocksdb`, `services/mako-control-plane/src/graph.rs::production_opens_only_the_control_plane_owned_volume` | Automated |
+| PR-03 | Distributed backend configuration is supplied | `crates/mako-config/src/lib.rs::storage_backend_endpoint_and_credential_fields_are_not_configuration`, `crates/mako-config/src/lib.rs::unsupported_backend_environment_selectors_cannot_change_rocksdb` | Automated |
+| PR-04 | A second process opens an owned database | `crates/mako-storage/tests/production_startup.rs::lock_contention_and_corrupt_database_fail_closed` | Automated |
+| PR-05 | Acknowledged write survives restart | `crates/mako-documents/tests/document_invariants.rs::concurrent_revision_change_and_acknowledgement_invariants_survive_restart`, `crates/mako-storage/tests/production_startup.rs::same_volume_restart_recovers_sequencers_before_readiness` | Automated |
+| PR-06 | Production requests weaker durability | `crates/mako-config/src/lib.rs::production_rejects_unsafe_storage_limits_and_durability_fields`, `crates/mako-storage/tests/production_startup.rs::provisioned_volume_opens_sync_and_becomes_active` | Automated |
+| PR-07 | Persistent volume is unavailable | `crates/mako-storage/tests/production_startup.rs::missing_unprovisioned_wrong_owner_and_wrong_format_fail_closed`, `crates/mako-storage/tests/production_startup.rs::read_only_provisioned_path_does_not_create_a_database` | Automated |
+| PR-08 | Required storage semantic fails | `crates/mako-storage/src/readiness.rs::memory_adapter_cannot_make_the_data_plane_ready`, `crates/mako-storage/tests/adapter_conformance.rs::production_rocksdb_configuration_passes_every_conformance_check` | Automated |
+| PR-09 | Service is restarted normally | `crates/mako-storage/tests/production_startup.rs::same_volume_restart_recovers_sequencers_before_readiness`, `crates/mako-storage/src/rocks.rs::offline_recovery_preserves_checkpoint_settings_and_retained_versions`, `crates/mako-storage/src/rocks/accounting.rs::clean_fence_is_private_and_never_transfers_between_databases` | Automated |
+| PR-10 | Replacement starts without the prior volume | `crates/mako-storage/tests/production_startup.rs::provisioned_volume_cannot_recreate_missing_or_empty_data`, `crates/mako-storage/tests/production_startup.rs::one_of_three_replicas_cannot_recreate_missing_or_empty_data`, `crates/mako-storage/tests/embedded_replication.rs::cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter`, `scripts/test/release-storage-formats.test.js` | Automated |
+| PR-11 | Earlier storage format is present | `crates/mako-storage/tests/production_startup.rs::earlier_volumes_are_rejected_before_open_or_marker_changes`, `crates/mako-storage/tests/native_migration.rs`, `scripts/test/release-storage-formats.test.js` | Automated |
+| PR-12 | Process crashes with an intact volume | `crates/mako-storage/tests/production_crash.rs::acknowledged_sync_write_survives_process_exit_without_destructors`, `crates/mako-storage/tests/production_startup.rs::same_volume_restart_recovers_sequencers_before_readiness` | Automated |
+| PR-13 | Storage node is permanently lost | `crates/mako-storage/tests/production_startup.rs::active_volume_requires_data_and_recovery_directories_on_the_same_volume`, `crates/mako-storage/tests/production_startup.rs::missing_unprovisioned_wrong_owner_and_wrong_format_fail_closed`, `crates/mako-storage/tests/native_migration.rs::local_open_rejects_a_journal_from_another_database_before_replay` | Automated |
+| PR-14 | Disk approaches the configured safety threshold | `crates/mako-storage/tests/production_startup.rs::configured_disk_exhaustion_fails_before_database_open`, `scripts/validate-observability-assets.js` | Automated |
+| PR-15 | RocksDB reports possible corruption | `services/mako-data-plane/src/graph.rs::a_storage_corruption_signal_names_the_runbook_in_the_readiness_detail` | Automated |
+| PR-16 | Production release candidate is evaluated | `scripts/validate-production-release.js` | Automated |
+| PR-17 | A read meets a damaged block | `crates/mako-storage/src/rocks.rs::a_read_that_meets_a_damaged_block_stops_mutations_and_readiness` | Automated |
+| PR-18 | Reads continue after the signal | `crates/mako-storage/src/rocks.rs::a_corruption_signal_refuses_every_mutation_and_keeps_reads` | Automated |
+| PR-19 | The state lasts until restart | `crates/mako-storage/src/rocks.rs::a_corruption_signal_fails_health_and_readiness_until_restart` | Automated |
+| PR-20 | An I/O error alone | `crates/mako-storage/src/rocks.rs::an_io_signal_alone_neither_fails_readiness_nor_refuses_writes` | Automated |
+| PR-21 | Existing settings omit cleanup limits | `crates/mako-config/src/lib.rs::cleanup_defaults_and_overrides_are_reported_by_mako_services` | Automated |
+| PR-22 | Invalid cleanup limit is supplied | `crates/mako-config/src/lib.rs::invalid_cleanup_values_identify_the_field_without_echoing_input` | Automated |
+| PR-23 | Documents are overwritten with a short history window | `services/mako-data-plane/src/graph/storage_growth.rs::overwrites_bound_rows_and_log_on_one_server`, `services/mako-data-plane/src/graph/storage_growth.rs::overwrites_bound_rows_and_log_on_three_servers` | Automated |

@@ -144,6 +144,7 @@ fn production_rocksdb_configuration_passes_every_conformance_check() {
     provision_production_volume(&path, identity.clone()).expect("provision");
     let factory = ProductionRocksFactory {
         config: ProductionRocksDbConfig {
+            cleanup: Some(Default::default()),
             replication: None,
             database_path: path,
             identity,

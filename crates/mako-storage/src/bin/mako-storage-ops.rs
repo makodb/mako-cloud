@@ -8,10 +8,10 @@ use std::{
 
 use futures::executor::block_on;
 use mako_storage::{
-    DATABASE_FORMAT_VERSION, Durability, KvAdapter, ProductionRocksDb, ProductionRocksDbConfig,
-    ProductionVolumeIdentity, SequencerKeyKind, TenantKeyspace, VolumeState, WriteBatch,
-    activate_fenced_volume, fence_production_volume, provision_production_volume,
-    read_volume_marker,
+    DATABASE_FORMAT_VERSION, Durability, KvAdapter, MARKER_VERSION, ProductionRocksDb,
+    ProductionRocksDbConfig, ProductionVolumeIdentity, SequencerKeyKind, TenantKeyspace,
+    VolumeState, WriteBatch, activate_fenced_volume, fence_production_volume,
+    provision_production_volume, read_volume_marker,
 };
 
 const QUALIFICATION_COMMIT_VALUE: &[u8] = b"mako-public-beta-qualification-v1";
@@ -30,14 +30,13 @@ fn run() -> Result<(), String> {
     let (command, arguments) = parse_arguments()?;
     match command.as_str() {
         "replica" => replica(&arguments),
-        "seed-replica" => seed_replica(&arguments),
         "provision" => provision(&arguments),
         "qualify-recovery" => qualify_recovery(&arguments),
         "fence" => transition(&arguments, "FENCE", VolumeState::Fenced),
         "activate" => activate(&arguments),
-        "migrate-native" => migrate_native(&arguments),
+        "migrate-native" => Err("unsupported legacy volume format, migration is retired and the volume was left untouched".into()),
         _ => Err(
-            "expected provision, qualify-recovery, fence, activate, migrate-native, seed-replica, or replica; RocksDB backup/restore is retired"
+            "expected provision, qualify-recovery, fence, activate, or replica; RocksDB backup/restore is retired"
                 .into(),
         ),
     }
@@ -46,7 +45,7 @@ fn run() -> Result<(), String> {
 fn replica(arguments: &BTreeMap<String, String>) -> Result<(), String> {
     let socket = absolute_path(arguments, "socket")?;
     let action = required(arguments, "action")?;
-    let request = if action == "status" {
+    let mut request = if action == "status" {
         serde_json::json!({"action": action})
     } else {
         require_confirmation(arguments, "CHANGE_MEMBERSHIP")?;
@@ -58,6 +57,27 @@ fn replica(arguments: &BTreeMap<String, String>) -> Result<(), String> {
         serde_json::json!({"action": action, "replica_id": number("replica-id")?,
             "term": number("term")?, "membership_index": number("membership-index")?})
     };
+    if arguments.contains_key("raft-address") || arguments.contains_key("transaction-address") {
+        if action != "add_learner" {
+            return Err("only add_learner accepts replica addresses".into());
+        }
+        for (flag, field) in [
+            ("raft-address", "raft_address"),
+            ("transaction-address", "transaction_address"),
+        ] {
+            let address = required(arguments, flag)?
+                .parse::<std::net::SocketAddrV4>()
+                .ok()
+                .filter(|a| a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast())
+                .ok_or_else(|| {
+                    format!("--{flag} requires a unicast IPv4 address and a nonzero port")
+                })?;
+            request[field] = serde_json::json!(address);
+        }
+        if request["raft_address"] == request["transaction_address"] {
+            return Err("--raft-address and --transaction-address must be distinct".into());
+        }
+    }
     let reply = mako_storage::replica_admin_request(&socket, &request)?;
     println!("{reply}");
     if reply["ok"] == true {
@@ -65,44 +85,6 @@ fn replica(arguments: &BTreeMap<String, String>) -> Result<(), String> {
     } else {
         Err("replica operation did not confirm success; inspect status".into())
     }
-}
-
-fn seed_replica(arguments: &BTreeMap<String, String>) -> Result<(), String> {
-    let source = absolute_path(arguments, "database-path")?;
-    let destination = absolute_path(arguments, "destination-path")?;
-    if flag(arguments, "dry-run") {
-        let marker = mako_storage::read_volume_marker(&source).map_err(safe_storage_error)?;
-        if marker.identity != identity(arguments)?
-            || marker.state != VolumeState::Fenced
-            || destination.exists()
-        {
-            return Err("seed requires matching fenced source and new destination".into());
-        }
-        println!("dry-run: seed native rows from stopped local volume into new replica volume");
-        return Ok(());
-    }
-    require_confirmation(arguments, "SEED_REPLICA")?;
-    let receipt = mako_storage::seed_replica_volume(&source, &destination, &identity(arguments)?)?;
-    println!(
-        "{}",
-        serde_json::to_string(&receipt).map_err(|_| "seed receipt encoding failed")?
-    );
-    Ok(())
-}
-
-fn migrate_native(arguments: &BTreeMap<String, String>) -> Result<(), String> {
-    let path = absolute_path(arguments, "database-path")?;
-    let identity = identity(arguments)?;
-    if flag(arguments, "dry-run") {
-        return mako_storage::inspect_native_migration(&path, &identity);
-    }
-    require_confirmation(arguments, "MIGRATE_NATIVE")?;
-    let receipt = mako_storage::migrate_native_volume(&path, &identity)?;
-    println!(
-        "{}",
-        serde_json::to_string(&receipt).map_err(|_| "receipt encoding failed")?
-    );
-    Ok(())
 }
 
 fn qualify_recovery(arguments: &BTreeMap<String, String>) -> Result<(), String> {
@@ -225,7 +207,9 @@ fn provision(arguments: &BTreeMap<String, String>) -> Result<(), String> {
     require_confirmation(arguments, "PROVISION")?;
     if flag(arguments, "accept-matching-marker") && path.join("mako-volume.json").exists() {
         let marker = read_volume_marker(&path).map_err(safe_storage_error)?;
-        if marker.identity != identity || marker.database_format_version != DATABASE_FORMAT_VERSION
+        if marker.identity != identity
+            || marker.marker_version != MARKER_VERSION
+            || marker.database_format_version != DATABASE_FORMAT_VERSION
         {
             return Err("existing marker belongs to another owner or format".into());
         }
@@ -303,6 +287,7 @@ fn production_config(
     identity: ProductionVolumeIdentity,
 ) -> ProductionRocksDbConfig {
     ProductionRocksDbConfig {
+        cleanup: None,
         replication: None,
         database_path,
         identity,

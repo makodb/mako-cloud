@@ -20,6 +20,7 @@ fn identity(service: &str) -> ProductionVolumeIdentity {
 
 fn config(path: impl Into<PathBuf>, identity: ProductionVolumeIdentity) -> ProductionRocksDbConfig {
     ProductionRocksDbConfig {
+        cleanup: Some(Default::default()),
         replication: None,
         database_path: path.into(),
         identity,
@@ -45,7 +46,7 @@ fn provisioned_volume_opens_sync_and_becomes_active() {
         let (_directory, path) = empty_volume();
         let owner = identity("mako-data-plane");
         let marker = provision_production_volume(&path, owner.clone()).expect("provision");
-        assert_eq!(marker.state, VolumeState::Provisioned);
+        assert_eq!(marker.state, VolumeState::Fresh);
 
         let storage = ProductionRocksDb::open(config(&path, owner))
             .await
@@ -352,9 +353,97 @@ fn engine_directories_cannot_escape_the_owned_volume() {
             .unwrap_err();
         assert_eq!(error.kind, StorageErrorKind::InvalidRequest);
         assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
-        assert_eq!(
-            read_volume_marker(&path).unwrap().state,
-            VolumeState::Provisioned
-        );
+        assert_eq!(read_volume_marker(&path).unwrap().state, VolumeState::Fresh);
     });
+}
+
+#[test]
+fn provisioned_volume_cannot_recreate_missing_or_empty_data() {
+    missing_provisioned_image(None);
+}
+
+#[test]
+fn one_of_three_replicas_cannot_recreate_missing_or_empty_data() {
+    let replication = mako_config::ReplicationSettings {
+        group_id: 97,
+        replica_id: 2,
+        initial_voters: vec![1, 2, 3],
+        peers: (1..=3)
+            .map(|id| mako_config::ReplicaPeerSettings {
+                id,
+                raft_address: format!("127.0.0.1:{}", 18500 + id).parse().unwrap(),
+                transaction_address: format!("127.0.0.1:{}", 18600 + id).parse().unwrap(),
+            })
+            .collect(),
+        admin_socket: None,
+    };
+    replication.validate().unwrap();
+    missing_provisioned_image(Some(replication));
+}
+
+fn missing_provisioned_image(replication: Option<mako_config::ReplicationSettings>) {
+    let (_directory, path) = empty_volume();
+    let owner = identity("mako-data-plane");
+    let mut marker = provision_production_volume(&path, owner.clone()).unwrap();
+    let mut settings = config(&path, owner);
+    settings.replication = replication;
+    for state in [VolumeState::Provisioned, VolumeState::Active] {
+        marker.state = state;
+        let bytes = serde_json::to_vec_pretty(&marker).unwrap();
+        fs::write(path.join(MARKER_FILE_NAME), &bytes).unwrap();
+        for empty in [false, true] {
+            let data = path.join("data");
+            if empty {
+                fs::create_dir(&data).unwrap();
+            }
+            let error = block_on(ProductionRocksDb::open(settings.clone())).unwrap_err();
+            assert_eq!(error.operation, "production_open");
+            assert_eq!(error.kind, StorageErrorKind::Unavailable);
+            assert!(error.message.contains("missing its RocksDB image"));
+            assert!(!error.retryable);
+            assert_eq!(fs::read(path.join(MARKER_FILE_NAME)).unwrap(), bytes);
+            assert!(!path.join("data.mako").exists());
+            assert_eq!(data.exists(), empty);
+            if empty {
+                assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+                fs::remove_dir(&data).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn earlier_volumes_are_rejected_before_open_or_marker_changes() {
+    for format in [1, 2] {
+        let (_directory, path) = empty_volume();
+        let owner = identity("mako-data-plane");
+        let mut marker = provision_production_volume(&path, owner.clone()).unwrap();
+        marker.database_format_version = format;
+        marker.state = VolumeState::Provisioned;
+        let bytes = serde_json::to_vec_pretty(&marker).unwrap();
+        fs::write(path.join(MARKER_FILE_NAME), &bytes).unwrap();
+        fs::create_dir(path.join("data")).unwrap();
+        fs::write(path.join("data/CURRENT"), b"old image").unwrap();
+        fs::create_dir_all(path.join("data.mako/node/log")).unwrap();
+        fs::write(path.join("data.mako/node/log/FORMAT"), b"old log").unwrap();
+        let error = block_on(ProductionRocksDb::open(config(&path, owner.clone()))).unwrap_err();
+        assert_eq!(error.kind, StorageErrorKind::Unsupported);
+        assert!(error.message.contains(&format!("database format {format}")));
+        assert!(!error.retryable);
+        assert_eq!(
+            mako_storage::fence_production_volume(&path, &owner)
+                .unwrap_err()
+                .kind,
+            StorageErrorKind::Unsupported
+        );
+        assert_eq!(fs::read(path.join(MARKER_FILE_NAME)).unwrap(), bytes);
+        assert_eq!(fs::read(path.join("data/CURRENT")).unwrap(), b"old image");
+        assert_eq!(
+            fs::read(path.join("data.mako/node/log/FORMAT")).unwrap(),
+            b"old log"
+        );
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(path.join("data")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(path.join("data.mako")).unwrap().count(), 1);
+    }
 }

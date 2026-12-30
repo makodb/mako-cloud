@@ -1,4 +1,6 @@
 mod accounting;
+#[cfg(test)]
+mod native_fixture;
 mod replica_admin;
 mod replication;
 pub use replica_admin::replica_admin_request;
@@ -43,6 +45,9 @@ pub const ROCKSDB_CORRUPTION_DIAGNOSTIC: &str = "storage_corruption_detected:mut
 /// Local RocksDB settings. A configured minimum upgrades weaker call-site requests.
 #[derive(Clone, Debug)]
 pub struct RocksDbConfig {
+    /// Services supply their effective settings. Offline recovery passes None
+    /// to retain history and leave the saved checkpoint threshold alone.
+    pub cleanup: Option<mako_config::CleanupSettings>,
     pub replication: Option<mako_config::ReplicationSettings>,
     pub path: PathBuf,
     pub create_if_missing: bool,
@@ -57,6 +62,7 @@ impl RocksDbConfig {
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
+            cleanup: Some(Default::default()),
             replication: None,
             path: path.into(),
             create_if_missing: true,
@@ -132,6 +138,10 @@ impl RocksErrorCounters {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RocksDbHealthSignals {
+    /// Physical versions in the row family, including retained history.
+    pub estimated_row_versions: u64,
+    pub live_row_sst_bytes: u64,
+    pub row_memtable_bytes: u64,
     pub write_stopped: bool,
     pub delayed_write_rate: u64,
     pub pending_compaction_bytes: u64,
@@ -158,6 +168,19 @@ impl RocksDbAdapter {
         let mut options = Options::default();
         options.create_if_missing(config.create_if_missing);
         options.set_max_transactions(64);
+        if let Some(cleanup) = config.cleanup {
+            options.set_history_window(cleanup.history_window_seconds.map_or(
+                mako_rocksdb::HistoryWindow::KeepAll,
+                mako_rocksdb::HistoryWindow::Seconds,
+            ));
+            options.set_max_snapshot_age_seconds(cleanup.max_snapshot_age_seconds.get());
+            options
+                .set_checkpoint_bytes(cleanup.checkpoint_bytes.get())
+                .map_err(|error| map_rocks_error("rocksdb_config", error, None))?;
+        } else {
+            // An offline tool does not know the customer's retention window.
+            options.set_history_window(mako_rocksdb::HistoryWindow::KeepAll);
+        }
         if let Some(replication) = &config.replication {
             replication
                 .validate()
@@ -180,10 +203,23 @@ impl RocksDbAdapter {
                 .map_err(|e| map_rocks_error("replication_config", e, None))?;
         }
 
-        let db = OptimisticTransactionDB::open(&options, &config.path)
-            .map_err(|error| map_rocks_error("rocksdb_open", error, None))?;
+        let db = OptimisticTransactionDB::open(&options, &config.path).map_err(map_open_error)?;
 
         let replicated = config.replication.is_some();
+        if !replicated {
+            // A plain engine open can resume a group that grew in place.
+            // Never give it a direct Cloud adapter without term recovery.
+            let status = db
+                .replica_status()
+                .map_err(|e| map_rocks_error("replica_status", e, None))?;
+            if status.voters.len() != 1 || !status.learners.is_empty() || !status.removed.is_empty()
+            {
+                return Err(StorageError::invalid(
+                    "replication_config",
+                    "existing replica requires its replication settings, supply MAKO_RAFT_CONFIG_FILE",
+                ));
+            }
+        }
         let replica_state = replicated.then(|| Arc::new(replication::State::default()));
         let db = match &replica_state {
             Some(state) => state.view(&db, None),
@@ -222,6 +258,9 @@ impl RocksDbAdapter {
 
     pub fn health_signals(&self) -> StorageResult<RocksDbHealthSignals> {
         Ok(RocksDbHealthSignals {
+            estimated_row_versions: self.property("rocksdb.estimate-num-keys")?,
+            live_row_sst_bytes: self.property("rocksdb.live-sst-files-size")?,
+            row_memtable_bytes: self.property("rocksdb.cur-size-all-mem-tables")?,
             write_stopped: self.property("rocksdb.is-write-stopped")? != 0,
             delayed_write_rate: self.property("rocksdb.actual-delayed-write-rate")?,
             pending_compaction_bytes: self.property("rocksdb.estimate-pending-compaction-bytes")?,
@@ -331,17 +370,28 @@ impl RocksDbAdapter {
             StorageErrorKind::UnknownCommit,
             "pending_transaction",
             false,
-            format!("resolve pending Mako transactions before accepting writes: {pending:?}"),
+            format!(
+                "resolve pending Mako transactions before accepting writes: {}",
+                pending
+                    .into_iter()
+                    .map(transaction_label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         ))
     }
 
     fn finish_commit(&self, result: Result<(), RocksError>) -> StorageResult<()> {
         match result {
             Err(error) if error.kind() == RocksErrorKind::UnknownCommit => {
-                if let Some(id) = error.transaction_id() {
+                let id = error.transaction_id();
+                // Latch any corruption signal even if resolution succeeds.
+                let uncertain = self.map_error("transaction_commit", error);
+                if let Some(id) = id {
                     match self.db.resolve(id) {
                         Ok(Outcome::Commit) => return Ok(()),
                         Ok(Outcome::Abort) => {
+                            self.refuse_mutation_after_corruption("transaction_commit")?;
                             return Err(StorageError::new(
                                 StorageErrorKind::Conflict,
                                 "transaction_commit",
@@ -349,10 +399,14 @@ impl RocksDbAdapter {
                                 "transaction resolved as aborted",
                             ));
                         }
-                        Err(_) => {}
+                        // Expired and already acknowledged numbers do not tell
+                        // us whether a lost commit reply meant success or abort.
+                        Err(error) => {
+                            let _ = self.map_error("transaction_resolve", error);
+                        }
                     }
                 }
-                Err(self.map_error("transaction_commit", error))
+                Err(uncertain)
             }
             result => result.map_err(|error| self.map_error("transaction_commit", error)),
         }
@@ -628,7 +682,13 @@ impl KvAdapter for RocksDbAdapter {
         iterator.status().map_err(|error| {
             // The caller only learns that the size is unknown, but a
             // corruption or I/O signal met on the way is still recorded.
-            let _signal = self.map_error("stored_bytes", error);
+            let signal = self.map_error("stored_bytes", error);
+            if matches!(
+                signal.kind,
+                StorageErrorKind::SnapshotTooOld | StorageErrorKind::SessionExpired
+            ) {
+                return signal;
+            }
             StorageError::new(
                 StorageErrorKind::Unavailable,
                 "stored_bytes",
@@ -652,7 +712,13 @@ impl KvAdapter for RocksDbAdapter {
             iterator.next();
         }
         iterator.status().map_err(|error| {
-            let _signal = self.map_error("count_keys", error);
+            let signal = self.map_error("count_keys", error);
+            if matches!(
+                signal.kind,
+                StorageErrorKind::SnapshotTooOld | StorageErrorKind::SessionExpired
+            ) {
+                return signal;
+            }
             StorageError::new(
                 StorageErrorKind::Unavailable,
                 "count_keys",
@@ -957,17 +1023,85 @@ fn snapshot_worker_error(operation: &'static str) -> StorageError {
     )
 }
 
+// Keep the session token in the engine ID used for resolution, never in logs.
+fn transaction_label(id: mako_rocksdb::TransactionId) -> String {
+    format!(
+        "session={} number={} coordinator={} worker={}",
+        id.incarnation, id.attempt, id.coordinator, id.worker
+    )
+}
+
+// The facade reports incompatible images and journal ownership failures
+// under Corruption. Preserve the distinction without returning vendor text.
+fn map_open_error(error: RocksError) -> StorageError {
+    if error.kind() == RocksErrorKind::Corruption {
+        let detail = error.to_string();
+        if detail.contains("does not match existing comparator")
+            || detail.contains("unsupported RocksDB image")
+            || detail.contains("unsupported data format")
+            || detail.contains("unsupported storage format")
+        {
+            return StorageError::unsupported(
+                "rocksdb_open",
+                "unsupported database format, preserve the old files and provision a new volume",
+            );
+        }
+        if detail.contains("journal database ID mismatch")
+            || detail.contains("journal history mismatch")
+            || detail.contains("journal checkpoint history mismatch")
+        {
+            return StorageError::new(
+                StorageErrorKind::Corruption,
+                "rocksdb_open",
+                false,
+                "journal identity or history does not match the database, keep the original data and journal together",
+            );
+        }
+    }
+    map_rocks_error("rocksdb_open", error, None)
+}
+
 fn map_rocks_error(
     operation: &'static str,
     error: RocksError,
     counters: Option<&RocksErrorCounters>,
 ) -> StorageError {
-    let (kind, retryable, message) = classify_rocks_error(error.kind());
+    // The journal wraps a failed application as Unknown even when the
+    // failure is a native checksum error. Recognize that specific envelope
+    // on reads without exposing the file name, token or vendor diagnostic.
+    // A lost commit reply still requires resolution and must never replay.
+    let corruption = error.kind() == RocksErrorKind::UnknownCommit
+        && error.to_string().starts_with(
+            r#"UnknownCommit: Unknown: journal completion: StorageFailed("Corruption("#,
+        );
+    let source = if corruption
+        && matches!(
+            operation,
+            "accounting_open"
+                | "accounting_reconcile"
+                | "accounting_total"
+                | "get"
+                | "scan"
+                | "snapshot_get"
+                | "count_keys"
+                | "stored_bytes"
+        ) {
+        RocksErrorKind::Corruption
+    } else {
+        error.kind()
+    };
+    let (kind, retryable, message) = classify_rocks_error(source);
     if let Some(counters) = counters {
-        counters.record(kind);
+        counters.record(if corruption {
+            StorageErrorKind::Corruption
+        } else {
+            kind
+        });
     }
-    let message = if kind == StorageErrorKind::UnknownCommit {
-        format!("{message}; transaction={:?}", error.transaction_id())
+    let message = if kind == StorageErrorKind::UnknownCommit
+        && let Some(id) = error.transaction_id()
+    {
+        format!("{message}; {}", transaction_label(id))
     } else {
         message.to_owned()
     };
@@ -999,6 +1133,26 @@ fn classify_rocks_error(kind: RocksErrorKind) -> (StorageErrorKind, bool, &'stat
             StorageErrorKind::Io,
             false,
             "Mako storage result is incomplete",
+        ),
+        RocksErrorKind::SnapshotTooOld => (
+            StorageErrorKind::SnapshotTooOld,
+            true,
+            "snapshot too old: restart the query with a fresh snapshot",
+        ),
+        RocksErrorKind::SessionExpired => (
+            StorageErrorKind::SessionExpired,
+            true,
+            "storage session expired: retry with a fresh session, never replay an unresolved commit",
+        ),
+        RocksErrorKind::SessionBusy => (
+            StorageErrorKind::Unavailable,
+            true,
+            "storage session is busy: retry after outstanding transactions finish",
+        ),
+        RocksErrorKind::OldNumber => (
+            StorageErrorKind::InvalidRequest,
+            false,
+            "transaction number already acknowledged: do not replay",
         ),
         RocksErrorKind::UnknownCommit => (
             StorageErrorKind::UnknownCommit,
@@ -1170,6 +1324,26 @@ mod tests {
     }
 
     #[test]
+    fn a_journal_checksum_failure_stops_writes_without_reclassifying_a_lost_commit() {
+        let counters = RocksErrorCounters::default();
+        let wrapped = || {
+            RocksError::new(
+                RocksErrorKind::UnknownCommit,
+                r#"Unknown: journal completion: StorageFailed("Corruption(private path)")"#,
+            )
+        };
+        let read = map_rocks_error("get", wrapped(), Some(&counters));
+        assert_eq!(read.kind, StorageErrorKind::Corruption);
+        assert!(!read.retryable);
+        let commit = map_rocks_error("transaction_commit", wrapped(), Some(&counters));
+        assert_eq!(commit.kind, StorageErrorKind::UnknownCommit);
+        assert!(!commit.retryable);
+        assert_eq!(counters.corruption.load(Ordering::Relaxed), 2);
+        assert!(!read.to_string().contains("private"));
+        assert!(!commit.to_string().contains("private"));
+    }
+
+    #[test]
     fn a_read_that_meets_a_damaged_block_stops_mutations_and_readiness() {
         let directory = TempDir::new().expect("temporary directory");
         let path = directory.path().join("rocksdb");
@@ -1185,9 +1359,7 @@ mod tests {
         drop(adapter);
         // Flush through the native fixture while the Mako owner is stopped.
         // Cloud's production API intentionally has no checkpoint/flush export.
-        let options = rocksdb::Options::default();
-        let families = rocksdb::DB::list_cf(&options, &path).expect("column families");
-        let native = rocksdb::DB::open_cf(&options, &path, families).expect("native fixture");
+        let native = native_fixture::open(&path).expect("native fixture");
         native.flush().expect("flush to a table file");
         let table = native
             .live_files()
@@ -1351,8 +1523,103 @@ mod tests {
     }
 
     #[test]
+    fn expired_sessions_and_snapshots_are_distinct_retryable_failures() {
+        for (source, kind, message) in [
+            (
+                RocksErrorKind::SessionExpired,
+                StorageErrorKind::SessionExpired,
+                "session expired",
+            ),
+            (
+                RocksErrorKind::SnapshotTooOld,
+                StorageErrorKind::SnapshotTooOld,
+                "snapshot too old",
+            ),
+            (
+                RocksErrorKind::SessionBusy,
+                StorageErrorKind::Unavailable,
+                "session is busy",
+            ),
+        ] {
+            let error = map_rocks_error("read", RocksError::new(source, "private details"), None);
+            assert_eq!(error.kind, kind);
+            assert!(error.retryable);
+            assert!(error.message.contains(message));
+            assert!(!error.message.contains("private details"));
+        }
+        let (kind, retryable, _) = classify_rocks_error(RocksErrorKind::OldNumber);
+        assert_eq!((kind, retryable), (StorageErrorKind::InvalidRequest, false));
+    }
+
+    #[test]
+    fn offline_recovery_preserves_checkpoint_settings_and_retained_versions() {
+        let root = TempDir::new().unwrap();
+        let mut config = RocksDbConfig::new(root.path().join("db"));
+        let policy = mako_config::CleanupSettings {
+            history_window_seconds: Some(3600),
+            max_snapshot_age_seconds: std::num::NonZeroU64::new(1800).unwrap(),
+            checkpoint_bytes: std::num::NonZeroU64::new(65536).unwrap(),
+        };
+        for settings in [Some(policy), None, Some(policy)] {
+            config.cleanup = settings;
+            let adapter = RocksDbAdapter::open(config.clone()).unwrap();
+            let status = adapter.db.history_status().unwrap();
+            if settings.is_some() {
+                assert_eq!(status.window, mako_rocksdb::HistoryWindow::Seconds(3600));
+                assert_eq!(status.max_snapshot_age_seconds, 1800);
+            } else {
+                assert_eq!(status.window, mako_rocksdb::HistoryWindow::KeepAll);
+            }
+            assert_eq!(adapter.db.replica_status().unwrap().checkpoint_bytes, 65536);
+        }
+    }
+
+    #[test]
+    fn expired_snapshot_refuses_get_and_scan_and_a_fresh_view_succeeds() {
+        block_on(async {
+            let directory = TempDir::new().unwrap();
+            let mut config = RocksDbConfig::new(directory.path().join("db"));
+            config.cleanup = Some(mako_config::CleanupSettings {
+                history_window_seconds: Some(0),
+                max_snapshot_age_seconds: std::num::NonZeroU64::MIN,
+                checkpoint_bytes: std::num::NonZeroU64::new(65536).unwrap(),
+            });
+            let adapter = RocksDbAdapter::open(config).unwrap();
+            let history = adapter.db.history_status().unwrap();
+            assert_eq!(history.window, mako_rocksdb::HistoryWindow::Seconds(0));
+            assert_eq!(history.max_snapshot_age_seconds, 1);
+            assert_eq!(adapter.db.replica_status().unwrap().checkpoint_bytes, 65536);
+            adapter
+                .write(put(b"row", b"old"), Durability::Sync)
+                .await
+                .unwrap();
+            let snapshot = adapter.snapshot().await.unwrap();
+            assert_eq!(snapshot.get(b"row").await.unwrap(), Some(b"old".to_vec()));
+            adapter
+                .write(put(b"row", b"new"), Durability::Sync)
+                .await
+                .unwrap();
+            thread::sleep(Duration::from_millis(1100));
+            let scan = ScanRequest::new(
+                KeyRange::new(b"a".to_vec(), b"z".to_vec()).unwrap(),
+                ScanDirection::Forward,
+                NonZeroUsize::MIN,
+            );
+            for error in [
+                snapshot.get(b"row").await.unwrap_err(),
+                snapshot.scan(scan).await.unwrap_err(),
+            ] {
+                assert_eq!(error.kind, StorageErrorKind::SnapshotTooOld);
+                assert!(error.retryable);
+                assert!(error.message.contains("fresh snapshot"));
+            }
+            assert_eq!(adapter.get(b"row").await.unwrap(), Some(b"new".to_vec()));
+        });
+    }
+
+    #[test]
     fn uncertain_commit_resolution_never_reexecutes_the_body() {
-        struct Resolver(Option<Outcome>);
+        struct Resolver(mako_rocksdb::TransactionId, Result<Outcome, RocksErrorKind>);
         impl mako_rocksdb::backend::Backend for Resolver {
             fn column_families(&self) -> Vec<(String, u64)> {
                 vec![("default".into(), 1)]
@@ -1363,20 +1630,31 @@ mod tests {
             fn begin(&self) -> Result<Box<dyn mako_rocksdb::backend::Session>, RocksError> {
                 panic!("resolution must not start a replacement transaction")
             }
-            fn resolve(&self, _: mako_rocksdb::TransactionId) -> Result<Outcome, RocksError> {
-                self.0
-                    .ok_or_else(|| RocksError::new(RocksErrorKind::UnknownCommit, "unavailable"))
+            fn resolve(&self, id: mako_rocksdb::TransactionId) -> Result<Outcome, RocksError> {
+                assert_eq!(
+                    id, self.0,
+                    "resolution needs the full original session and number"
+                );
+                self.1
+                    .map_err(|kind| RocksError::new(kind, "unavailable").with_transaction(id))
             }
         }
         let id = mako_rocksdb::TransactionId {
             coordinator: 0,
             worker: 0,
-            incarnation: 1,
-            attempt: 1,
+            incarnation: (3 << 62) | 1,
+            attempt: 7,
+            token: [12345, 67890],
         };
-        for outcome in [Some(Outcome::Commit), Some(Outcome::Abort), None] {
+        for outcome in [
+            Ok(Outcome::Commit),
+            Ok(Outcome::Abort),
+            Err(RocksErrorKind::UnknownCommit),
+            Err(RocksErrorKind::SessionExpired),
+            Err(RocksErrorKind::OldNumber),
+        ] {
             let db = Arc::new(
-                OptimisticTransactionDB::from_backend(Arc::new(Resolver(outcome))).unwrap(),
+                OptimisticTransactionDB::from_backend(Arc::new(Resolver(id, outcome))).unwrap(),
             );
             let adapter = RocksDbAdapter {
                 replica_state: None,
@@ -1395,17 +1673,23 @@ mod tests {
             )
             .with_transaction(id)));
             match outcome {
-                Some(Outcome::Commit) => assert!(result.is_ok()),
-                Some(Outcome::Abort) => {
+                Ok(Outcome::Commit) => assert!(result.is_ok()),
+                Ok(Outcome::Abort) => {
                     let error = result.unwrap_err();
                     assert_eq!(error.kind, StorageErrorKind::Conflict);
                     assert!(error.retryable);
                 }
-                None => {
+                Err(_) => {
                     let error = result.unwrap_err();
                     assert_eq!(error.kind, StorageErrorKind::UnknownCommit);
                     assert!(!error.retryable);
-                    assert!(error.message.contains("incarnation: 1"));
+                    assert!(
+                        error
+                            .message
+                            .contains(&format!("session={} number=7", id.incarnation))
+                    );
+                    assert!(!error.message.contains("12345"));
+                    assert!(!error.message.contains("67890"));
                 }
             }
         }

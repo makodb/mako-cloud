@@ -68,7 +68,7 @@ inspect() {
       marker="$path/mako-volume.json"
       state=$(/usr/bin/jq -r '.state // "invalid"' "$marker" 2>/dev/null || printf invalid)
       nonempty=false
-      if [[ -f "$path/data/CURRENT" && -f "$path/data/IDENTITY" && -f "$path/data.mako/node/log/FORMAT" && ! -L "$path/data/CURRENT" && ! -L "$path/data/IDENTITY" ]]; then
+      if [[ -f "$path/data/CURRENT" && -f "$path/data/IDENTITY" && -f "$path/data.mako/CURRENT" && -f "$path/data.mako/node/log/FORMAT" && ! -L "$path/data/CURRENT" && ! -L "$path/data/IDENTITY" ]]; then
         nonempty=true
       fi
       /usr/bin/jq -n --arg service "mako-$component" --arg path "$path" --arg state "$state" --argjson nonempty "$nonempty" '{service:$service,path:$path,state:$state,nonempty:$nonempty}'
@@ -106,13 +106,13 @@ require_safe_storage() {
   for component in "${rocks_components[@]}"; do
     path=$(storage_path "$component")
     marker="$path/mako-volume.json"
-    if [[ -f "$marker" && $(/usr/bin/jq -r .database_format_version "$marker") == 1 ]]; then
-      /usr/sbin/runuser --user "mako-$component" -- "$target_binary" migrate-native \
-        "--database-path=$path" "--service=mako-$component" \
-        "--database-id=$(database_id "$component")" --dry-run
-      continue
-    fi
-    [[ -d "$path" && ! -L "$path" && -f "$path/data/CURRENT" && -f "$path/data/IDENTITY" && -f "$path/data.mako/node/log/FORMAT" && -f "$marker" ]] || {
+    # Check before any stop, fence or release selection, even if the target
+    # happens to carry an old binary with a legacy migration command.
+    /usr/bin/jq -e '.database_format_version == 3' "$marker" >/dev/null || {
+      echo "unsupported storage format for $component, preserve this volume and provision a new one" >&2
+      exit 1
+    }
+    [[ -d "$path" && ! -L "$path" && -f "$path/data/CURRENT" && -f "$path/data/IDENTITY" && -f "$path/data.mako/CURRENT" && -f "$path/data.mako/node/log/FORMAT" && -f "$marker" ]] || {
       echo "refusing release operation with an empty or incomplete storage path: $path" >&2
       exit 1
     }
@@ -136,12 +136,8 @@ transition_storage() {
   local binary=$1 operation=$2 confirmation=$3 component path
   for component in "${rocks_components[@]}"; do
     path=$(storage_path "$component")
-    binary=$1
-    if [[ "$operation" == fence ]]; then
-      [[ $(/usr/bin/jq -r .state "$path/mako-volume.json") == fenced ]] && continue
-      if [[ $(/usr/bin/jq -r .database_format_version "$path/mako-volume.json") == 2 ]]; then
-        binary=$target_binary
-      fi
+    if [[ "$operation" == fence && $(/usr/bin/jq -r .state "$path/mako-volume.json") == fenced ]]; then
+      continue
     fi
     /usr/sbin/runuser --user "mako-$component" -- "$binary" "$operation" \
       "--database-path=$path" \
@@ -151,15 +147,14 @@ transition_storage() {
   done
 }
 
-migrate_legacy_storage() {
-  local binary=$1 component path
+require_fenced_storage() {
+  local component path
   for component in "${rocks_components[@]}"; do
     path=$(storage_path "$component")
-    if [[ $(/usr/bin/jq -r .database_format_version "$path/mako-volume.json") == 1 ]]; then
-      /usr/sbin/runuser --user "mako-$component" -- "$binary" migrate-native \
-        "--database-path=$path" "--service=mako-$component" \
-        "--database-id=$(database_id "$component")" --confirm=MIGRATE_NATIVE
-    fi
+    /usr/bin/jq -e '.database_format_version == 3 and .state == "fenced"' "$path/mako-volume.json" >/dev/null || {
+      echo "refusing release selection without a fenced format-3 volume for $component" >&2
+      exit 1
+    }
   done
 }
 
@@ -453,7 +448,7 @@ switch_release() {
     "--database=$control_database" \
     "--identity=$control_identity" >/dev/null
   transition_storage "$current_binary" fence FENCE
-  migrate_legacy_storage "$target_binary"
+  require_fenced_storage
   if [[ "$kind" == rollback || -e "$configuration_snapshot_root/$target" ]]; then
     restore_release_configuration "$target"
   fi

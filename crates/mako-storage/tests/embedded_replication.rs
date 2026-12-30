@@ -23,6 +23,7 @@ fn keyspace() -> TenantKeyspace {
 }
 fn config(path: &Path, replication: Option<ReplicationSettings>) -> ProductionRocksDbConfig {
     ProductionRocksDbConfig {
+        cleanup: Some(Default::default()),
         database_path: path.into(),
         identity: identity(),
         replication,
@@ -40,34 +41,14 @@ fn linked_replica_child() {
         return;
     };
     let path = PathBuf::from(path);
-    let id: u16 = std::env::var("MAKO_EMBEDDED_ID").unwrap().parse().unwrap();
-    let ports: Vec<u16> =
-        serde_json::from_str(&std::env::var("MAKO_EMBEDDED_PORTS").unwrap()).unwrap();
-    let admin = tempfile::Builder::new()
-        .prefix("cra-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    std::fs::set_permissions(admin.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let socket = admin.path().join("admin.sock");
-    let replication = (id != 0).then(|| ReplicationSettings {
-        admin_socket: Some(socket.clone()),
-        group_id: 87002,
-        replica_id: id,
-        initial_voters: vec![1, 2, 3],
-        peers: (0..4)
-            .map(|i| ReplicaPeerSettings {
-                id: i as u16 + 1,
-                raft_address: format!("127.0.0.1:{}", ports[i * 2]).parse().unwrap(),
-                transaction_address: format!("127.0.0.1:{}", ports[i * 2 + 1]).parse().unwrap(),
-            })
-            .collect(),
-    });
+    let replication: Option<ReplicationSettings> =
+        serde_json::from_str(&std::env::var("MAKO_EMBEDDED_REPLICATION").unwrap()).unwrap();
     if !path.exists() {
         std::fs::create_dir(&path).unwrap();
         provision_production_volume(&path, identity()).unwrap();
     }
     let storage = block_on(ProductionRocksDb::open(config(&path, replication))).unwrap();
-    println!("REPLY {}", json!({"opened":true, "socket":socket}));
+    println!("REPLY {}", json!({"opened":true}));
     std::io::stdout().flush().unwrap();
     for line in std::io::stdin().lock().lines() {
         let r: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -78,8 +59,8 @@ fn linked_replica_child() {
         let ks = keyspace();
         let reply = match r["command"].as_str().unwrap() {
             "status" => {
-                let s = db.replica_status().unwrap();
-                json!({"healthy":s.as_ref().is_none_or(|s|s.healthy), "serving":db.accepts_requests(),
+                let s = db.replica_status().unwrap().unwrap();
+                json!({"group_id":s.group_id, "healthy":s.healthy, "stalled":s.stalled, "serving":db.accepts_requests(),
                     "health":format!("{:?}",block_on(db.health()).unwrap().status)})
             }
             "write" => {
@@ -124,14 +105,23 @@ struct Application {
     reader: Option<thread::JoinHandle<()>>,
 }
 impl Application {
-    fn start(root: &Path, id: usize, ports: &[u16]) -> Self {
+    fn start(root: &Path, id: usize, replication: Option<&ReplicationSettings>) -> Self {
+        let socket = root.join(format!("admin-{id}.sock"));
+        let replication = replication.cloned().map(|mut settings| {
+            assert_eq!(usize::from(settings.replica_id), id);
+            settings.admin_socket = Some(socket.clone());
+            settings.validate().unwrap();
+            settings
+        });
         let log_path = root.join(format!("replica-{id}.stderr"));
         let log = std::fs::File::create(&log_path).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "linked_replica_child", "--nocapture"])
             .env("MAKO_EMBEDDED_PATH", root.join(format!("db-{id}")))
-            .env("MAKO_EMBEDDED_ID", id.to_string())
-            .env("MAKO_EMBEDDED_PORTS", serde_json::to_string(ports).unwrap())
+            .env(
+                "MAKO_EMBEDDED_REPLICATION",
+                serde_json::to_string(&replication).unwrap(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(log)
@@ -153,7 +143,7 @@ impl Application {
             }
         });
         let mut app = Self {
-            socket: PathBuf::new(),
+            socket,
             log_path,
             child,
             input,
@@ -162,8 +152,12 @@ impl Application {
         };
         let opened = app.receive();
         assert_eq!(opened["opened"], true, "logs: {}", root.display());
-        app.socket = opened["socket"].as_str().unwrap().into();
         app
+    }
+    fn stop(mut self) {
+        writeln!(self.input, "{}", json!({"command":"stop"})).unwrap();
+        self.input.flush().unwrap();
+        assert!(self.child.wait().unwrap().success());
     }
     fn receive(&mut self) -> Value {
         let line = self.output.recv_timeout(TIMEOUT).unwrap_or_else(|e| {
@@ -219,109 +213,261 @@ fn ops(args: &[&str]) -> Value {
         )
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "ops failed: {} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    let reply: Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("ops failed: {output:?}"));
+    assert_eq!(output.status.success(), reply["ok"], "{reply}");
+    reply
 }
 fn admin(app: &Application) -> Value {
-    ops(&[
+    let status = ops(&[
         "replica",
         "--socket",
         app.socket.to_str().unwrap(),
         "--action",
         "status",
-    ])
+    ]);
+    assert_eq!(status["ok"], true, "{status}");
+    assert!(status.get("stalled").is_some());
+    status
 }
-fn member(app: &Application, action: &str, id: u16) {
+
+fn change(
+    app: &Application,
+    status: &Value,
+    action: &str,
+    id: u16,
+    peer: Option<&ReplicaPeerSettings>,
+) -> Value {
+    let id = id.to_string();
+    let term = status["term"].to_string();
+    let index = status["membership_index"].to_string();
+    let mut args = vec![
+        "replica",
+        "--socket",
+        app.socket.to_str().unwrap(),
+        "--action",
+        action,
+        "--replica-id",
+        &id,
+        "--term",
+        &term,
+        "--membership-index",
+        &index,
+        "--confirm",
+        "CHANGE_MEMBERSHIP",
+    ];
+    let (raft, transaction);
+    if let Some(peer) = peer {
+        raft = peer.raft_address.to_string();
+        transaction = peer.transaction_address.to_string();
+        args.extend([
+            "--raft-address",
+            &raft,
+            "--transaction-address",
+            &transaction,
+        ]);
+    }
+    ops(&args)
+}
+
+fn member(app: &Application, action: &str, id: u16, peer: Option<&ReplicaPeerSettings>) -> Value {
     let until = Instant::now() + TIMEOUT;
     loop {
         let status = admin(app);
         let field = match action {
             "add_learner" => "learners",
             "promote" => "voters",
-            _ => "removed",
+            "remove" => "removed",
+            _ => unreachable!(),
         };
         if status[field].as_array().unwrap().contains(&json!(id)) {
-            return;
+            return status;
         }
-        let reply = replica_admin_request(&app.socket, &json!({"action":action,"replica_id":id,"term":status["term"],"membership_index":status["membership_index"]})).unwrap();
+        let reply = change(app, &status, action, id, peer);
+        if reply["ok"] != true {
+            assert!(
+                matches!(
+                    reply["error"].as_str(),
+                    Some("Busy" | "TryAgain" | "Incomplete")
+                ),
+                "{reply}"
+            );
+        }
         assert!(Instant::now() < until, "membership deadline: {reply}");
         thread::sleep(Duration::from_millis(100));
     }
 }
+
+fn add(app: &Application, peer: &ReplicaPeerSettings) -> ReplicationSettings {
+    let id = peer.id;
+    let status = member(app, "add_learner", id, Some(peer));
+    assert_eq!(status["learners"], json!([id]));
+    let learner = &status["learner_status"][0];
+    assert_eq!(learner["id"], id);
+    assert_eq!(learner["ready"], false);
+    assert_eq!(learner["offline"], true);
+    assert!(learner["bytes_behind"].is_number());
+    assert!(learner["entries_behind"].is_number());
+    // No predeclared peers or files from another application. Build the
+    // learner's bootstrap exclusively from the committed leader response.
+    let settings = ReplicationSettings {
+        admin_socket: None,
+        group_id: status["group_id"].as_u64().unwrap(),
+        replica_id: id,
+        initial_voters: serde_json::from_value(status["voters"].clone()).unwrap(),
+        peers: serde_json::from_value(status["peers"].clone()).unwrap(),
+    };
+    assert!(settings.peers.contains(peer));
+    settings
+}
+
+fn check_missing_image(path: &Path, replication: Option<&ReplicationSettings>) {
+    // Leave the real journal and generation intact. The operator-facing
+    // image link alone has been lost, or replaced with an empty directory.
+    let data = path.join("data");
+    let saved = path.join("saved-data");
+    let marker = path.join(MARKER_FILE_NAME);
+    let original = std::fs::read(&marker).unwrap();
+    let mut provisioned = read_volume_marker(path).unwrap();
+    provisioned.state = VolumeState::Provisioned;
+    let bytes = serde_json::to_vec(&provisioned).unwrap();
+    std::fs::write(&marker, &bytes).unwrap();
+    std::fs::rename(&data, &saved).unwrap();
+    for empty in [false, true] {
+        if empty {
+            std::fs::create_dir(&data).unwrap();
+        }
+        assert!(path.join("data.mako/node/log/FORMAT").is_file());
+        let error =
+            block_on(ProductionRocksDb::open(config(path, replication.cloned()))).unwrap_err();
+        assert_eq!(error.operation, "production_open");
+        assert_eq!(error.kind, StorageErrorKind::Unavailable);
+        assert_eq!(std::fs::read(&marker).unwrap(), bytes);
+        assert_eq!(data.exists(), empty);
+        if empty {
+            std::fs::remove_dir(&data).unwrap();
+        }
+    }
+    std::fs::rename(saved, &data).unwrap();
+    std::fs::write(marker, original).unwrap();
+}
+
 #[test]
-fn seeded_cloud_replicas_recover_application_state_and_replace_a_voter() {
-    let root = std::env::temp_dir().join(format!("cloud-embedded-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let sockets: Vec<_> = (41000..64000)
+fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let start = 10000 + (std::process::id() % 15000) as u16;
+    let sockets: Vec<_> = (start..32000)
         .filter_map(|p| TcpListener::bind(("127.0.0.1", p)).ok())
         .take(8)
         .collect();
-    let ports: Vec<_> = sockets
-        .iter()
-        .map(|s| s.local_addr().unwrap().port())
-        .collect();
+    let ports: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
     assert_eq!(ports.len(), 8);
+    let peers: Vec<_> = ports
+        .chunks_exact(2)
+        .enumerate()
+        .map(|(i, pair)| ReplicaPeerSettings {
+            id: i as u16 + 1,
+            raft_address: pair[0],
+            transaction_address: pair[1],
+        })
+        .collect();
     drop(sockets);
-    let mut local = Application::start(&root, 0, &ports);
+
+    let mut local = Application::start(root, 1, None);
     assert_eq!(
-        local.request(json!({"command":"write","value":"seed"}))["ok"],
+        local.request(json!({"command":"write","value":"original"}))["ok"],
         true
     );
-    writeln!(local.input, "{}", json!({"command":"stop"})).unwrap();
-    local.input.flush().unwrap();
-    assert!(local.child.wait().unwrap().success());
-    drop(local);
-    let source = root.join("db-0");
-    fence_production_volume(&source, &identity()).unwrap();
-    let mut receipts = Vec::new();
-    for id in 1..=4 {
-        let destination = root.join(format!("db-{id}"));
-        receipts.push(ops(&[
-            "seed-replica",
-            "--database-path",
-            source.to_str().unwrap(),
-            "--destination-path",
-            destination.to_str().unwrap(),
-            "--service",
-            "mako-data-plane",
-            "--database-id",
-            "embedded-fixture",
-            "--confirm",
-            "SEED_REPLICA",
-        ]));
-    }
-    assert!(receipts.windows(2).all(|w| w[0] == w[1]));
+    let group = local.request(json!({"command":"status"}))["group_id"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(group, 0);
+    local.stop();
+    check_missing_image(&root.join("db-1"), None);
+
+    let mut settings = vec![ReplicationSettings {
+        admin_socket: None,
+        group_id: 87002,
+        replica_id: 1,
+        initial_voters: vec![1],
+        peers: vec![peers[0].clone()],
+    }];
     let mut apps: Vec<Option<Application>> = vec![None, None, None, None];
-    apps[0] = Some(Application::start(&root, 1, &ports));
-    let follower = apps[0].as_mut().unwrap();
-    assert_eq!(
-        follower.request(json!({"command":"status"}))["serving"],
-        false
-    );
-    assert_eq!(
-        follower.request(json!({"command":"write","value":"forbidden"}))["ok"],
-        false
-    );
-    assert_eq!(admin(follower)["serving"], false);
-    writeln!(follower.input, "{}", json!({"command":"stop"})).unwrap();
-    follower.input.flush().unwrap();
-    assert!(follower.child.wait().unwrap().success());
-    drop(apps[0].take());
-    apps[0] = Some(Application::start(&root, 1, &ports));
-    for (i, slot) in apps.iter_mut().enumerate().take(3).skip(1) {
-        *slot = Some(Application::start(&root, i + 1, &ports));
+    apps[0] = Some(Application::start(root, 1, Some(&settings[0])));
+    assert_eq!(leader(&mut apps), 0);
+    assert_eq!(admin(apps[0].as_ref().unwrap())["group_id"], group);
+
+    for i in 1..=2 {
+        let current = leader(&mut apps);
+        let founder = apps[current].as_ref().unwrap();
+        let learner = add(founder, &peers[i]);
+        assert_eq!(learner.group_id, group);
+        if i == 1 {
+            let denied = change(founder, &admin(founder), "promote", 2, None);
+            assert_eq!(denied["ok"], false, "{denied}");
+            assert_eq!(denied["learner_status"][0]["offline"], true);
+            assert_eq!(admin(founder)["voters"], json!([1]));
+            // This remains a live group even with just one voting member.
+            // A restart without the settings must not bypass term recovery.
+            apps[current].take().unwrap().stop();
+            let error =
+                block_on(ProductionRocksDb::open(config(&root.join("db-1"), None))).unwrap_err();
+            assert_eq!(error.operation, "replication_config", "{error:?}");
+            assert!(error.message.contains("MAKO_RAFT_CONFIG_FILE"));
+            apps[current] = Some(Application::start(root, 1, Some(&settings[0])));
+            assert_eq!(leader(&mut apps), current);
+            assert_eq!(
+                admin(apps[current].as_ref().unwrap())["learners"],
+                json!([2])
+            );
+        }
+        settings.push(learner);
+        assert!(!root.join(format!("db-{}", i + 1)).exists());
+        apps[i] = Some(Application::start(root, i + 1, Some(&settings[i])));
+        let follower = apps[i].as_mut().unwrap();
+        assert_eq!(
+            follower.request(json!({"command":"status"}))["serving"],
+            false
+        );
+        assert_eq!(
+            follower.request(json!({"command":"write","value":"forbidden"}))["ok"],
+            false
+        );
+        assert_eq!(follower.request(json!({"command":"read"}))["ok"], false);
+        assert_eq!(admin(follower)["serving"], false);
+        if i == 1 {
+            apps[i].take().unwrap().stop();
+            apps[i] = Some(Application::start(root, i + 1, Some(&settings[i])));
+        }
+        member(
+            apps[current].as_ref().unwrap(),
+            "promote",
+            peers[i].id,
+            None,
+        );
+        let until = Instant::now() + TIMEOUT;
+        loop {
+            let status = admin(apps[i].as_ref().unwrap());
+            assert_eq!(status["group_id"], group);
+            if status["installed_snapshot_index"].is_number()
+                && status["voters"].as_array().unwrap().contains(&json!(i + 1))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "learner never installed the group snapshot: {status}"
+            );
+        }
     }
     let first = leader(&mut apps);
     let read = apps[first]
         .as_mut()
         .unwrap()
         .request(json!({"command":"read"}));
-    assert_eq!(read["left"], json!(b"seed".to_vec()), "{read}");
+    assert_eq!(read["left"], json!(b"original".to_vec()), "{read}");
     assert_eq!(
         read["high"],
         json!(1u64.to_be_bytes().to_vec()),
@@ -335,6 +481,10 @@ fn seeded_cloud_replicas_recover_application_state_and_replace_a_voter() {
         true
     );
     drop(apps[first].take());
+    check_missing_image(
+        &root.join(format!("db-{}", first + 1)),
+        Some(&settings[first]),
+    );
     let next = leader(&mut apps);
     let read = apps[next]
         .as_mut()
@@ -361,18 +511,35 @@ fn seeded_cloud_replicas_recover_application_state_and_replace_a_voter() {
             .request(json!({"command":"write","value":"isolated"}))["ok"],
         false
     );
+    loop {
+        let status = admin(apps[next].as_ref().unwrap());
+        assert_eq!(status["serving"], false, "{status}");
+        if status["stalled"]
+            .as_str()
+            .is_some_and(|reason| !reason.trim().is_empty())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "no reason for lost quorum: {status}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
     for i in [first, other] {
-        apps[i] = Some(Application::start(&root, i + 1, &ports));
+        apps[i] = Some(Application::start(root, i + 1, Some(&settings[i])));
     }
     let current = leader(&mut apps);
-    apps[3] = Some(Application::start(&root, 4, &ports));
-    member(apps[current].as_ref().unwrap(), "add_learner", 4);
-    member(apps[current].as_ref().unwrap(), "promote", 4);
+    let replacement = add(apps[current].as_ref().unwrap(), &peers[3]);
+    assert_eq!(replacement.group_id, group);
+    apps[3] = Some(Application::start(root, 4, Some(&replacement)));
+    member(apps[current].as_ref().unwrap(), "promote", 4, None);
     let removed = (0..3).find(|&i| i != current).unwrap();
     member(
         apps[current].as_ref().unwrap(),
         "remove",
         removed as u16 + 1,
+        None,
     );
     let status = admin(apps[current].as_ref().unwrap());
     let stale = replica_admin_request(
@@ -398,5 +565,4 @@ fn seeded_cloud_replicas_recover_application_state_and_replace_a_voter() {
     assert_eq!(read["left"], json!(b"replacement".to_vec()));
     assert_eq!(read["right"], read["left"]);
     drop(apps);
-    std::fs::remove_dir_all(root).unwrap();
 }

@@ -314,11 +314,11 @@ Engine separation prevents a tenant RocksDB outage from becoming the control aut
 
 The document engine requires point reads, lexicographically ordered bounded scans, retained-version read views, atomic batches, atomic conditional writes, and durable restart behavior. `KvAdapter` exposes exactly those (`get`, `scan` with `KeyRange`/`ScanDirection`/bounded items, `snapshot`, `write` of a `WriteBatch`, `compare_and_write` with `KeyCondition`s), plus `health` and capability reporting; `Durability` names the strongest acknowledgement the adapter makes. Batch and scan sizes are bounded by configuration. Mako accepts up to 10,000 operations and 32 MiB of key/value bytes per batch, with 1 MiB keys and 16 MiB values; encoded prepare overhead can reduce the usable byte budget. Raw iterators page through larger ranges without a total row/byte cap. Standalone point reads use fresh HLC views without write certification. Writes retry definite OCC aborts, bounded by 64 retries and `transaction_lock_timeout`. Unknown commits are resolved by their original identity and never blindly replayed. The legacy expiration field remains a validated configuration compatibility field.
 
-Conditional writes use Mako OCC+2PC. Every condition read and staged effect belongs to one certified transaction. Definite aborts may retry; an uncertain commit is resolved using its saved transaction ID. An unresolved outcome is nonretryable and prevents new writes. No transactional snapshot flag is used.
+Mako certifies every condition and staged effect of a conditional write in one OCC+2PC transaction. A definite abort permits another attempt. To resolve an uncertain commit, pass the same engine-issued transaction identity, including its session ID, number, coordinator, worker and private token. Never log the token. A missing result, expired session or previously acknowledged number cannot prove an abort. Keep the outcome unresolved and block new writes until recovery establishes the decision. A fresh operation can acquire a new storage session. Storage sessions are independent of authentication.
 
-Read-only `snapshot()` views retain old versions under an HLC boundary. Later updates/deletes with newer timestamps are excluded, but a late publication below the boundary may appear on a later read. Mako advertises `RetainedSnapshots`, not `StableSnapshots`; callers cannot assume an atomic cross-key snapshot. Memory and SQLite still provide the stronger capability. Historical reads are read-only.
+Read-only `snapshot()` views retain old versions under a hybrid logical clock (HLC) boundary. Updates and deletes with newer timestamps are excluded. A late publication below the boundary may appear on a later read. Mako advertises `RetainedSnapshots`. Only the memory and SQLite adapters advertise `StableSnapshots`. A read that holds its view past the maximum age fails with `SnapshotTooOld`. Restart the whole query with a fresh view. For public reads, `503 snapshot_too_old` carries immediate retry advice. A sync client repeats the same pull from its last checkpoint. An export page renews the worker’s idle lease only. If the engine expires the underlying view, the internal data-job route returns the existing `409 checkpoint_expired` signal. The worker discards that generation and starts a new export from the first page.
 
-The shared conformance suite (`crates/mako-storage/tests/adapter_conformance.rs`) runs every adapter — memory, RocksDB, SQLite — through the same semantics, including conditional races and retained-version reads. `sqlite_differential.rs` checks SQLite against the memory adapter operation by operation.
+The shared conformance suite (`crates/mako-storage/tests/adapter_conformance.rs`) runs every adapter — memory, RocksDB, SQLite — through the same semantics, including conditional races and retained-version reads. `sqlite_differential.rs` checks SQLite against Mako over RocksDB operation by operation.
 
 ### The readiness contract
 
@@ -336,7 +336,7 @@ The SQLite adapter maps the model to `BEGIN IMMEDIATE`, guarded reads, mutations
 
 ### Production RocksDB
 
-Cloud's workspace pins `mako-rocksdb` and the patched `rocksdb` crate to the same published Mako Git revision in `Cargo.toml` and `Cargo.lock`. Cargo fetches that revision and its submodules; a sibling checkout is not required. Build with Rust 1.97.1. The production adapter uses the Mako facade; native `rocksdb` remains only for offline migration and native-format test tooling. Both use rocksdb 0.25.0 to share one native library.
+Cloud's workspace pins `mako-rocksdb` and the patched `rocksdb` crate to the same published Mako Git revision in `Cargo.toml` and `Cargo.lock`. Cargo fetches that revision and its submodules. Build with Rust 1.97.1. The production adapter uses the Mako facade. Native `rocksdb` remains for the separate control-plane SQLite migration and native-format test tooling. Both use rocksdb 0.25.0 to share one native library.
 
 Run `scripts/run-mako-compatibility.sh` inside the build container. It locates
 the engine test runner through Cargo metadata; `MAKO_ENGINE_ROOT` can override
@@ -347,9 +347,9 @@ Git revision. It also hashes sibling engine packages when local path overrides
 are used, and uses Cargo's selected target directory. Weekly performance and soak checks
 remain separate; this report grants no production release eligibility.
 
-Volume format 2 stores the native database at `VOLUME/data` and the Mako log/recovery state at `VOLUME/data.mako`. Both must live on the persistent volume. An active marker requires both to exist. Format-1 volumes are rejected rather than recreated. An existing native database can be opened through the low-level adapter, but moving a production format-1 volume into this layout requires a stopped-owner offline transition and explicit marker review. Do not merely change an active marker version. Old binaries cannot open the new format.
+Cloud volume format 3 keeps the row image at `VOLUME/data` and the journal and recovery state at `VOLUME/data.mako`. Preserve the entire volume, including `mako-volume.json`. Mako can publish `data` as a relative link to a generation inside `data.mako`. An image and log from different databases or histories cannot be paired. Earlier tenant formats are incompatible. Leave those volumes untouched and provision a new, empty volume for a new database.
 
-Each stateful service database is opened by exactly one process from one explicitly provisioned persistent volume (`ProductionRocksDb::open` with a `ProductionVolumeIdentity` naming the service and database id). Startup verifies ownership and format markers, the exclusive lock, capacity reserve (warning and critical free-byte thresholds), synchronous durability, engine health, the semantic contract, and the acknowledged high water; it never creates a database on a failed open or initializes a fallback. Stateless gateways may scale; a RocksDB owner may not be replicated or share its directory.
+`ProductionRocksDb::open` checks service and database identity, format, exclusive ownership, disk reserves and synchronous durability. Each replica has its own volume and a single owning process. Only the operator's `fresh` marker authorizes first creation. The engine records interrupted creation for verified recovery. Once the image and journal exist, Cloud records `provisioned`, then `active` after startup checks. Both states require the image and journal on every restart. A replicated process may be active on disk while recovery still keeps serving admission closed.
 
 The **sequencer** allocates commit positions; a position that is neither committed nor aborted is a *gap* that holds committed high water back (readers, pulls, and live streams see only proven high water). Lease expiry classifies a gap from durable transaction evidence — abort only when the mutation transaction is proven absent, commit only when every atomic artifact is present. `production_crash.rs` and the soak suite exercise this recovery.
 
@@ -502,7 +502,7 @@ Every service loads the same validated configuration model (`crates/mako-config`
 Unknown JSON fields, malformed addresses or URLs, invalid regions, empty paths, out-of-range limits, incomplete TLS pairs, and insecure production public URLs stop startup with a field-addressed error code:
 
 ```text
-configuration error CONFIG_INVALID_VALUE at server.bind_address: must be an IP address and port
+configuration error CONFIG_INVALID_VALUE at server.bind_address: expected an IPv4 address with a nonzero port
 ```
 
 Successful startup emits only service, deployment, listener, storage path, and whether TLS, internal, and object-store authentication are configured. It never prints secret values.
@@ -517,7 +517,7 @@ Configuration accepts references, never inline secret values: `env:VARIABLE_NAME
 | --- | --- | --- |
 | `MAKO_ENVIRONMENT` | `deployment.environment` | `local`, `development`, `staging`, or `production`. Production tightens every rule below |
 | `MAKO_REGION` | `deployment.region` | Lowercase region slug (`local`, `us-east-1`, `us-east-1-beta`) |
-| `MAKO_BIND_ADDR` | `server.bind_address` | IP and port; per-service defaults `127.0.0.1:8080` / `:8081` / `:8082` |
+| `MAKO_BIND_ADDR` | `server.bind_address` | IPv4 with a nonzero port. Per-service defaults `127.0.0.1:8080` / `:8081` / `:8082` |
 | `MAKO_PUBLIC_URL` | `server.public_url` | The public origin; must be HTTPS in production. Its host is the platform hostname a custom domain may not equal or sit under |
 | `MAKO_TLS_CERT_PATH`, `MAKO_TLS_KEY_PATH` | `server.tls_*` | A complete pair or neither |
 | `MAKO_MAX_REQUEST_BYTES` | `limits.max_request_bytes` | Transport body cap (default 1 MiB) |
@@ -528,10 +528,18 @@ Configuration accepts references, never inline secret values: `env:VARIABLE_NAME
 | Variable | Meaning |
 | --- | --- |
 | `MAKO_ROCKSDB_PATH` | The database directory. Relative paths resolve from the working directory only outside production; production requires a normalized absolute path outside known ephemeral filesystems |
+| `MAKO_ROCKSDB_HISTORY_WINDOW_SECONDS` | `storage.history_window_seconds`, default `600`. Nonnegative seconds up to `18446744073709` or the string `keep_all` |
+| `MAKO_ROCKSDB_MAX_SNAPSHOT_AGE_SECONDS` | `storage.max_snapshot_age_seconds`, default `600`. Positive seconds for a running read |
+| `MAKO_ROCKSDB_CHECKPOINT_BYTES` | `storage.checkpoint_bytes`, default `268435456` (256 MiB). Positive applied log bytes per automatic checkpoint |
+| `MAKO_RAFT_CONFIG_FILE` | Absolute path to a private replica configuration file. See [Embedded Raft replicas](#embedded-raft-replicas) |
 | `MAKO_ROCKSDB_MAX_BATCH_OPERATIONS`, `MAKO_ROCKSDB_MAX_SCAN_ITEMS` | Positive, bounded |
 | `MAKO_ROCKSDB_LOCK_TIMEOUT_SECONDS`, `MAKO_ROCKSDB_TRANSACTION_EXPIRATION_SECONDS` | Positive, bounded |
 | `MAKO_ROCKSDB_BACKUP_DESTINATION`, `MAKO_ROCKSDB_BACKUP_RETENTION_COUNT` | Separate from the database path |
 | `MAKO_ROCKSDB_DISK_WARNING_FREE_BYTES`, `MAKO_ROCKSDB_DISK_CRITICAL_FREE_BYTES` | Warning must exceed critical; production minimum for critical is 64 MiB. Startup is unready below critical |
+
+Data plane and edge read these cleanup fields from the `storage` object. Environment values override the file. Telemetry reads the same three environment variables. Existing configurations can omit all three. Each Mako service prints its settings at startup. A configuration error names the invalid field and omits its value.
+
+The shared pool retains ten minutes of history per database. All projects in that pool share one setting. A dedicated operator can choose a different window and allow a long query more than 600 seconds. Storage advances the cutoff as the window moves, subject to active readers and unfinished writes. Zero seconds still protects live readers. Compaction reclaims old versions, so disk usage can lag the cutoff. Increasing the window cannot recover discarded versions. Checkpoints trim the journal independently. These settings leave mutation timeouts and application change-feed retention unchanged.
 
 A production control plane rejects legacy `storage.rocksdb_path`; the other services still require it. Durability and backend kind are not configurable.
 
@@ -587,7 +595,7 @@ The same relay, encryption key, lease, attempt, backoff, and retention settings 
 
 ### The telemetry store
 
-`mako-telemetry-query` reads its own small set: `MAKO_TELEMETRY_QUERY_BIND` (loopback), `MAKO_TELEMETRY_REGION`, `MAKO_TELEMETRY_RETENTION_SECONDS`, `MAKO_TELEMETRY_DATABASE_PATH` (absolute), `MAKO_TELEMETRY_DATABASE_ID`, `MAKO_TELEMETRY_AUTHORIZATION_FILE` (or `$CREDENTIALS_DIRECTORY/telemetry-authorization`), `MAKO_DISK_WARNING_FREE_BYTES`, and `MAKO_DISK_CRITICAL_FREE_BYTES`. Any invalid value refuses startup.
+`mako-telemetry-query` reads its own small set: `MAKO_TELEMETRY_QUERY_BIND` (loopback IPv4 with a nonzero port), `MAKO_TELEMETRY_REGION`, `MAKO_TELEMETRY_RETENTION_SECONDS`, `MAKO_TELEMETRY_DATABASE_PATH` (absolute), `MAKO_TELEMETRY_DATABASE_ID`, `MAKO_TELEMETRY_AUTHORIZATION_FILE` (or `$CREDENTIALS_DIRECTORY/telemetry-authorization`), `MAKO_DISK_WARNING_FREE_BYTES`, and `MAKO_DISK_CRITICAL_FREE_BYTES`. It also accepts the three optional RocksDB cleanup variables and `MAKO_RAFT_CONFIG_FILE` above. Any invalid value refuses startup.
 
 ### Public-beta configuration
 
@@ -914,11 +922,9 @@ Guarded workflows carry an operation key, reviewed resource version, reason, opt
 
 ### Topology and the availability contract
 
-Mako Cloud separates the control plane, data plane, edge-function plane, and telemetry store. The control plane owns one local SQLite database; data-plane, edge-gateway, and telemetry state remain in separate RocksDB databases. Every stateful database has **one process and one retained persistent volume**. Stateless gateways and edge workers may scale independently, but no two processes may open one database.
+The default deployment has a single storage writer for each database. The control plane owns one SQLite volume. Data-plane, edge-gateway and telemetry state live in separate RocksDB databases. Use one process per volume. Scaling a StatefulSet against a shared claim would violate exclusive ownership. For multiple Mako owners with separate volumes, follow [Embedded Raft replicas](#embedded-raft-replicas).
 
-This topology has a single storage writer and no automatic failover, active-active writes, shared RocksDB directory, replicated durability, or zero-downtime storage-node replacement. A process restart on an intact volume causes a brief write outage. A lost node or volume causes a write outage until an operator restores and explicitly promotes a verified checkpoint. Never scale a stateful owner above one replica or mount its database claim in two pods.
-
-The intact-volume recovery objective is readiness within five minutes, measured for the exact engine and release. Physical backup, replacement-volume restore and promotion are retired. There is no backup RPO guarantee or supported recovery after permanent loss of the owned volume.
+A single-server restart interrupts writes. The recovery objective on the intact volume is readiness within five minutes, measured for the exact engine and release. Physical backup, replacement-volume restore and backup promotion are retired. Permanent loss of the only volume has no supported recovery path. Replication provides quorum failover for its own database only.
 
 ### Prerequisites
 
@@ -1508,7 +1514,7 @@ Treat signing-key rollback as a safe roll-forward. Generate and activate fresh e
 
 #### Storage adapter
 
-The production adapter is embedded Mako over RocksDB. Stop writes, fence its sole owner, and confirm the previous binary supports volume layout version 2 and the Mako log. Open it on the same complete retained volume, require full readiness, and then resume traffic. If the volume is unusable, remain unavailable. Never fall back to memory storage, a different adapter, or a newly created path.
+The production adapter is embedded Mako over RocksDB. Stop writes, fence the owner of each volume and confirm the previous binary supports volume format 3 and the Mako log. Keep the same engine version on every member. Open each owner on its own complete retained volume and wait for the recovered leader to become ready before resuming traffic. If the volume is unusable, remain unavailable. Never fall back to memory storage, a different adapter, or a newly created path.
 
 #### Reproduce and record
 
@@ -1602,7 +1608,7 @@ Every Mako web surface — the developer console and the Rational sample — is 
 | --- | --- | --- |
 | `mako-data-plane`, `mako-control-plane`, `mako-edge-gateway`, `mako-telemetry-query` | `services/*` | The four deployable services |
 | `mako-local-bootstrap` | `crates/mako-local-bootstrap` | Seeds a complete local tenant; refuses outside a local environment |
-| `mako-storage-ops` | `crates/mako-storage/src/bin` | `provision`, `qualify-recovery`, `fence`, `activate` for Mako/RocksDB volumes |
+| `mako-storage-ops` | `crates/mako-storage/src/bin` | `provision`, `qualify-recovery`, `fence`, `activate` for Mako/RocksDB volumes and `replica` for a running member |
 | `mako-control-storage-ops` | `crates/mako-storage/src/bin` | `inspect-sqlite`, offline migration planning, inspection and `migrate` for the control SQLite authority |
 | `mako-storage-crash-helper`, `mako-sqlite-crash-helper` | `crates/mako-storage/src/bin` | Test helpers terminated abruptly after an acknowledged write |
 | `mako-control-session` | `services/mako-control-plane/src/bin` | Issues a short-lived signed developer session (console sign-in on the beta; smoke and qualification helpers) |
@@ -1657,200 +1663,239 @@ Machine-readable evidence lives in `docs/evidence/`. CI-produced files (`e2e-smo
 - **Supervisor** — the runtime's main worker that authenticates deployments, injects capabilities, and starts user workers.
 - **Tombstone** — a document delivered as `_deleted: true`; also the synthetic record sent when a document leaves a caller's view.
 
-## Deploying the Mako engine over existing native volumes
+## Volume compatibility and recovery
 
-The first Mako-engine release adopts Cloud format-1 RocksDB volumes offline.
-`mako-release-operation upgrade` stops the services, fences each volume with
-its owning release, and runs the incoming `mako-storage-ops migrate-native`.
-The migration takes the native writer lock, records a length-framed BLAKE3
-inventory of every key/value, moves the existing files under `data`, and lets
-Mako adopt them and establish its durable log. It verifies the same inventory
-before publishing a format-2 marker. SQLite is unchanged. This creates no
-physical backup or checkpoint copy.
+Tenant databases use format 3. Stop at an earlier format and preserve the entire
+volume. This release has no migration path for those files. For a new database,
+use a separate empty volume and [provision it](#provisioning). Do not edit a
+marker, delete an image or reuse a journal. SQLite keeps its own format.
 
-The shared RocksDB parent directory is `root:mako` mode `0751`, allowing the
-service accounts to open it for the native log's directory `fsync`. Each
-service's database directory remains owner-only mode `0700`.
+The release preflight checks tenant formats before stopping a service. After
+the old owner stops, release selection requires every tenant volume to be
+fenced in format 3. A rollback target must also support the format. Keep
+admission stopped if activation or recovery fails. The
+[2026-11-29 deployment receipt](evidence/public-beta-mako-engine-deployment.json)
+records an earlier format transition and does not qualify this release.
+Offline activation and recovery checks retain the available row history
+and leave the saved checkpoint threshold in place. The service supplies
+its own cleanup settings when it starts.
 
-The migration journal survives interrupted file moves and native adoption.
-Before release selection, retry the same upgrade while admission remains stopped. Completed volumes
-stay fenced until every migration passes. Never erase the journal, change a
-format marker manually, or start a fresh database on migration failure.
-Once adopted, a format-1 release is not a rollback target. Recovery requires a
-format-2 release or repairing and retrying the interrupted migration. The
-release controller rejects old binaries against the new volume format.
-If activation fails after selection, keep admission stopped and inspect the
-failure. The controller requires a different target digest; deploy a corrected
-format-2 release instead of selecting an old format-1 binary.
+On a single server, restart the owner on the original intact volume. On a
+group, first check quorum and the surviving leader. Replace a lost member
+through the learner procedure below. Never run a second owner from a copy of
+a live member's directory. Stop the old owner before reattaching its disk.
 
-The deployment also carries forward the test site's incremental storage
-accounting, persistent application sessions, bounded replication pagination,
-and proxy fixes. Their source files are matched against the installed release
-manifest before combining them with the engine adapter. Accounting uses the
-read-only snapshot API for its 64 counters. Its clean-close fence records the
-native RocksDB sequence in a separate synced file; that sequence is a storage
-change counter, not an HLC snapshot timestamp. An untrusted close starts bounded
-reconciliation rather than trusting stale totals or scanning a whole tenant
-on the request path.
-
-Sequencer recovery merges bounded pages of committed and aborted positions.
-It still checks that every acknowledged position has exactly one terminal
-record, rejects conflicts, and stops advancement at the first unresolved gap.
-This replaces two point reads per historical position. The page size is capped
-at 1,024 and respects a smaller configured scan limit. Recovery equivalence
-tests cover all 256 terminal-state/high-water combinations for three positions;
-a 10,000-position case checks that validation uses bounded scans. Native startup
-tests cover recovery and corrupt-volume rejection separately.
-
-The 2026-11-29 test-site deployment adopted 22,709,087 key/value records across
-the data-plane, edge and telemetry volumes, totaling 99,790,590,478 logical
-bytes. All three before/after inventories matched. Initial adoption and
-activation required a 65-minute maintenance window, including a correction to
-the parent-directory permissions. A subsequent data-plane restart reached
-readiness in 47.5 seconds. Treat these as observations from that test VM when
-planning another large adoption. The
-[deployment receipt](evidence/public-beta-mako-engine-deployment.json) records
-the release, hashes, authenticated CRUD and restart checks, and backup retirement.
+Accounting samples the 64 counters through a read-only snapshot. A clean-close
+marker belongs to one database and log position. Cloud checks it before a new
+session opens. If it cannot validate the marker, it reconciles totals in
+bounded pages. Each new leader reloads accounting and recovers sequencers for
+its term. Sequencer recovery checks committed and aborted positions in pages
+of at most 1,024 entries, honors smaller scan limits and stops advancement at
+the first unresolved gap. Each acknowledged position must have exactly one
+terminal record.
 
 ## Embedded Raft replicas
 
-Data-plane, edge-gateway and telemetry services can run as embedded Mako replicas.
-Each application process links Mako and owns a private RocksDB volume. Local mode
-remains the default. SQLite control-plane storage is unchanged.
+The data plane, edge gateway and telemetry query service each have an independent
+database. One server is already a group of one. Adding servers keeps its group
+ID, journal, row history and transaction outcomes. Each application process
+links Mako and owns its own disk. The control plane remains on SQLite.
 
-```text
-Cloud replica A             Cloud replica B             Cloud replica C
-  linked Mako                linked Mako                linked Mako
-  local RocksDB              local RocksDB              local RocksDB
-       +---------------- Raft replication -------------------+
-```
+Upgrade the entire group together. Mixed engine versions are unsupported.
+Only one recovered leader serves writes. Two voters need both servers, and a
+disk stall longer than three seconds can cost the leader its role. **Three
+voters are the first configuration that tolerates one failure.** A learner
+receives data but has no vote. Plan for the two-voter interval when growing
+from one to three.
 
-Set `MAKO_RAFT_CONFIG_FILE` to an absolute JSON configuration path for each
-Mako-backed service. Data-plane and edge-gateway also accept the equivalent
-`storage.replication` object in their configuration file. The file is bounded to
-64 KiB and rejects unknown fields, conflicting addresses and invalid voters.
-For three hosts, replica 1 of a data-plane group could use:
+### Enable membership on the original server
+
+Choose two distinct private IPv4 endpoints per server, one for Raft and one
+for transactions. They may use the same IP with different ports.
+Use fixed unicast addresses and nonzero ports.
+Hostnames, IPv6, wildcard addresses and reused endpoints are rejected.
+Restrict both listeners to the trusted replica network. Use different ports
+for other databases on the same host.
+
+For this example, the data-plane service in region `us-east-1` owns database
+`mako-data-plane-us-east-1`. Stop its single-server process cleanly, leaving
+the volume in place. Start that same owner on the same volume with
+`MAKO_RAFT_CONFIG_FILE=/etc/mako/data-plane-raft.json`. Use this file on the
+original server only.
 
 ```json
 {
-  "group_id": 42,
+  "group_id": 1,
   "replica_id": 1,
-  "initial_voters": [1, 2, 3],
+  "initial_voters": [1],
   "admin_socket": "/run/mako-data-plane-replica/admin.sock",
   "peers": [
-    {"id": 1, "raft_address": "10.0.0.1:9200", "transaction_address": "10.0.0.1:9300"},
-    {"id": 2, "raft_address": "10.0.0.2:9200", "transaction_address": "10.0.0.2:9300"},
-    {"id": 3, "raft_address": "10.0.0.3:9200", "transaction_address": "10.0.0.3:9300"}
+    {"id": 1, "raft_address": "10.0.0.1:9200", "transaction_address": "10.0.0.1:9300"}
   ]
 }
 ```
 
-Use a distinct group and listener ports for each database service. Peers share
-`group_id`, the endpoint directory and immutable `initial_voters`. Replica IDs
-and local volume paths identify their individual owners. Keep replication
-listeners on a trusted private network. `admin_socket` is optional; when enabled,
-its parent must exist with mode 0700. The socket has mode 0600 and serves only
-operator status and membership commands. It is not a remote database interface.
+For a sole founder, the required nonzero `group_id` is a bootstrap label.
+Mako generates a random identity when it creates the database and retains
+it on restart. **Use the ID from status for every learner.** Once a group
+has grown, keep the replica settings on restart. The journal supplies the
+current membership and endpoints. Existing members keep their original
+bootstrap files. If creating a new group with several initial voters at once,
+use the same unique random nonzero group ID, voter list and matching endpoints
+on all of them, with each server's own `replica_id`.
 
-Followers open without an elected leader. `/healthz` remains live, `/readyz`
-returns 503, and application requests are rejected before middleware or handlers
-run. A leader becomes ready only after a fresh quorum check, accounting reload
-and sequencer recovery for its term. Losing quorum or leadership closes admission.
-The application gate is also checked against the immutable log permit captured
-by each transaction and historical read. A readiness observation from an older
-term cannot admit a new-term transaction. The recovery worker uses a private DB
-view restricted to its target term; ordinary writes drain before pending-decision
-resolution and accounting reload. Worker failure and shutdown prevent new gate
-admissions. Already admitted operations still rely on the log's authority fence.
-The verified gate and recovery sequencing live in Mako's distributed STO core;
-Cloud supplies the storage and recovery effects.
-Database transactions retain their own term and quorum fences; a readiness bit
-alone never grants write authority. Unknown commits are resolved by identity
-before recovery publishes readiness.
+The replica file must be an absolute path, no larger than 64 KiB. Unknown
+fields, duplicate IDs, missing members and invalid voter lists are rejected.
+Data plane and edge also accept `storage.replication` in the service file.
+The optional admin socket requires an existing private directory owned by the
+service, mode `0700`. Create it at boot on each host. The socket uses mode
+`0600`. Run the following commands locally as that owner on the serving
+leader. The private socket accepts status and membership operations only.
 
-Data-plane sampling and quota checkpoint work run only while storage admission
-is open. Process-local telemetry may still flush on followers. Replicated custom
-domain and browser-origin checks read committed entries directly, so promotion
-does not expose a stale startup cache. Function invocations and other external
-side effects still need their existing durable claims and idempotency rules.
+### Add an empty learner
 
-### Bootstrap and cutover
-
-For a new empty group, provision each service volume normally, supply the same
-bootstrap configuration and start all replicas. A majority must be reachable.
-Do not enable replication over a pre-existing local Mako journal.
-
-For an existing local Cloud database, stop and fence its owner. Resolve any
-outstanding application commit outcomes before cutover. Export a new seed for
-each replica, using a fresh destination path with an existing parent:
+Inspect status before every change. Keep group IDs as 64-bit integers across
+JSON processing. The examples use Python's integer parser to preserve them.
 
 ```sh
-mako-storage-ops fence --database-path=/srv/local-data \
-  --service=mako-data-plane --database-id=orders --confirm=FENCE
-mako-storage-ops seed-replica --database-path=/srv/local-data \
-  --destination-path=/srv/replica-1 --service=mako-data-plane \
-  --database-id=orders --confirm=SEED_REPLICA
+socket=/run/mako-data-plane-replica/admin.sock
+replica() { mako-storage-ops replica --socket="$socket" "$@"; }
+replica --action=status
 ```
 
-The seed command takes the source engine lock, recovers committed local rows,
-and writes a fresh native RocksDB image with a new provisioned volume marker.
-It preserves the fenced source and its journal. A failed export leaves its new
-destination fenced; discard that destination and retry into a new path. Compare
-all seed receipts' row count, byte count and BLAKE3 digest before starting the
-group. Transfer each complete fresh seed while stopped. Keep the original seed
-available for replacement learners; each member must start with the same original
-row image. Never seed a replacement from a divergent current row export.
-
-Start replicas with separate local directories and route traffic only after
-serving readiness passes. Cutover creates a new transaction-log history. Keep
-traffic stopped during the switch; do not run the old local writer concurrently.
-This offline migration utility does not restore a Cloud backup/checkpoint API.
-
-### Status and membership
-
-Query the process that already owns the linked database:
+Check `serving`, `group_id`, `term`, `membership_index`, `peers`, `voters`,
+`learners` and `removed`. Every change compares the observed term and
+membership index. Use the latest values from this same leader. In this
+example the first server is adding server 2.
 
 ```sh
-mako-storage-ops replica --socket=/run/mako-data-plane-replica/admin.sock --action=status
-```
-
-The response includes group/replica/leader IDs, term, serving readiness, committed
-and applied positions, apply lag, membership index, voters, learners and retired
-IDs. It exposes no keys or values. Followers can answer status. A separate admin worker keeps status responsive
-while application recovery scans tenants. Unexpected recovery-worker exit revokes
-admission; shutdown cancels recovery between database operations.
-
-To replace a voter, deploy the planned learner's endpoint to every peer directory,
-start it from the original seed and ask the current serving leader to add it:
-
-```sh
-mako-storage-ops replica --socket=/run/mako-data-plane-replica/admin.sock \
-  --action=add_learner --replica-id=4 --term=7 --membership-index=12 \
+membership_position() {
+  replica --action=status | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+if not s["ok"] or not s["serving"] or s["leader_id"] != s["replica_id"]:
+    sys.exit("run on the recovered leader")
+print(s["term"], s["membership_index"])'
+}
+position=$(membership_position) &&
+replica --action=add_learner --replica-id=2 \
+  --raft-address=10.0.0.2:9200 --transaction-address=10.0.0.2:9300 \
+  --term="${position% *}" --membership-index="${position#* }" \
   --confirm=CHANGE_MEMBERSHIP
 ```
 
-Read fresh status before each operation. Use `--action=promote` after catch-up,
-then `--action=remove` for the old voter, supplying the current term and membership
-index each time. Promotion is refused until Raft's catch-up requirements hold.
-Removed IDs cannot be reused. An incomplete result may already have committed;
-inspect membership before retrying. An obsolete term or membership index cannot
-silently overwrite a newer change.
+Wait until `learners` contains 2 and `peers` shows the correct address pair.
+Generate the new server's bootstrap file from committed status. Include the
+current voters and the new server. The learner itself stays out of
+`initial_voters`.
 
-### Routing and validation scope
+```sh
+replica --action=status | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+node = int(sys.argv[1])
+if not s["ok"] or not s["serving"] or node not in s["learners"]:
+    sys.exit("confirm the learner on the serving leader")
+ids = set(s["voters"]) | {node}
+peers = [p for p in s["peers"] if p["id"] in ids]
+if {p["id"] for p in peers} != ids:
+    sys.exit("incomplete peer directory")
+with open(f"learner-{node}.json", "x") as out:
+    json.dump(dict(group_id=s["group_id"], replica_id=node,
+                   initial_voters=s["voters"], peers=peers,
+                   admin_socket="/run/mako-data-plane-replica/admin.sock"), out)' 2
+```
 
-Leadership is per database group, not per Cloud site. Route each service's traffic
-to its own ready leader. Existing private HTTP clients remain loopback-oriented;
-a deployment spanning hosts needs local routing proxies or tunnels to the elected
-service leaders. This change supplies the linked replication lifecycle, not a
-cross-site service discovery system or SQLite failover. It does not deploy a
-replicated topology automatically.
+Install `learner-2.json` as `/etc/mako/data-plane-raft.json` on **server 2**.
+Mount a new empty volume there, give the service ownership and provision it
+once. Use the same service and database identity as on server 1.
 
-Development coverage includes independently linked Cloud application processes,
-local-to-Raft seeding, follower startup, sequencer recovery, leader and quorum loss,
-restart and learner promotion/removal through the operator API. The data-plane
-follower graph and HTTP admission gate also have separate tests. Run native cases
-with Mako's fresh-process runner. These results do not replace the outstanding
-Mako-engine production qualification gate or weekly performance/soak measurements.
+```sh
+mako-storage-ops provision --database-path=/var/lib/mako/rocksdb \
+  --service=mako-data-plane --database-id=mako-data-plane-us-east-1 \
+  --confirm=PROVISION
+export MAKO_RAFT_CONFIG_FILE=/etc/mako/data-plane-raft.json
+export MAKO_ROCKSDB_PATH=/var/lib/mako/rocksdb
+```
 
-The [development validation record](evidence/embedded-raft/README.md) contains the
-published engine revision, exact test scope and compressed logs.
+Start the service on server 2 with its normal configuration and these
+environment variables. Leave its database empty for the engine to install the
+leader's snapshot and copy the log. Never copy the founder's files into it.
+Watch `awaiting_snapshot`, `receiving_snapshot_index` and
+`installed_snapshot_index` on the learner.
+
+### Promote a learner and remove a server
+
+On the leader inspect `learner_status`. It reports the matched index, entries
+and bytes behind, recent contact, snapshot progress and `ready`. Request
+promotion with a fresh term and membership index.
+
+```sh
+replica --action=status
+position=$(membership_position) &&
+replica --action=promote --replica-id=2 \
+  --term="${position% *}" --membership-index="${position#* }" \
+  --confirm=CHANGE_MEMBERSHIP
+```
+
+The engine decides when the learner is close enough. By default it must be
+within both 2 MiB and 5,000 log entries, have responded within the election
+timeout and have the needed snapshot. The promoted voter can copy the remaining
+entries while writes continue. A membership call waits up to two seconds.
+An incomplete call may already have committed. Inspect the current leader's
+status before retrying, including after cancellation. If the leader trimmed
+needed entries, let Mako send another snapshot.
+
+Confirm server 2 in `voters`, then repeat the add, file generation, empty
+provision and promotion for server 3 at `10.0.0.3:9200` and
+`10.0.0.3:9300`. The new file will now list both 1 and 2 as initial voters.
+Confirm all three voters before relying on one-failure tolerance.
+
+To replace server 2 in that group, **first add and promote server 4**. Confirm
+it can participate and check quorum. Run removal on the current serving
+leader using the old member's ID.
+
+```sh
+replica --action=status
+position=$(membership_position) &&
+replica --action=remove --replica-id=2 \
+  --term="${position% *}" --membership-index="${position#* }" \
+  --confirm=CHANGE_MEMBERSHIP
+replica --action=status
+```
+
+Confirm `voters` contains 1, 3 and 4 and `removed` contains 2 before retiring
+the old process. Removed IDs cannot be reused. A group admits up to 256 distinct
+server IDs over its lifetime. Keep the old volume isolated.
+
+### Routing and diagnosis
+
+Route each service to its own ready leader. Followers and learners can open
+before quorum. Their `/healthz` remains live, `/readyz` returns 503 and
+requests stop before application handlers. On a new term the recovery worker
+drains ordinary writes, resolves pending decisions, reloads accounting, repairs
+sequencers and rechecks authority before admitting requests. Each transaction
+and retained read also checks its own term. Losing quorum, worker failure or
+shutdown closes admission. A separate worker keeps operator status available.
+
+If progress stops, check `healthy`, `stalled`, `contact_age_ms` and
+`peer_errors` on each server. Compare committed and applied indexes, the
+checkpoint index, `retained_log_bytes` and `checkpoint_error`. Verify quorum,
+disk capacity, latency and both private endpoints before retrying. Preserve
+the original volume on an identity, history or missing-image error. Never
+reprovision a failed member under its old ID.
+
+Existing private HTTP clients use loopback. A deployment across hosts needs
+local routing proxies or tunnels to reach each elected service leader. Quota
+and sampling work runs only with storage admission. Replicated custom-domain
+and browser-origin checks read committed state. External side effects still
+require durable claims and idempotency.
+
+The process test in `crates/mako-storage/tests/embedded_replication.rs` covers
+in-place growth, offline promotion refusal, quorum loss, restart, replacement
+and stale membership requests. The data-plane graph tests overwrite a fixed
+set of canonical documents for one minute on one and three servers. They check
+retained row estimates, table and memory bytes, checkpoint advancement, log
+size and the latest values. The [earlier development record](evidence/embedded-raft/README.md)
+describes its own engine revision. Release qualification and weekly soak and
+performance gates remain separate.

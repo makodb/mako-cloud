@@ -3,6 +3,31 @@ use crate::{ConfigDiagnostic, invalid};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io::Read, net::SocketAddr, path::Path};
 
+fn invalid_endpoint(index: usize, field: &str) -> ConfigDiagnostic {
+    invalid(
+        &format!("storage.replication.peers[{index}].{field}"),
+        "expected a distinct unicast IPv4 address with a nonzero port",
+    )
+}
+
+// SocketAddr rejects hostnames, missing ports and malformed literals before
+// validate() can run. Recover the offending field without printing the input.
+pub(super) fn endpoint_error(replication: &serde_json::Value) -> Option<ConfigDiagnostic> {
+    for (index, peer) in replication.get("peers")?.as_array()?.iter().enumerate() {
+        for field in ["raft_address", "transaction_address"] {
+            if peer
+                .get(field)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<std::net::SocketAddrV4>().ok())
+                .is_none()
+            {
+                return Some(invalid_endpoint(index, field));
+            }
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplicaPeerSettings {
@@ -27,7 +52,7 @@ impl ReplicationSettings {
         let error = || {
             invalid(
                 "storage.replication",
-                "cannot read a valid bounded replica configuration",
+                "expected a readable replica file up to 64 KiB with numeric IPv4:port endpoints",
             )
         };
         if !path.is_absolute() {
@@ -41,7 +66,13 @@ impl ReplicationSettings {
         if bytes.len() > 65536 {
             return Err(error());
         }
-        let settings: Self = serde_json::from_slice(&bytes).map_err(|_| error())?;
+        let settings: Self = serde_json::from_slice(&bytes).map_err(|_| {
+            serde_json::from_slice(&bytes)
+                .ok()
+                .as_ref()
+                .and_then(endpoint_error)
+                .unwrap_or_else(error)
+        })?;
         settings.validate()?;
         Ok(settings)
     }
@@ -57,22 +88,27 @@ impl ReplicationSettings {
             || self.peers.is_empty()
             || self.peers.len() > 1024
             || self.initial_voters.is_empty()
+            || self.initial_voters.len() > 256
         {
             return Err(error());
         }
         let mut ids = BTreeSet::new();
         let mut endpoints = BTreeSet::new();
-        for peer in &self.peers {
+        for (index, peer) in self.peers.iter().enumerate() {
             if peer.id == u16::MAX || !ids.insert(peer.id) {
                 return Err(error());
             }
-            for address in [peer.raft_address, peer.transaction_address] {
-                if address.port() == 0
+            for (field, address) in [
+                ("raft_address", peer.raft_address),
+                ("transaction_address", peer.transaction_address),
+            ] {
+                if !address.is_ipv4()
+                    || address.port() == 0
                     || address.ip().is_unspecified()
                     || address.ip().is_multicast()
                     || !endpoints.insert(address)
                 {
-                    return Err(error());
+                    return Err(invalid_endpoint(index, field));
                 }
             }
         }
@@ -129,6 +165,30 @@ mod tests {
         let mut s = settings();
         s.initial_voters.push(1);
         assert!(s.validate().is_err());
+        for address in [
+            "[::1]:9001",
+            "[::ffff:127.0.0.1]:9001",
+            "127.0.0.1:0",
+            "0.0.0.0:9001",
+            "224.0.0.1:9001",
+        ] {
+            let mut s = settings();
+            s.peers[0].raft_address = address.parse().unwrap();
+            let error = s.validate().unwrap_err();
+            assert_eq!(error.field, "storage.replication.peers[0].raft_address");
+            assert!(error.message.contains("IPv4"));
+            let mut s = settings();
+            s.peers[1].transaction_address = address.parse().unwrap();
+            assert_eq!(
+                s.validate().unwrap_err().field,
+                "storage.replication.peers[1].transaction_address"
+            );
+        }
+        for address in ["localhost:9001", "127.0.0.1", "127.0.0.1:65536"] {
+            let mut value = serde_json::to_value(settings()).unwrap();
+            value["peers"][0]["raft_address"] = serde_json::json!(address);
+            assert!(serde_json::from_value::<ReplicationSettings>(value).is_err());
+        }
         let mut value = serde_json::to_value(settings()).unwrap();
         value["remote_database_url"] = serde_json::json!("bad");
         assert!(serde_json::from_value::<ReplicationSettings>(value).is_err());

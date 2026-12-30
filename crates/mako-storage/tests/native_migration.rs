@@ -1,4 +1,7 @@
-use mako_storage::{ProductionVolumeIdentity, VolumeMarker, VolumeState, read_volume_marker};
+use mako_storage::{
+    ProductionVolumeIdentity, RocksDbAdapter, RocksDbConfig, StorageErrorKind, VolumeMarker,
+    VolumeState, read_volume_marker,
+};
 use std::{fs, process::Command};
 use tempfile::TempDir;
 fn fixture() -> (TempDir, ProductionVolumeIdentity) {
@@ -32,37 +35,87 @@ fn run(path: &std::path::Path, extra: &[&str]) -> std::process::Output {
         .output()
         .unwrap()
 }
+// A rejected legacy operation must preserve the exact file inventory, including
+// hidden files, the old receipt and any interrupted move.
+fn inventory(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(inventory(&path));
+            files.insert(path, Vec::new());
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            files.insert(path, bytes);
+        }
+    }
+    files
+}
+
 #[test]
-fn migration_preserves_binary_rows_and_restarts_without_copying() {
+fn local_open_refuses_an_old_bytewise_image_without_creating_a_journal() {
+    let root = TempDir::new().unwrap();
+    let data = root.path().join("data");
+    {
+        let db = rocksdb::DB::open_default(&data).unwrap();
+        db.put(b"old", b"preserve").unwrap();
+    }
+    let original = inventory(root.path());
+    let error = RocksDbAdapter::open(RocksDbConfig::new(data)).unwrap_err();
+    assert!(!error.retryable);
+    assert_eq!(error.kind, StorageErrorKind::Unsupported);
+    assert!(error.message.contains("format"), "{error}");
+    assert_eq!(inventory(root.path()), original);
+}
+
+#[test]
+fn local_open_rejects_a_journal_from_another_database_before_replay() {
+    let root = TempDir::new().unwrap();
+    let left = root.path().join("left");
+    let right = root.path().join("right");
+    for data in [&left, &right] {
+        drop(RocksDbAdapter::open(RocksDbConfig::new(data)).unwrap());
+    }
+    let log = |name: &str| root.path().join(format!("{name}.mako/node/log"));
+    fs::rename(log("left"), root.path().join("held")).unwrap();
+    fs::rename(log("right"), log("left")).unwrap();
+    let original = inventory(root.path());
+    let error = RocksDbAdapter::open(RocksDbConfig::new(left)).unwrap_err();
+    assert!(!error.retryable);
+    assert_eq!(error.kind, StorageErrorKind::Corruption);
+    assert!(error.message.contains("journal"), "{error}");
+    assert_eq!(inventory(root.path()), original);
+}
+
+#[test]
+fn legacy_native_volume_is_refused_without_moving_or_rewriting_rows() {
     let (root, _) = fixture();
-    assert!(run(root.path(), &["--dry-run"]).status.success());
-    assert!(!run(root.path(), &[]).status.success());
-    for _ in 0..2 {
-        let result = run(root.path(), &["--confirm=MIGRATE_NATIVE"]);
+    let original = inventory(root.path());
+    for args in [
+        &["--dry-run"][..],
+        &[],
+        &["--confirm=MIGRATE_NATIVE"],
+        &["--confirm=MIGRATE_NATIVE"],
+    ] {
+        let result = run(root.path(), args);
+        assert!(!result.status.success());
         assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
+            String::from_utf8_lossy(&result.stderr).contains("unsupported legacy volume format")
         );
-        let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-        assert_eq!(receipt["before"], receipt["after"]);
-        assert_eq!(receipt["after"]["rows"], 2);
+        assert_eq!(inventory(root.path()), original);
     }
     let marker = read_volume_marker(root.path()).unwrap();
     assert_eq!(marker.state, VolumeState::Fenced);
-    assert_eq!(marker.database_format_version, 2);
-    assert!(root.path().join("data/CURRENT").is_file());
-    assert!(root.path().join("data.mako/node/log/FORMAT").is_file());
-    let db = mako_storage::RocksDbAdapter::open(mako_storage::RocksDbConfig::new(
-        root.path().join("data"),
-    ))
-    .unwrap();
-    use mako_storage::KvAdapter;
+    assert_eq!(marker.database_format_version, 1);
+    let db =
+        rocksdb::DB::open_for_read_only(&rocksdb::Options::default(), root.path(), false).unwrap();
     assert_eq!(
-        futures::executor::block_on(db.get(b"\0raw\xff")).unwrap(),
+        db.get(b"\0raw\xff").unwrap(),
         Some(b"original value".to_vec())
     );
+    assert_eq!(db.get(b"large").unwrap(), Some(vec![7; 1024 * 1024]));
 }
+
 #[test]
 fn migration_refuses_active_owner_and_unknown_identity() {
     let (root, _) = fixture();
@@ -97,7 +150,7 @@ fn migration_refuses_active_owner_and_unknown_identity() {
 }
 
 #[test]
-fn migration_resumes_an_interrupted_move_and_rejects_a_missing_file() {
+fn interrupted_legacy_move_is_preserved_with_and_without_a_missing_file() {
     let (root, identity) = fixture();
     let db = rocksdb::DB::open(&rocksdb::Options::default(), root.path()).unwrap();
     let mut hash = blake3::Hasher::new();
@@ -118,17 +171,11 @@ fn migration_resumes_an_interrupted_move_and_rejects_a_missing_file() {
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .filter(|f| f != "mako-volume.json")
         .collect::<Vec<_>>();
-    let journal = mako_storage::NativeMigration {
-        version: 1,
-        identity,
-        files: files.clone(),
-        before: mako_storage::NativeInventory {
-            rows,
-            bytes,
-            blake3: hash.finalize().to_hex().to_string(),
-        },
-        after: None,
-    };
+    let journal = serde_json::json!({
+        "version": 1, "identity": identity, "files": files,
+        "before": { "rows": rows, "bytes": bytes, "blake3": hash.finalize().to_hex().to_string() },
+        "after": null,
+    });
     fs::write(
         root.path().join("mako-native-migration.json"),
         serde_json::to_vec(&journal).unwrap(),
@@ -143,6 +190,7 @@ fn migration_resumes_an_interrupted_move_and_rejects_a_missing_file() {
     let withheld = root.path().join(&files[1]);
     let held = fs::read(&withheld).unwrap();
     fs::remove_file(&withheld).unwrap();
+    let missing = inventory(root.path());
     assert!(
         !run(root.path(), &["--confirm=MIGRATE_NATIVE"])
             .status
@@ -154,11 +202,10 @@ fn migration_resumes_an_interrupted_move_and_rejects_a_missing_file() {
             .database_format_version,
         1
     );
+    assert_eq!(inventory(root.path()), missing);
     fs::write(withheld, held).unwrap();
+    let complete = inventory(root.path());
     let result = run(root.path(), &["--confirm=MIGRATE_NATIVE"]);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    assert!(!result.status.success());
+    assert_eq!(inventory(root.path()), complete);
 }

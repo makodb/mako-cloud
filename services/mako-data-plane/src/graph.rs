@@ -80,6 +80,7 @@ impl StorageOwner {
                 format!("{}-{}", config.service.name(), config.region),
             )?;
             return block_on(ProductionRocksDb::open(ProductionRocksDbConfig {
+                cleanup: Some(config.rocksdb.cleanup),
                 replication: config.rocksdb.replication.clone(),
                 database_path: config.rocksdb.path.clone(),
                 identity,
@@ -95,6 +96,7 @@ impl StorageOwner {
         }
 
         let mut rocks = RocksDbConfig::new(&config.rocksdb.path);
+        rocks.cleanup = Some(config.rocksdb.cleanup);
         rocks.replication = config.rocksdb.replication.clone();
         rocks.minimum_durability = Durability::Sync;
         rocks.maximum_batch_operations = config.rocksdb.maximum_batch_operations;
@@ -1528,7 +1530,9 @@ impl fmt::Display for DataPlaneGraphError {
             Self::MissingKeyMaterial => "data-plane protected key material is unavailable",
             Self::InvalidKeyMaterial => "data-plane protected key material is invalid",
             Self::StorageNotReady => "data-plane storage dependencies are not ready",
-            Self::Storage(_) => "data-plane storage could not be opened",
+            Self::Storage(error) => {
+                return write!(formatter, "data-plane storage could not be opened: {error}");
+            }
             Self::Audit(_) => "data-plane audit storage could not be composed",
             Self::Redaction(_) => "data-plane telemetry redaction could not be composed",
             Self::AccessToken(_) => "data-plane token issuance could not be configured",
@@ -1811,6 +1815,9 @@ pub(crate) mod test_support {
         )
     }
 }
+
+#[cfg(test)]
+mod storage_growth;
 
 #[cfg(test)]
 mod tests {

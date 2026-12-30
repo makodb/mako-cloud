@@ -140,7 +140,7 @@ validate_configuration_snapshot() { "$MAKO_TEST_EVENT" validate-configuration; }
 snapshot_current_configuration() { "$MAKO_TEST_EVENT" snapshot-configuration; }
 restore_release_configuration() { "$MAKO_TEST_EVENT" restore-configuration; }
 transition_storage() { "$MAKO_TEST_EVENT" "$2"; }
-migrate_legacy_storage() { "$MAKO_TEST_EVENT" migrate; }
+require_fenced_storage() { "$MAKO_TEST_EVENT" verify-fenced-format; }
 install_release_runtime_worker() { "$MAKO_TEST_EVENT" runtime-worker; }
 wait_for_readiness() { "$MAKO_TEST_EVENT" readiness; [[ "$MAKO_TEST_FAIL_READINESS" != true ]]; }
 prune_releases() { "$MAKO_TEST_EVENT" prune; }
@@ -199,7 +199,7 @@ for (const kind of ["upgrade", "rollback"]) {
         ...(kind === "rollback" ? ["validate-configuration"] : []),
         "snapshot-configuration",
         "fence",
-        "migrate",
+        "verify-fenced-format",
         ...(kind === "rollback" ? ["restore-configuration"] : []),
         "runtime-worker",
         "activate",

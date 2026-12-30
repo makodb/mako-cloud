@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub const MARKER_VERSION: u32 = 1;
-pub const DATABASE_FORMAT_VERSION: u32 = 2;
+pub const DATABASE_FORMAT_VERSION: u32 = 3;
 pub const MARKER_FILE_NAME: &str = "mako-volume.json";
 const MARKER_TEMP_FILE_NAME: &str = ".mako-volume.json.tmp";
 
@@ -58,6 +58,9 @@ impl ProductionVolumeIdentity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VolumeState {
+    /// An operator reserved an empty volume for its first engine open.
+    Fresh,
+    /// The engine has created its image and journal. Recovery may still be pending.
     Provisioned,
     Active,
     Fenced,
@@ -75,6 +78,9 @@ pub struct VolumeMarker {
 
 #[derive(Clone, Debug)]
 pub struct ProductionRocksDbConfig {
+    /// Services supply their effective settings. Offline recovery passes None
+    /// to retain history and leave the saved checkpoint threshold alone.
+    pub cleanup: Option<mako_config::CleanupSettings>,
     pub replication: Option<mako_config::ReplicationSettings>,
     pub database_path: PathBuf,
     pub identity: ProductionVolumeIdentity,
@@ -135,7 +141,10 @@ impl ProductionRocksDb {
         validate_production_config(&config)?;
         let mut marker = read_volume_marker(&config.database_path)?;
         validate_marker(&marker, &config.identity)?;
-        if !matches!(marker.state, VolumeState::Provisioned | VolumeState::Active) {
+        if !matches!(
+            marker.state,
+            VolumeState::Fresh | VolumeState::Provisioned | VolumeState::Active
+        ) {
             return Err(StorageError::new(
                 StorageErrorKind::Unavailable,
                 "production_open",
@@ -192,30 +201,42 @@ impl ProductionRocksDb {
                 }
             }
         }
-        if marker.state == VolumeState::Active
-            && (!config.database_path.join("data/CURRENT").is_file()
-                || !config
-                    .database_path
-                    .join("data.mako/node/log/FORMAT")
-                    .is_file())
+        let data = config.database_path.join("data");
+        let control = config.database_path.join("data.mako");
+        // Never infer permission to create from missing files. Only the
+        // operator's fresh marker can authorize the very first open. Mako
+        // verifies its own interrupted-creation record before resuming.
+        let fresh = marker.state == VolumeState::Fresh;
+        let create = fresh && !data.exists() && !control.exists();
+        let resuming = fresh && control.join("ADOPTING").is_file();
+        if !create
+            && !resuming
+            && (!data.join("CURRENT").is_file()
+                || !control.join("CURRENT").is_file()
+                || !control.join("node/log/FORMAT").is_file())
         {
             return Err(StorageError::new(
                 StorageErrorKind::Unavailable,
                 "production_open",
                 false,
-                "active volume is missing its RocksDB image or Mako transaction log",
+                "volume is missing its RocksDB image or Mako transaction log, refusing to initialize empty storage",
             ));
         }
         let started = Instant::now();
-        let mut rocks_config = RocksDbConfig::new(config.database_path.join("data"));
+        let mut rocks_config = RocksDbConfig::new(data);
+        rocks_config.cleanup = config.cleanup;
         rocks_config.replication = config.replication.clone();
-        rocks_config.create_if_missing = marker.state == VolumeState::Provisioned;
+        rocks_config.create_if_missing = create;
         rocks_config.minimum_durability = Durability::Sync;
         rocks_config.maximum_batch_operations = config.maximum_batch_operations;
         rocks_config.maximum_scan_items = config.maximum_scan_items;
         rocks_config.transaction_lock_timeout = config.transaction_lock_timeout;
         rocks_config.transaction_expiration = config.transaction_expiration;
         let adapter = RocksDbAdapter::open(rocks_config)?;
+        if fresh {
+            marker.state = VolumeState::Provisioned;
+            write_volume_marker(&config.database_path, &marker, false)?;
+        }
         let replicated = adapter.is_replicated();
         let recovery = if replicated {
             SequencerRecoveryReport::default()
@@ -596,7 +617,7 @@ pub fn provision_production_volume(
         marker_version: MARKER_VERSION,
         database_format_version: DATABASE_FORMAT_VERSION,
         identity,
-        state: VolumeState::Provisioned,
+        state: VolumeState::Fresh,
     };
     write_volume_marker(database_path, &marker, true)?;
     Ok(marker)
@@ -627,7 +648,11 @@ pub fn fence_production_volume(
     transition_volume_state(
         database_path,
         expected_identity,
-        &[VolumeState::Provisioned, VolumeState::Active],
+        &[
+            VolumeState::Fresh,
+            VolumeState::Provisioned,
+            VolumeState::Active,
+        ],
         VolumeState::Fenced,
     )
 }
@@ -665,7 +690,7 @@ fn transition_volume_state(
     Ok(marker)
 }
 
-pub(crate) fn write_volume_marker(
+fn write_volume_marker(
     database_path: &Path,
     marker: &VolumeMarker,
     create_new: bool,
@@ -727,7 +752,10 @@ fn validate_marker(
             StorageErrorKind::Unsupported,
             "volume_marker",
             false,
-            "volume marker or database format version is unsupported",
+            format!(
+                "unsupported volume marker or database format {} (expected {DATABASE_FORMAT_VERSION}), preserve this volume and provision a new one",
+                marker.database_format_version
+            ),
         ));
     }
     if &marker.identity != expected_identity {

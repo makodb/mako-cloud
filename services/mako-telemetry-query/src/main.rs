@@ -45,11 +45,26 @@ const MAX_CROSS_CHECK_RECORDS: usize = 20_000;
 const KEYSPACE: &[u8] = b"\0mako/telemetry/v1/";
 const CHECKPOINT_KEYSPACE: &[u8] = b"\0mako/telemetry-checkpoint/v1/";
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("telemetry service failed: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     let config = ServiceConfig::from_environment()?;
+    println!(
+        "startup configuration valid: service={COMPONENT} {}",
+        config.cleanup
+    );
     let credential = TelemetryCredential::read(&config.credential_path)?;
     let identity = ProductionVolumeIdentity::new(COMPONENT, &config.database_id)?;
     let storage = block_on(ProductionRocksDb::open(ProductionRocksDbConfig {
+        cleanup: Some(config.cleanup),
         replication: config.replication.clone(),
         database_path: config.database_path.clone(),
         identity,
@@ -80,6 +95,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 #[derive(Clone, Debug)]
 struct ServiceConfig {
+    cleanup: mako_config::CleanupSettings,
     replication: Option<mako_config::ReplicationSettings>,
     bind: SocketAddr,
     region: String,
@@ -92,10 +108,9 @@ struct ServiceConfig {
 }
 
 impl ServiceConfig {
-    fn from_environment() -> Result<Self, ServiceError> {
-        let bind = required_environment("MAKO_TELEMETRY_QUERY_BIND")?
-            .parse::<SocketAddr>()
-            .map_err(|_| ServiceError::InvalidConfiguration)?;
+    fn from_environment() -> Result<Self, Box<dyn Error>> {
+        let bind =
+            mako_config::server_bind_address(&required_environment("MAKO_TELEMETRY_QUERY_BIND")?)?;
         let region = required_environment("MAKO_TELEMETRY_REGION")?;
         let retention_seconds = parse_u64("MAKO_TELEMETRY_RETENTION_SECONDS")?;
         let database_path = PathBuf::from(required_environment("MAKO_TELEMETRY_DATABASE_PATH")?);
@@ -119,13 +134,13 @@ impl ServiceConfig {
             || disk_critical_free_bytes == 0
             || disk_warning_free_bytes <= disk_critical_free_bytes
         {
-            return Err(ServiceError::InvalidConfiguration);
+            return Err(ServiceError::InvalidConfiguration.into());
         }
         let replication = env::var_os("MAKO_RAFT_CONFIG_FILE")
             .map(|path| mako_config::ReplicationSettings::read(Path::new(&path)))
-            .transpose()
-            .map_err(|_| ServiceError::InvalidConfiguration)?;
+            .transpose()?;
         Ok(Self {
+            cleanup: mako_config::ConfigLoader::from_process().rocksdb_cleanup()?,
             replication,
             bind,
             region,

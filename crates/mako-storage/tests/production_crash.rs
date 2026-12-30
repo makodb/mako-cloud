@@ -1,8 +1,10 @@
 use std::{
     fs,
+    io::{BufRead, BufReader},
     num::NonZeroUsize,
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -20,6 +22,7 @@ fn identity() -> ProductionVolumeIdentity {
 
 fn config(path: impl Into<PathBuf>) -> ProductionRocksDbConfig {
     ProductionRocksDbConfig {
+        cleanup: Some(Default::default()),
         replication: None,
         database_path: path.into(),
         identity: identity(),
@@ -55,12 +58,20 @@ fn database_recovers_after_process_exit_during_compaction_pressure() {
 }
 
 fn run_helper(mode: &str, path: &Path) {
-    let status = Command::new(env!("CARGO_BIN_EXE_mako-storage-crash-helper"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mako-storage-crash-helper"))
         .arg(mode)
         .arg(path)
-        .status()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
         .expect("run crash helper");
-    assert!(status.success(), "crash helper failed: {status}");
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).expect("wait for crash point");
+    assert_eq!(line.trim(), "ready-to-crash", "helper missed crash point");
+    child.kill().expect("kill without running exit handlers");
+    let status = child.wait().expect("reap crash helper");
+    assert_eq!(status.signal(), Some(9), "crash helper failed: {status}");
 }
 
 fn assert_sentinel(path: &Path) {

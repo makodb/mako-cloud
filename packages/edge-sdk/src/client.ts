@@ -527,6 +527,7 @@ const ERROR_CODES: readonly string[] = [
   "conflict",
   "schema_mismatch",
   "checkpoint_expired",
+  "snapshot_too_old",
   "rate_limited",
   "quota_exceeded",
   "unavailable",

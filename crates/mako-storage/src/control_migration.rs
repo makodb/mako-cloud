@@ -790,7 +790,6 @@ fn corrupt(operation: &'static str, message: &'static str) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RocksDbAdapter, RocksDbConfig};
     use tempfile::TempDir;
 
     const SOURCE_DIGEST: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -799,13 +798,18 @@ mod tests {
 
     fn migration_fixture(directory: &TempDir, suffix: &str) -> ControlMigrationPlan {
         let source = directory.path().join(format!("source-{suffix}"));
-        let rocks = RocksDbAdapter::open(RocksDbConfig::new(&source)).expect("open source");
-        let mut batch = WriteBatch::new();
-        batch.put(
-            TenantKeyspace::system_key("control/projects", "prj_fault").expect("control key"),
-            br#"{"state":"active"}"#,
-        );
-        block_on(rocks.write(batch, Durability::Sync)).expect("seed source");
+        // This migration consumes historical, bytewise control-plane
+        // checkpoints. A timestamped tenant database is a different format.
+        let rocks = DB::open_default(&source).expect("open source");
+        let mut options = rocksdb::WriteOptions::default();
+        options.set_sync(true);
+        rocks
+            .put_opt(
+                TenantKeyspace::system_key("control/projects", "prj_fault").expect("control key"),
+                br#"{"state":"active"}"#,
+                &options,
+            )
+            .expect("seed source");
         drop(rocks);
         write_control_checkpoint_fence(&source, SOURCE_DIGEST).expect("fence source");
         let root = directory.path().join(suffix);
@@ -841,8 +845,10 @@ mod tests {
         .enumerate()
         {
             let plan = migration_fixture(&directory, &format!("stage-{index}"));
+            let mut injected = false;
             let error = migrate_control_rocks_to_sqlite_with(&plan, |stage| {
                 if stage == fault {
+                    injected = true;
                     Err(unavailable(
                         "control_migrate",
                         "injected migration interruption",
@@ -852,6 +858,7 @@ mod tests {
                 }
             })
             .expect_err("injected stage must fail");
+            assert!(injected, "migration did not reach {fault:?}");
             assert_eq!(error.kind, StorageErrorKind::Unavailable);
             assert!(!plan.final_target.exists(), "{fault:?} published a target");
             assert!(!plan.receipt_path.exists(), "{fault:?} published a receipt");

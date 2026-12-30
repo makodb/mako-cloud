@@ -133,7 +133,7 @@ fn handle_get(
             scoped
                 .get_document_authorized(&document_id, &authorizer)
                 .await
-                .map_err(|_| unavailable(request, "document storage is unavailable"))?
+                .map_err(|error| read_error(request, &error, "document storage is unavailable"))?
         } else {
             let access = verify_bearer(graph, &tenant, request, now).await?;
             charge_document(graph, &tenant, request, now).await?;
@@ -145,7 +145,7 @@ fn handle_get(
             let document = scoped
                 .get_document_authorized(&document_id, &authorizer)
                 .await
-                .map_err(|_| unavailable(request, "document storage is unavailable"))?;
+                .map_err(|error| read_error(request, &error, "document storage is unavailable"))?;
             append_document_audit(
                 graph,
                 &tenant,
@@ -1044,6 +1044,31 @@ fn required_index_message(shape: &mako_documents::RequiredIndexShape) -> String 
     )
 }
 
+/// Only a read can be restarted this way. Keep the public explanation
+/// independent of engine diagnostics, including errors wrapped by sync.
+pub(crate) fn read_error(
+    request: &HttpRequest,
+    error: &(dyn std::error::Error + 'static),
+    fallback: &'static str,
+) -> HttpApiError {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(storage) = error.downcast_ref::<mako_storage::StorageError>()
+            && storage.kind == mako_storage::StorageErrorKind::SnapshotTooOld
+        {
+            return HttpApiError::new(
+                503,
+                ErrorCode::SnapshotTooOld,
+                "snapshot too old: restart the read with a fresh snapshot",
+                request.request_id(),
+                RetryAdvice::Immediate,
+            );
+        }
+        cause = error.source();
+    }
+    unavailable(request, fallback)
+}
+
 fn map_query_error(
     request: &HttpRequest,
     error: &mako_documents::TrustedQueryError,
@@ -1059,7 +1084,7 @@ fn map_query_error(
         mako_documents::TrustedQueryError::Storage(_)
         | mako_documents::TrustedQueryError::Document(_)
         | mako_documents::TrustedQueryError::CorruptIndexEntry => {
-            unavailable(request, "document query is unavailable")
+            read_error(request, error, "document query is unavailable")
         }
         // Every remaining refusal is the caller's to fix, so each one says
         // what to fix. One message for a dozen different mistakes left a
@@ -1270,6 +1295,27 @@ mod tests {
     use mako_documents::DocumentId;
 
     use super::percent_decode;
+
+    #[test]
+    fn expired_document_views_advise_a_fresh_read_without_storage_details() {
+        use mako_api::{ErrorCode, RetryAdvice};
+        use mako_documents::TrustedQueryError;
+        use mako_service_runtime::{HttpMethod, HttpRequest};
+        use mako_storage::{StorageError, StorageErrorKind};
+
+        let request = HttpRequest::for_test(HttpMethod::Post, "/query", vec![], vec![], None);
+        let failure = |kind| {
+            TrustedQueryError::Storage(StorageError::new(kind, "scan", true, "private details"))
+        };
+        let expired = super::map_query_error(&request, &failure(StorageErrorKind::SnapshotTooOld));
+        let error = &expired.envelope().error;
+        assert_eq!(error.code, ErrorCode::SnapshotTooOld);
+        assert_eq!(error.retry, RetryAdvice::Immediate);
+        assert_eq!(error.request_id, request.request_id());
+        assert!(!error.message.contains("private"));
+        let session = super::map_query_error(&request, &failure(StorageErrorKind::SessionExpired));
+        assert_eq!(session.envelope().error.code, ErrorCode::Unavailable);
+    }
 
     #[test]
     fn a_functions_read_then_write_reserve_separately_and_a_retry_does_not() {

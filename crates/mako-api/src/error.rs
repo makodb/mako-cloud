@@ -20,6 +20,8 @@ pub enum ErrorCode {
     PreconditionFailed,
     SchemaMismatch,
     CheckpointExpired,
+    /// A read can restart from a fresh storage snapshot with its existing sync checkpoint.
+    SnapshotTooOld,
     RateLimited,
     QuotaExceeded,
     Unavailable,

@@ -45,7 +45,7 @@ use crate::{
         append_audit, append_audit_with_details, invalid, json, now_unix_seconds, parse_json,
         unauthenticated, unavailable,
     },
-    document_http::{active_collection_metadata, active_policy},
+    document_http::{active_collection_metadata, active_policy, read_error},
     explorer_metrics::GrantFailureClass,
 };
 
@@ -206,7 +206,7 @@ fn handle_get(
                     .await
             }
         }
-        .map_err(|_| unavailable(request, "explorer document storage is unavailable"))?
+        .map_err(|error| read_error(request, &error, "explorer document storage is unavailable"))?
         .filter(|document| !document.is_deleted())
         .ok_or_else(|| not_found(request))?;
         audit_use(
@@ -300,7 +300,7 @@ fn handle_browse(
                     .await
             }
         }
-        .map_err(|_| unavailable(request, "explorer browse is unavailable"))?;
+        .map_err(|error| read_error(request, &error, "explorer browse is unavailable"))?;
         let next_cursor = page
             .next_after()
             .map(|after| {
@@ -475,7 +475,7 @@ fn query_operation(
                 snapshot.trusted_query_authorized(&query, &authorizer).await
             }
         }
-        .map_err(|_| unavailable(request, "explorer query is unavailable"))?;
+        .map_err(|error| read_error(request, &error, "explorer query is unavailable"))?;
         audit_use(
             graph,
             request,
@@ -1428,7 +1428,7 @@ async fn resolve_snapshot(
         scoped
             .snapshot()
             .await
-            .map_err(|_| unavailable(request, "explorer snapshot is unavailable"))?,
+            .map_err(|error| read_error(request, &error, "explorer snapshot is unavailable"))?,
     );
     let handle = format!(
         "xsnap_{}",
@@ -1509,7 +1509,7 @@ async fn resolve_query_snapshot(
         scoped
             .snapshot()
             .await
-            .map_err(|_| unavailable(request, "explorer snapshot is unavailable"))?,
+            .map_err(|error| read_error(request, &error, "explorer snapshot is unavailable"))?,
     );
     let handle = format!(
         "xsnap_{}",

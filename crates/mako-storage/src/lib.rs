@@ -14,9 +14,6 @@ mod control_migration;
 mod error;
 mod key_codec;
 mod memory;
-mod native_migration;
-mod replica_seed;
-pub use replica_seed::seed_replica_volume;
 mod production;
 mod readiness;
 mod rocks;
@@ -39,9 +36,6 @@ pub use key_codec::{
     TenantKeyspace,
 };
 pub use memory::{FailurePoint, MemoryAdapter};
-pub use native_migration::{
-    NativeInventory, NativeMigration, inspect_native_migration, migrate_native_volume,
-};
 pub use production::{
     DATABASE_FORMAT_VERSION, MARKER_FILE_NAME, MARKER_VERSION, ProductionRocksDb,
     ProductionRocksDbConfig, ProductionStorageHealth, ProductionVolumeIdentity,

@@ -171,14 +171,12 @@ impl Drop for Owner {
 }
 
 impl RocksDbAdapter {
-    /// Replica observations are available even when application readiness is false.
+    /// Includes the group identity and log of a single server. Observations
+    /// are also available while application readiness is false.
     pub fn replica_status(&self) -> StorageResult<Option<mako_rocksdb::ReplicaStatus>> {
-        if self.config.replication.is_none() {
-            return Ok(None);
-        }
         self.db
             .replica_status()
-            .map(Some)
+            .map(|status| status.group_id.is_some().then_some(status))
             .map_err(|e| self.map_error("replica_status", e))
     }
     pub fn is_replicated(&self) -> bool {

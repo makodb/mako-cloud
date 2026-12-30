@@ -1700,6 +1700,18 @@ async fn execute_import_batch(
     })
 }
 
+// The worker must throw away the entire generation and start a fresh read.
+// Retrying this cursor could never produce a coherent export.
+fn expired_export_snapshot(request: &HttpRequest) -> HttpApiError {
+    HttpApiError::new(
+        409,
+        ErrorCode::CheckpointExpired,
+        "data-job snapshot expired, restart the export generation",
+        request.request_id(),
+        RetryAdvice::Never,
+    )
+}
+
 async fn execute_export_page(
     graph: &Arc<DataPlaneGraph>,
     export_snapshots: &ExportSnapshotRegistry,
@@ -1761,15 +1773,7 @@ async fn execute_export_page(
                     && entry.job_id == input.job_id
                     && entry.snapshot.snapshot_id() == cursor.snapshot_id
             })
-            .ok_or_else(|| {
-                HttpApiError::new(
-                    409,
-                    ErrorCode::CheckpointExpired,
-                    "data-job snapshot expired; restart the export generation",
-                    request.request_id(),
-                    RetryAdvice::Never,
-                )
-            })?;
+            .ok_or_else(|| expired_export_snapshot(request))?;
         entry.last_used = now;
         let after = DocumentId::parse(cursor.after_document_id)
             .map_err(|_| auth_http::invalid(request, "data-job cursor is invalid"))?;
@@ -1805,7 +1809,20 @@ async fn execute_export_page(
         );
         (handle, snapshot, None)
     };
-    let page = snapshot
+    let release = || -> Result<(), HttpApiError> {
+        let mut registry = export_snapshots
+            .lock()
+            .map_err(|_| auth_http::unavailable(request, "data-job snapshot is unavailable"))?;
+        // A concurrent restart can already have replaced this handle.
+        if registry
+            .get(&handle)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.snapshot, &snapshot))
+        {
+            registry.remove(&handle);
+        }
+        Ok(())
+    };
+    let page = match snapshot
         .browse_primary_keys(
             PrimaryKeyBrowseOptions::new(
                 NonZeroUsize::new(input.limit as usize).expect("validated export limit"),
@@ -1818,7 +1835,22 @@ async fn execute_export_page(
             None,
         )
         .await
-        .map_err(|_| auth_http::unavailable(request, "data-job export is unavailable"))?;
+    {
+        Ok(page) => page,
+        Err(mako_documents::DocumentReadError::Storage(error))
+            if error.kind == mako_storage::StorageErrorKind::SnapshotTooOld =>
+        {
+            // Renewing an idle lease cannot extend the engine's read lifetime.
+            release()?;
+            return Err(expired_export_snapshot(request));
+        }
+        Err(_) => {
+            return Err(auth_http::unavailable(
+                request,
+                "data-job export is unavailable",
+            ));
+        }
+    };
     let next_cursor = page
         .next_after()
         .map(|after| {
@@ -1831,10 +1863,7 @@ async fn execute_export_page(
         .transpose()
         .map_err(|_| auth_http::unavailable(request, "data-job cursor is unavailable"))?;
     if next_cursor.is_none() {
-        export_snapshots
-            .lock()
-            .map_err(|_| auth_http::unavailable(request, "data-job snapshot is unavailable"))?
-            .remove(&handle);
+        release()?;
     }
     let output = DataJobExportPageOutput {
         rows: page
@@ -2962,11 +2991,7 @@ mod export_lease_tests {
     };
     use serde_json::json;
 
-    #[test]
-    fn interrupted_export_can_restart_when_all_snapshot_slots_are_occupied() {
-        let directory = local_tempdir("data-job-export-leases");
-        let config = config_for(directory.path(), DeploymentEnvironment::Local);
-        let graph = Arc::new(DataPlaneGraph::open(&config).expect("graph"));
+    fn prepare_export(graph: &Arc<DataPlaneGraph>) -> HttpRequest {
         let own = tenant();
         let collection = CollectionId::parse("export_leases").unwrap();
         let scoped = graph
@@ -2985,20 +3010,6 @@ mod export_lease_tests {
             Vec::new(),
             None,
         );
-        let registry = Arc::new(Mutex::new(BTreeMap::new()));
-        let now = Instant::now();
-        let command = |number: u32, cursor: Option<String>| IdentityAdminCommand {
-            operation: IdentityAdminOperation::ExportDataJobPage,
-            actor_id: "data-job-worker".into(),
-            permissions: Default::default(),
-            input: serde_json::to_value(DataJobExportPageInput {
-                job_id: format!("djob_{number:032}"),
-                collection_id: "export_leases".into(),
-                cursor,
-                limit: 1,
-            })
-            .unwrap(),
-        };
         block_on(async {
             scoped
                 .install_collection_metadata(&metadata, Durability::Sync)
@@ -3023,9 +3034,71 @@ mod export_lease_tests {
                 })
                 .unwrap(),
             };
-            execute_import_batch(&graph, &request, &own, &seed)
+            execute_import_batch(graph, &request, &own, &seed)
                 .await
                 .unwrap();
+        });
+        request
+    }
+
+    fn command(number: u32, cursor: Option<String>) -> IdentityAdminCommand {
+        IdentityAdminCommand {
+            operation: IdentityAdminOperation::ExportDataJobPage,
+            actor_id: "data-job-worker".into(),
+            permissions: Default::default(),
+            input: serde_json::to_value(DataJobExportPageInput {
+                job_id: format!("djob_{number:032}"),
+                collection_id: "export_leases".into(),
+                cursor,
+                limit: 1,
+            })
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn engine_snapshot_expiry_restarts_an_export_before_its_idle_lease_ends() {
+        let directory = local_tempdir("data-job-export-expiry");
+        let mut config = config_for(directory.path(), DeploymentEnvironment::Local);
+        config.rocksdb.cleanup.max_snapshot_age_seconds = NonZeroU64::MIN;
+        let graph = Arc::new(DataPlaneGraph::open(&config).expect("graph"));
+        let request = prepare_export(&graph);
+        let registry = Arc::new(Mutex::new(BTreeMap::new()));
+        let now = Instant::now();
+        // Leave the registry clock fixed. Only the engine's read can expire.
+        let page = |cursor| {
+            block_on(execute_export_page(
+                &graph,
+                &registry,
+                &request,
+                &tenant(),
+                &command(1, cursor),
+                now,
+            ))
+            .map(|bytes| serde_json::from_slice::<DataJobExportPageOutput>(&bytes).unwrap())
+        };
+        let first = page(None).unwrap();
+        assert_eq!(first.rows, vec![json!({"id":"a"})]);
+        std::thread::sleep(Duration::from_millis(1100));
+        let error = page(Some(first.next_cursor.unwrap())).unwrap_err();
+        assert_eq!(error.envelope().error.code, ErrorCode::CheckpointExpired);
+        assert_eq!(error.envelope().error.retry, RetryAdvice::Never);
+        assert!(registry.lock().unwrap().is_empty());
+        let restarted = page(None).unwrap();
+        assert_ne!(restarted.snapshot, first.snapshot);
+        assert_eq!(restarted.rows, first.rows);
+    }
+
+    #[test]
+    fn interrupted_export_can_restart_when_all_snapshot_slots_are_occupied() {
+        let directory = local_tempdir("data-job-export-leases");
+        let config = config_for(directory.path(), DeploymentEnvironment::Local);
+        let graph = Arc::new(DataPlaneGraph::open(&config).expect("graph"));
+        let request = prepare_export(&graph);
+        let registry = Arc::new(Mutex::new(BTreeMap::new()));
+        let own = tenant();
+        let now = Instant::now();
+        block_on(async {
             let mut cursors = Vec::new();
             for number in 0..32 {
                 let page = execute_export_page(

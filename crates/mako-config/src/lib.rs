@@ -17,6 +17,8 @@ use std::{
 
 use serde::Deserialize;
 use url::Url;
+mod cleanup;
+pub use cleanup::CleanupSettings;
 mod replication;
 pub use replication::{ReplicaPeerSettings, ReplicationSettings};
 
@@ -64,6 +66,7 @@ impl ServiceKind {
 /// always upgraded to synchronous by the storage crate.
 #[derive(Clone, Debug)]
 pub struct ProductionRocksDbSettings {
+    pub cleanup: CleanupSettings,
     pub replication: Option<ReplicationSettings>,
     pub path: PathBuf,
     pub maximum_batch_operations: NonZeroUsize,
@@ -334,7 +337,11 @@ impl fmt::Display for StartupDiagnostic<'_> {
             } else {
                 "disabled"
             },
-        )
+        )?;
+        if self.config.control_sqlite.is_none() {
+            write!(formatter, " {}", self.config.rocksdb.cleanup)?;
+        }
+        Ok(())
     }
 }
 
@@ -452,6 +459,7 @@ impl ConfigLoader {
 
 #[derive(Debug)]
 struct RawConfig {
+    cleanup: cleanup::CleanupOverrides,
     replication: Option<ReplicationSettings>,
     environment: String,
     region: String,
@@ -543,6 +551,7 @@ struct RawConfig {
 impl RawConfig {
     fn defaults(service: ServiceKind) -> Self {
         Self {
+            cleanup: cleanup::CleanupOverrides::default(),
             replication: None,
             environment: "local".into(),
             region: "local".into(),
@@ -654,6 +663,12 @@ impl RawConfig {
     }
 
     fn apply_overlay(&mut self, overlay: ConfigOverlay) {
+        self.cleanup = cleanup::CleanupOverrides {
+            history_window_seconds: overlay.storage.history_window_seconds,
+            max_snapshot_age_seconds: overlay.storage.max_snapshot_age_seconds,
+            checkpoint_bytes: overlay.storage.checkpoint_bytes,
+        };
+        self.legacy_control_rocksdb_configured |= self.cleanup.configured();
         if let Some(replication) = overlay.storage.replication {
             self.replication = Some(replication);
         }
@@ -923,6 +938,9 @@ impl RawConfig {
         apply_optional_string(loader, "MAKO_TLS_KEY_PATH", &mut self.tls_private_key_path)?;
         self.legacy_control_rocksdb_configured |= [
             "MAKO_ROCKSDB_PATH",
+            "MAKO_ROCKSDB_HISTORY_WINDOW_SECONDS",
+            "MAKO_ROCKSDB_MAX_SNAPSHOT_AGE_SECONDS",
+            "MAKO_ROCKSDB_CHECKPOINT_BYTES",
             "MAKO_ROCKSDB_MAX_BATCH_OPERATIONS",
             "MAKO_ROCKSDB_MAX_SCAN_ITEMS",
             "MAKO_ROCKSDB_LOCK_TIMEOUT_SECONDS",
@@ -1287,7 +1305,7 @@ impl RawConfig {
             )
         })?;
         validate_region(&self.region)?;
-        let bind_address = parse_socket(&self.bind_address, "server.bind_address")?;
+        let bind_address = server_bind_address(&self.bind_address)?;
         let public_url = self
             .public_url
             .as_deref()
@@ -1393,6 +1411,7 @@ impl RawConfig {
             ));
         }
         let rocksdb = ProductionRocksDbSettings {
+            cleanup: self.cleanup.resolve(loader)?,
             replication: self.replication.clone(),
             path: rocksdb_path,
             maximum_batch_operations,
@@ -2123,6 +2142,12 @@ struct ServerOverlay {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct StorageOverlay {
+    #[serde(deserialize_with = "cleanup::limit")]
+    history_window_seconds: Option<String>,
+    #[serde(deserialize_with = "cleanup::limit")]
+    max_snapshot_age_seconds: Option<String>,
+    #[serde(deserialize_with = "cleanup::limit")]
+    checkpoint_bytes: Option<String>,
     replication: Option<ReplicationSettings>,
     rocksdb_path: Option<String>,
     maximum_batch_operations: Option<u64>,
@@ -2264,6 +2289,13 @@ fn read_overlay(path: &Path) -> Result<ConfigOverlay, ConfigDiagnostic> {
         )
     })?;
     serde_json::from_slice(&bytes).map_err(|error| {
+        if error.is_data()
+            && let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(diagnostic) =
+                replication::endpoint_error(&document["storage"]["replication"])
+        {
+            return diagnostic;
+        }
         ConfigDiagnostic::new(
             ConfigErrorCode::InvalidDocument,
             "MAKO_CONFIG_FILE",
@@ -2351,6 +2383,20 @@ fn default_dns_resolver() -> SocketAddr {
         .ok()
         .and_then(|contents| first_nameserver(&contents))
         .unwrap_or(FALLBACK_DNS_RESOLVER)
+}
+
+/// Service listeners must have an explicit numeric IPv4 endpoint.
+pub fn server_bind_address(value: &str) -> Result<SocketAddr, ConfigDiagnostic> {
+    value
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|address| address.is_ipv4() && address.port() != 0)
+        .ok_or_else(|| {
+            invalid(
+                "server.bind_address",
+                "expected an IPv4 address with a nonzero port",
+            )
+        })
 }
 
 fn parse_socket(value: &str, field: &str) -> Result<SocketAddr, ConfigDiagnostic> {
@@ -2934,6 +2980,132 @@ mod tests {
                 .expect_err("non-loopback gateway dependency must fail");
             assert_eq!(error.code, ConfigErrorCode::InvalidValue);
             assert_eq!(error.field, field);
+        }
+    }
+
+    #[test]
+    fn cleanup_defaults_and_overrides_are_reported_by_mako_services() {
+        let loader = ConfigLoader::default();
+        for service in [ServiceKind::DataPlane, ServiceKind::EdgeGateway] {
+            let config = loader.load(service).unwrap();
+            assert_eq!(config.rocksdb.cleanup, loader.rocksdb_cleanup().unwrap());
+            assert!(config.startup_diagnostic().to_string().contains(
+                "history_window_seconds=600 max_snapshot_age_seconds=600 checkpoint_bytes=268435456"
+            ));
+        }
+        let sqlite = loader.load(ServiceKind::ControlPlane).unwrap();
+        assert!(
+            !sqlite
+                .startup_diagnostic()
+                .to_string()
+                .contains("history_window_seconds")
+        );
+
+        let path = temporary_file(
+            "cleanup",
+            br#"{"storage":{
+            "history_window_seconds":0,"max_snapshot_age_seconds":1200,"checkpoint_bytes":65536
+        }}"#,
+        );
+        let file = ("MAKO_CONFIG_FILE", path.to_str().unwrap());
+        let settings = ConfigLoader::from_environment([file])
+            .load(ServiceKind::DataPlane)
+            .unwrap();
+        assert_eq!(settings.rocksdb.cleanup.history_window_seconds, Some(0));
+        assert!(settings.startup_diagnostic().to_string().contains(
+            "history_window_seconds=0 max_snapshot_age_seconds=1200 checkpoint_bytes=65536"
+        ));
+        let loader = ConfigLoader::from_environment([
+            file,
+            ("MAKO_ROCKSDB_HISTORY_WINDOW_SECONDS", "keep_all"),
+            ("MAKO_ROCKSDB_MAX_SNAPSHOT_AGE_SECONDS", "1800"),
+            ("MAKO_ROCKSDB_CHECKPOINT_BYTES", "1048576"),
+        ]);
+        let config = loader.load(ServiceKind::EdgeGateway).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(config.rocksdb.cleanup, loader.rocksdb_cleanup().unwrap());
+        assert_eq!(config.rocksdb.cleanup.history_window_seconds, None);
+        assert!(config.startup_diagnostic().to_string().contains(
+            "history_window_seconds=keep_all max_snapshot_age_seconds=1800 checkpoint_bytes=1048576"
+        ));
+    }
+
+    #[test]
+    fn invalid_cleanup_values_identify_the_field_without_echoing_input() {
+        for (key, value) in [
+            ("history_window_seconds", "-1"),
+            ("history_window_seconds", "18446744073710"),
+            ("max_snapshot_age_seconds", "0"),
+            ("max_snapshot_age_seconds", "1.5"),
+            ("checkpoint_bytes", "0"),
+            ("checkpoint_bytes", "18446744073709551616"),
+            ("checkpoint_bytes", "null"),
+        ] {
+            let env_key = format!("MAKO_ROCKSDB_{}", key.to_uppercase());
+            let json = format!(r#"{{"storage":{{"{key}":{value}}}}}"#);
+            let path = temporary_file("cleanup", json.as_bytes());
+            for loader in [
+                ConfigLoader::from_environment([(env_key.as_str(), value)]),
+                ConfigLoader::from_environment([("MAKO_CONFIG_FILE", path.to_str().unwrap())]),
+            ] {
+                let err = loader.load(ServiceKind::DataPlane).unwrap_err();
+                assert_eq!(err.code, ConfigErrorCode::InvalidValue);
+                assert_eq!(err.field, format!("storage.{key}"));
+            }
+            fs::remove_file(path).unwrap();
+        }
+        let err = ConfigLoader::from_environment([("MAKO_ROCKSDB_CHECKPOINT_BYTES", "sensitive")])
+            .rocksdb_cleanup()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("CONFIG_INVALID_VALUE at storage.checkpoint_bytes"));
+        assert!(!err.contains("sensitive"));
+    }
+
+    #[test]
+    fn invalid_replica_endpoints_are_addressed_in_both_config_files() {
+        for address in [
+            "private-host:8002",
+            "127.0.0.1",
+            "[::1]:8002",
+            "127.0.0.1:0",
+        ] {
+            let replica = serde_json::json!({
+                "group_id": 17, "replica_id": 1, "initial_voters": [1],
+                "peers": [{
+                    "id": 1, "raft_address": "127.0.0.1:8001",
+                    "transaction_address": address,
+                }]
+            });
+            let config = serde_json::json!({"storage": {"replication": replica}});
+            for (name, contents) in [
+                ("MAKO_CONFIG_FILE", config),
+                ("MAKO_RAFT_CONFIG_FILE", replica),
+            ] {
+                let path = temporary_file("peers", contents.to_string().as_bytes());
+                let err = ConfigLoader::from_environment([(name, path.to_str().unwrap())])
+                    .load(ServiceKind::DataPlane)
+                    .unwrap_err();
+                fs::remove_file(path).unwrap();
+                assert_eq!(err.code, ConfigErrorCode::InvalidValue);
+                assert_eq!(
+                    err.field,
+                    "storage.replication.peers[0].transaction_address"
+                );
+                assert!(err.message.contains("IPv4"));
+                assert!(!err.to_string().contains(address));
+            }
+        }
+    }
+
+    #[test]
+    fn server_bind_requires_ipv4_and_port() {
+        for value in ["localhost:8080", "[::1]:8080", "127.0.0.1", "127.0.0.1:0"] {
+            let err = ConfigLoader::from_environment([("MAKO_BIND_ADDR", value)])
+                .load(ServiceKind::DataPlane)
+                .unwrap_err();
+            assert_eq!(err.field, "server.bind_address");
+            assert!(err.message.contains("IPv4"));
         }
     }
 

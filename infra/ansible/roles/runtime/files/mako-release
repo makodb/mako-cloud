@@ -154,7 +154,7 @@ verify_release() {
     ([.artifacts.files[].path] | index("bin/mako-storage-ops") != null) and
     ([.artifacts.files[].path] | index("bin/mako-control-storage-ops") != null) and
     (.storageCompatibility.controlSqlite | index(1) != null) and
-    (.storageCompatibility.tenantRocksDb | length > 0 and all(. == 1 or . == 2)) and
+    (.storageCompatibility.tenantRocksDb | . == [3] or (length > 0 and all(. == 1 or . == 2))) and
     ([.artifacts.files[].path] | index("console/index.html") != null)
   ' "$directory/manifest.json" >/dev/null || {
     echo "release does not contain a compatible service inventory" >&2
@@ -222,7 +222,7 @@ require_active_rocks_formats() {
     marker="$root/$component/mako-volume.json"
     format=$(jq -er '.database_format_version | select(type == "number")' "$marker") || return 1
     jq -e --argjson format "$format" '.storageCompatibility.tenantRocksDb | index($format) != null' "$manifest" >/dev/null || {
-      echo "release cannot read active RocksDB format $format for $component; migrate while fenced before selection" >&2
+      echo "release cannot read active RocksDB format $format for $component; preserve the volume and select a compatible release" >&2
       return 1
     }
   done

@@ -116,3 +116,19 @@ An acknowledged mutation SHALL survive process restart according to the backing 
 #### Scenario: Concurrent write occurs during a page read
 - **WHEN** a document changes while a query page is being assembled
 - **THEN** the page excludes versions newer than its HLC boundary, while late older publications may appear; no atomic cross-key view is promised
+
+### Requirement: Snapshot and storage session expiry
+An active Mako read view SHALL retain its versions until released or expired.
+Once the maximum age is exceeded, storage SHALL return a retryable snapshot error
+and release the view's hold on cleanup. An expired storage session SHALL
+produce a distinct retryable error. Expiry MUST NOT authorize replay of an
+unresolved write.
+
+#### Scenario: A read outlives its snapshot
+- **WHEN** a query holds a snapshot beyond the configured maximum age
+- **THEN** the caller receives a retryable snapshot error and must restart the query with a fresh view
+- **AND** an export worker that loses its view discards the partial generation and restarts from the first page
+
+#### Scenario: The engine session has expired
+- **WHEN** storage reports an expired session
+- **THEN** the adapter distinguishes it from an abort and preserves uncertainty about any unresolved commit

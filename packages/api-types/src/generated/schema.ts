@@ -5810,7 +5810,7 @@ export interface components {
             reason: string;
         };
         /** @enum {string} */
-        ErrorCode: "invalid_request" | "unauthenticated" | "operator_step_up_required" | "permission_denied" | "not_found" | "conflict" | "precondition_failed" | "schema_mismatch" | "checkpoint_expired" | "rate_limited" | "quota_exceeded" | "unavailable" | "internal";
+        ErrorCode: "invalid_request" | "unauthenticated" | "operator_step_up_required" | "permission_denied" | "not_found" | "conflict" | "precondition_failed" | "schema_mismatch" | "checkpoint_expired" | "snapshot_too_old" | "rate_limited" | "quota_exceeded" | "unavailable" | "internal";
         RetryAdvice: {
             /** @constant */
             kind: "never";

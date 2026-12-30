@@ -8,6 +8,10 @@ pub enum StorageErrorKind {
     Conflict,
     /// The saved transaction identity must be resolved; the body cannot be retried.
     UnknownCommit,
+    /// Restart the read with a fresh view. No partial page is valid.
+    SnapshotTooOld,
+    /// A fresh operation may use a new session. Expiry never proves an abort.
+    SessionExpired,
     Unavailable,
     Timeout,
     Corruption,

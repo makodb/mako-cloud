@@ -86,6 +86,7 @@ export const ERROR_CODES = {
   PRECONDITION_FAILED: "precondition_failed",
   SCHEMA_MISMATCH: "schema_mismatch",
   CHECKPOINT_EXPIRED: "checkpoint_expired",
+  SNAPSHOT_TOO_OLD: "snapshot_too_old",
   RATE_LIMITED: "rate_limited",
   QUOTA_EXCEEDED: "quota_exceeded",
   UNAVAILABLE: "unavailable",

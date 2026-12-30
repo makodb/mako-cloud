@@ -4,6 +4,46 @@ use mako_storage::{VolumeState, read_volume_marker};
 use tempfile::TempDir;
 
 #[test]
+fn adding_a_peer_requires_a_pair_of_distinct_ipv4_endpoints() {
+    let root = TempDir::new().unwrap();
+    for (raft, transaction, diagnostic) in [
+        ("[::1]:9000", Some("127.0.0.1:9001"), "--raft-address"),
+        (
+            "127.0.0.1:9000",
+            Some("localhost:9001"),
+            "--transaction-address",
+        ),
+        (
+            "127.0.0.1:9000",
+            Some("127.0.0.1:0"),
+            "--transaction-address",
+        ),
+        ("127.0.0.1:9000", None, "missing --transaction-address"),
+        ("127.0.0.1:9000", Some("127.0.0.1:9000"), "distinct"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mako-storage-ops"));
+        command
+            .args([
+                "replica",
+                "--action=add_learner",
+                "--replica-id=2",
+                "--confirm=CHANGE_MEMBERSHIP",
+                "--term=1",
+                "--membership-index=1",
+            ])
+            .arg(format!("--socket={}/absent", root.path().display()))
+            .arg(format!("--raft-address={raft}"));
+        if let Some(address) = transaction {
+            command.arg(format!("--transaction-address={address}"));
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
+}
+
+#[test]
 fn provision_and_fence_require_confirmation_and_support_dry_run() {
     let root = TempDir::new().expect("root");
     let volume = root.path().join("volume");
@@ -44,7 +84,7 @@ fn provision_and_fence_require_confirmation_and_support_dry_run() {
     );
     assert_eq!(
         read_volume_marker(&volume).expect("marker").state,
-        VolumeState::Provisioned
+        VolumeState::Fresh
     );
 
     assert!(

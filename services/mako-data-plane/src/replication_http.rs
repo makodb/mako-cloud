@@ -37,7 +37,7 @@ use crate::{
         append_audit, internal_from_id, invalid, json, now_unix_seconds, parse_json, tenant_for,
         unavailable,
     },
-    document_http::{active_collection_metadata, active_policy},
+    document_http::{active_collection_metadata, active_policy, read_error},
     graph::ReplicationAuthorizationError,
 };
 
@@ -1095,7 +1095,7 @@ fn replication_category(code: ErrorCode) -> &'static str {
         ErrorCode::InvalidRequest => "invalid_request",
         ErrorCode::NotFound => "not_found",
         ErrorCode::OperatorStepUpRequired => "step_up_required",
-        ErrorCode::Unavailable | ErrorCode::Internal => "unavailable",
+        ErrorCode::SnapshotTooOld | ErrorCode::Unavailable | ErrorCode::Internal => "unavailable",
     }
 }
 
@@ -1198,7 +1198,7 @@ fn map_pull_error(request: &HttpRequest, error: PullError) -> HttpApiError {
             checkpoint_expired(request, minimum_position)
         }
         PullError::ChangeLog(_) | PullError::Retention(_) | PullError::ChangeScanDidNotAdvance => {
-            unavailable(request, "replication pull is unavailable")
+            read_error(request, &error, "replication pull is unavailable")
         }
     }
 }
@@ -1289,7 +1289,7 @@ const fn status_for(code: ErrorCode) -> u16 {
         ErrorCode::Conflict | ErrorCode::SchemaMismatch | ErrorCode::CheckpointExpired => 409,
         ErrorCode::PreconditionFailed => 412,
         ErrorCode::RateLimited | ErrorCode::QuotaExceeded => 429,
-        ErrorCode::Unavailable => 503,
+        ErrorCode::SnapshotTooOld | ErrorCode::Unavailable => 503,
         ErrorCode::Internal => 500,
     }
 }
@@ -1300,6 +1300,41 @@ mod tests {
     use mako_documents::SchemaVersion;
 
     use super::{client_class, replication_category};
+
+    #[test]
+    fn expired_pull_snapshot_is_distinct_from_an_expired_checkpoint() {
+        use mako_documents::ChangeLogError;
+        use mako_service_runtime::{HttpMethod, HttpRequest};
+        use mako_storage::{StorageError, StorageErrorKind};
+        use mako_sync::PullError;
+
+        let request = HttpRequest::for_test(HttpMethod::Post, "/pull", vec![], vec![], None);
+        let expired = StorageError::new(StorageErrorKind::SnapshotTooOld, "scan", true, "private");
+        let response = super::map_pull_error(
+            &request,
+            PullError::ChangeLog(ChangeLogError::Storage(expired)),
+        );
+        assert_eq!(response.envelope().error.code, ErrorCode::SnapshotTooOld);
+        assert_eq!(
+            response.envelope().error.retry,
+            mako_api::RetryAdvice::Immediate
+        );
+        assert_eq!(super::status_for(response.envelope().error.code), 503);
+        let checkpoint = super::map_pull_error(
+            &request,
+            PullError::CheckpointExpired {
+                minimum_position: 5,
+            },
+        );
+        assert_eq!(
+            checkpoint.envelope().error.code,
+            ErrorCode::CheckpointExpired
+        );
+        assert_eq!(
+            checkpoint.envelope().error.retry,
+            mako_api::RetryAdvice::Never
+        );
+    }
 
     #[test]
     fn clients_are_classed_by_their_schema_alone() {
