@@ -991,7 +991,16 @@ fn normalize_custom_domain(value: &str) -> Option<String> {
     valid.then_some(hostname)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_NOW_UNIX_SECONDS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn now_unix_seconds(request_id: &str) -> Result<u64, HttpApiError> {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW_UNIX_SECONDS.get() {
+        return Ok(now);
+    }
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|duration| duration.as_secs())

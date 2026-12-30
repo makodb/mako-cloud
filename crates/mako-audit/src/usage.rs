@@ -71,7 +71,8 @@ impl UsageStore {
     }
 
     /// Stores one usage event and updates its rollup in the same conditional
-    /// commit. Exact retries are idempotent and never increment twice.
+    /// commit. A retry with a different observation time still belongs to the
+    /// first bucket and never increments a second time.
     pub async fn record(
         &self,
         tenant: &TenantScope,
@@ -113,7 +114,19 @@ impl UsageStore {
                     return Err(UsageStoreError::CorruptStore);
                 }
             }
-            aggregate.apply(&event)?;
+            // A retry may have landed in a different, already full bucket.
+            // Resolve the ID before returning an overflow from a speculative
+            // update that the conditional write would have skipped.
+            if let Err(error) = aggregate.apply(&event) {
+                if matches!(error, UsageStoreError::QuantityOverflow)
+                    && let Some(actual) = self.adapter.get(&id_key).await?
+                {
+                    return self
+                        .resolve_existing(tenant, &actual, &guard.digest, event)
+                        .await;
+                }
+                return Err(error);
+            }
             let aggregate_bytes =
                 serde_json::to_vec(&aggregate).map_err(|_| UsageStoreError::Serialization)?;
             let aggregate_condition = existing_aggregate.map_or_else(
@@ -152,7 +165,9 @@ impl UsageStore {
                     failed_condition: 0,
                     actual_value: Some(actual),
                 } => {
-                    return self.resolve_existing(&actual, &guard, &event_bytes).await;
+                    return self
+                        .resolve_existing(tenant, &actual, &guard.digest, event)
+                        .await;
                 }
                 CompareAndWriteResult::Conflict {
                     failed_condition: 1,
@@ -181,16 +196,38 @@ impl UsageStore {
         let Some(guard_bytes) = self.adapter.get(&id_key(tenant, usage_id)?).await? else {
             return Ok(None);
         };
+        let (_, detail) = self.read_entry(tenant, usage_id, &guard_bytes).await?;
+        Ok(detail)
+    }
+
+    async fn read_entry(
+        &self,
+        tenant: &TenantScope,
+        usage_id: &str,
+        guard_bytes: &[u8],
+    ) -> Result<(UsageIdGuard, Option<UsageEvent>), UsageStoreError> {
         let guard: UsageIdGuard =
-            serde_json::from_slice(&guard_bytes).map_err(|_| UsageStoreError::CorruptStore)?;
-        let Some(encoded_event_key) = guard.event_key else {
-            return Ok(None);
+            serde_json::from_slice(guard_bytes).map_err(|_| UsageStoreError::CorruptStore)?;
+        let Some(encoded_event_key) = &guard.event_key else {
+            return Ok((guard, None));
         };
         let event_key = URL_SAFE_NO_PAD
             .decode(encoded_event_key)
             .map_err(|_| UsageStoreError::CorruptStore)?;
         let Some(event_bytes) = self.adapter.get(&event_key).await? else {
-            return Err(UsageStoreError::CorruptStore);
+            // Retention can replace the guard and delete its detail atomically
+            // between these reads. Only a compacted guard explains a missing row.
+            let bytes = self
+                .adapter
+                .get(&id_key(tenant, usage_id)?)
+                .await?
+                .ok_or(UsageStoreError::CorruptStore)?;
+            let compacted: UsageIdGuard =
+                serde_json::from_slice(&bytes).map_err(|_| UsageStoreError::CorruptStore)?;
+            if compacted.event_key.is_some() {
+                return Err(UsageStoreError::CorruptStore);
+            }
+            return Ok((compacted, None));
         };
         if guard.digest != URL_SAFE_NO_PAD.encode(blake3::hash(&event_bytes).as_bytes()) {
             return Err(UsageStoreError::CorruptStore);
@@ -198,7 +235,10 @@ impl UsageStore {
         let event: UsageEvent =
             serde_json::from_slice(&event_bytes).map_err(|_| UsageStoreError::CorruptStore)?;
         validate_event_for(&event, tenant)?;
-        Ok(Some(event))
+        if event.usage_id != usage_id || detail_key(tenant, &event)? != event_key {
+            return Err(UsageStoreError::CorruptStore);
+        }
+        Ok((guard, Some(event)))
     }
 
     pub async fn aggregate(
@@ -316,7 +356,7 @@ impl UsageStore {
                 eligible += 1;
                 if mode == RetentionMode::Apply {
                     let compacted_guard = UsageIdGuard {
-                        digest: guard.digest,
+                        digest: retry_digest(event)?,
                         event_key: None,
                     };
                     let compacted_bytes = serde_json::to_vec(&compacted_guard)
@@ -368,28 +408,25 @@ impl UsageStore {
 
     async fn resolve_existing(
         &self,
+        tenant: &TenantScope,
         actual_guard: &[u8],
-        expected_guard: &UsageIdGuard,
-        expected_event: &[u8],
+        full_digest: &str,
+        mut retry: UsageEvent,
     ) -> Result<UsageRecordOutcome, UsageStoreError> {
-        let actual: UsageIdGuard =
-            serde_json::from_slice(actual_guard).map_err(|_| UsageStoreError::CorruptStore)?;
-        if actual.digest != expected_guard.digest {
-            return Err(UsageStoreError::UsageIdConflict);
-        }
-        let Some(event_key) = actual.event_key else {
-            return Ok(UsageRecordOutcome::AlreadyPresent);
+        let (guard, detail) = self
+            .read_entry(tenant, &retry.usage_id, actual_guard)
+            .await?;
+        let matches = if let Some(first) = detail {
+            // The live guard authenticates the entire original record. Only
+            // the comparison ignores the time sampled on the retry.
+            retry.occurred_at_unix_milliseconds = first.occurred_at_unix_milliseconds;
+            retry == first
+        } else {
+            // Older compacted guards kept only the full event digest.
+            guard.digest == full_digest || guard.digest == retry_digest(retry)?
         };
-        let key = URL_SAFE_NO_PAD
-            .decode(event_key)
-            .map_err(|_| UsageStoreError::CorruptStore)?;
-        let stored = self
-            .adapter
-            .get(&key)
-            .await?
-            .ok_or(UsageStoreError::CorruptStore)?;
-        if stored != expected_event {
-            return Err(UsageStoreError::CorruptStore);
+        if !matches {
+            return Err(UsageStoreError::UsageIdConflict);
         }
         Ok(UsageRecordOutcome::AlreadyPresent)
     }
@@ -456,6 +493,13 @@ impl UsageStore {
         let width = self.bucket_width()?;
         Ok(timestamp / width * width)
     }
+}
+
+fn retry_digest(mut event: UsageEvent) -> Result<String, UsageStoreError> {
+    // Zero is never a valid event time. Only the digest sees this value.
+    event.occurred_at_unix_milliseconds = 0;
+    let bytes = serde_json::to_vec(&event).map_err(|_| UsageStoreError::Serialization)?;
+    Ok(URL_SAFE_NO_PAD.encode(blake3::hash(&bytes).as_bytes()))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -778,6 +822,53 @@ mod tests {
     };
 
     #[test]
+    fn retry_one_second_later_keeps_the_first_usage_bucket() {
+        let adapter = Arc::new(MemoryAdapter::new());
+        let store = store(adapter.clone());
+        let tenant = test_tenant("example00", "example00");
+        let redactor = TelemetryRedactor::new(Vec::<String>::new()).unwrap();
+        let record = |event| block_on(store.record(&tenant, event, &redactor));
+        let resource = UsageResource::ReplicationRequests;
+        let first = usage_event(&tenant, "usg_retry00", 1_100, resource, 3);
+        assert_eq!(record(first.clone()).unwrap(), UsageRecordOutcome::Created);
+        let before = adapter.dump().unwrap();
+        let mut retry = first.clone();
+        retry.occurred_at_unix_milliseconds += 1_000;
+        assert_eq!(
+            record(retry.clone()).unwrap(),
+            UsageRecordOutcome::AlreadyPresent
+        );
+        assert_eq!(adapter.dump().unwrap(), before);
+        let detail = block_on(store.usage_by_id(&tenant, &first.usage_id)).unwrap();
+        assert_eq!(detail, Some(first));
+        let aggregate = block_on(query_aggregate(&store, &tenant, BTreeSet::new())).unwrap();
+        let bucket = &aggregate.resources[&resource];
+        assert_eq!(bucket.record_count, 1);
+        assert_eq!(bucket.quantity, 3);
+        assert_eq!(bucket.latest_occurred_at_unix_milliseconds, 1_100);
+
+        // Even a full later bucket must not prevent resolving the original ID.
+        let full = usage_event(&tenant, "usg_full00", 2_100, resource, u64::MAX);
+        record(full).unwrap();
+        let before = adapter.dump().unwrap();
+        assert_eq!(
+            record(retry.clone()).unwrap(),
+            UsageRecordOutcome::AlreadyPresent
+        );
+        retry.quantity += 1;
+        assert!(matches!(
+            record(retry.clone()),
+            Err(UsageStoreError::UsageIdConflict)
+        ));
+        retry.usage_id = "usg_other00".to_owned();
+        assert!(matches!(
+            record(retry),
+            Err(UsageStoreError::QuantityOverflow)
+        ));
+        assert_eq!(adapter.dump().unwrap(), before);
+    }
+
+    #[test]
     fn exact_retries_do_not_double_count_and_changed_ids_conflict() {
         block_on(async {
             let store = store(Arc::new(MemoryAdapter::new()));
@@ -1041,9 +1132,50 @@ mod tests {
     }
 
     #[test]
+    fn retry_observing_a_live_guard_while_retention_removes_the_detail() {
+        let adapter = Arc::new(MemoryAdapter::new());
+        let store = store(adapter.clone());
+        let tenant = test_tenant("example00", "example00");
+        let redactor = TelemetryRedactor::new(Vec::<String>::new()).unwrap();
+        let mut event = usage_event(&tenant, "usg_race00", 9_000, UsageResource::LogBytes, 3);
+        block_on(store.record(&tenant, event.clone(), &redactor)).unwrap();
+
+        // The conditional write saw the live ID just before compaction.
+        let id = id_key(&tenant, &event.usage_id).unwrap();
+        let live = block_on(adapter.get(&id)).unwrap().unwrap();
+        block_on(store.compact_expired_detail(&tenant, 20_000, RetentionMode::Apply)).unwrap();
+        let after = adapter.dump().unwrap();
+        event.occurred_at_unix_milliseconds += 1_000;
+        let resolve = |event: UsageEvent| {
+            let bytes = serde_json::to_vec(&event).unwrap();
+            let digest = URL_SAFE_NO_PAD.encode(blake3::hash(&bytes).as_bytes());
+            block_on(store.resolve_existing(&tenant, &live, &digest, event))
+        };
+        assert_eq!(
+            resolve(event.clone()).unwrap(),
+            UsageRecordOutcome::AlreadyPresent
+        );
+        event.quantity += 1;
+        assert!(matches!(
+            resolve(event),
+            Err(UsageStoreError::UsageIdConflict)
+        ));
+        assert_eq!(adapter.dump().unwrap(), after);
+
+        let mut batch = WriteBatch::new();
+        batch.put(&id, &live);
+        block_on(adapter.write(batch, Durability::Memory)).unwrap();
+        assert!(matches!(
+            block_on(store.usage_by_id(&tenant, "usg_race00")),
+            Err(UsageStoreError::CorruptStore)
+        ));
+    }
+
+    #[test]
     fn detail_compaction_keeps_rollups_and_idempotency_guards() {
         block_on(async {
-            let store = store(Arc::new(MemoryAdapter::new()));
+            let adapter = Arc::new(MemoryAdapter::new());
+            let store = store(adapter.clone());
             let tenant = test_tenant("example00", "example00");
             let redactor = TelemetryRedactor::new(Vec::<String>::new()).expect("redactor");
             let expired = usage_event(
@@ -1095,9 +1227,26 @@ mod tests {
                     .expect("compacted lookup")
                     .is_none()
             );
+            let mut later = expired.clone();
+            later.occurred_at_unix_milliseconds = 11_500;
+            let compacted = adapter.dump().unwrap();
             assert_eq!(
                 store
-                    .record(&tenant, expired, &redactor)
+                    .record(&tenant, later.clone(), &redactor)
+                    .await
+                    .unwrap(),
+                UsageRecordOutcome::AlreadyPresent
+            );
+            later.quantity += 1;
+            assert!(matches!(
+                store.record(&tenant, later.clone(), &redactor).await,
+                Err(UsageStoreError::UsageIdConflict)
+            ));
+            assert_eq!(adapter.dump().unwrap(), compacted);
+
+            assert_eq!(
+                store
+                    .record(&tenant, expired.clone(), &redactor)
                     .await
                     .expect("retry"),
                 UsageRecordOutcome::AlreadyPresent
@@ -1123,6 +1272,27 @@ mod tests {
             assert_eq!(
                 rollup.resources[&UsageResource::ReplicationBytes].quantity,
                 7
+            );
+
+            // A guard compacted before the change has only a full digest.
+            let bytes = serde_json::to_vec(&expired).unwrap();
+            let legacy = serde_json::json!({
+                "digest": URL_SAFE_NO_PAD.encode(blake3::hash(&bytes).as_bytes()),
+                "eventKey": null
+            });
+            let mut batch = WriteBatch::new();
+            batch.put(
+                id_key(&tenant, &expired.usage_id).unwrap(),
+                serde_json::to_vec(&legacy).unwrap(),
+            );
+            adapter.write(batch, Durability::Memory).await.unwrap();
+            assert!(matches!(
+                store.record(&tenant, later, &redactor).await,
+                Err(UsageStoreError::UsageIdConflict)
+            ));
+            assert_eq!(
+                store.record(&tenant, expired, &redactor).await.unwrap(),
+                UsageRecordOutcome::AlreadyPresent
             );
         });
     }

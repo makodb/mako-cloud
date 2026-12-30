@@ -16,6 +16,7 @@ use crate::{
 const CURSOR_VERSION: u8 = 1;
 const EVENT_DOMAIN_PREFIX: &str = "mako:audit:event:v1";
 const ID_DOMAIN_PREFIX: &str = "mako:audit:id:v1";
+const RETRY_GUARD_VERSION: u8 = 2;
 const EXPORT_CONTENT_TYPE: &str = "application/x-ndjson";
 
 /// Origin of an audit event. These are the security-sensitive producer classes
@@ -122,6 +123,19 @@ pub struct AuditRecord {
 }
 
 impl AuditRecord {
+    fn retry_guard(mut self) -> Result<[u8; 1 + blake3::OUT_LEN], AuditStoreError> {
+        // Hash every sanitized field except the observation time. Zero is not
+        // a valid event time and is never written to the event itself.
+        self.event.occurred_at_unix_milliseconds = 0;
+        let bytes = serde_json::to_vec(&self).map_err(|_| AuditStoreError::Serialization)?;
+        // Distinguish new guards from the released 32-byte digests so a
+        // conflicting request ID cannot force a history scan on new events.
+        let mut guard = [0; 1 + blake3::OUT_LEN];
+        guard[0] = RETRY_GUARD_VERSION;
+        guard[1..].copy_from_slice(blake3::hash(&bytes).as_bytes());
+        Ok(guard)
+    }
+
     fn validate_for(&self, tenant: &TenantScope) -> Result<(), AuditStoreError> {
         self.event
             .validate()
@@ -246,9 +260,8 @@ impl AuditStore {
         Ok(Self { adapter, config })
     }
 
-    /// Appends a sanitized event. An identical retry is idempotent; reusing an
-    /// event ID for different bytes is rejected. No mutation or deletion API is
-    /// provided by this store.
+    /// The first append fixes the event time. A retry may observe a different
+    /// time, but every other field of the sanitized record must agree.
     pub async fn append(
         &self,
         tenant: &TenantScope,
@@ -264,11 +277,11 @@ impl AuditStore {
         let record = AuditRecord { category, event };
         record.validate_for(tenant)?;
         let bytes = serde_json::to_vec(&record).map_err(|_| AuditStoreError::Serialization)?;
-        let digest = blake3::hash(&bytes).as_bytes().to_vec();
         let event_key = event_key(tenant, &record.event)?;
         let id_key = id_key(tenant, &record.event.event_id)?;
+        let guard = record.retry_guard()?;
         let mut batch = WriteBatch::with_capacity(2);
-        batch.put(&event_key, &bytes).put(&id_key, &digest);
+        batch.put(&event_key, &bytes).put(&id_key, guard);
         match self
             .adapter
             .compare_and_write(AtomicWrite {
@@ -276,9 +289,7 @@ impl AuditStore {
                     KeyCondition::Missing {
                         key: id_key.clone(),
                     },
-                    KeyCondition::Missing {
-                        key: event_key.clone(),
-                    },
+                    KeyCondition::Missing { key: event_key },
                 ],
                 batch,
                 durability: self.config.durability,
@@ -289,12 +300,77 @@ impl AuditStore {
             CompareAndWriteResult::Conflict {
                 failed_condition: 0,
                 actual_value: Some(actual),
-            } if constant_time_eq(&actual, &digest) => Ok(AppendOutcome::AlreadyPresent),
+            } if self
+                .is_retry(tenant, &id_key, &actual, &guard, &bytes)
+                .await? =>
+            {
+                Ok(AppendOutcome::AlreadyPresent)
+            }
             CompareAndWriteResult::Conflict {
                 failed_condition: 0,
                 ..
             } => Err(AuditStoreError::EventIdConflict),
             CompareAndWriteResult::Conflict { .. } => Err(AuditStoreError::CorruptStore),
+        }
+    }
+
+    async fn is_retry(
+        &self,
+        tenant: &TenantScope,
+        id_key: &[u8],
+        stored_guard: &[u8],
+        retry_guard: &[u8],
+        bytes: &[u8],
+    ) -> Result<bool, AuditStoreError> {
+        if stored_guard.len() != blake3::OUT_LEN {
+            return Ok(constant_time_eq(stored_guard, retry_guard));
+        }
+        // Released guards hash the full record. Exact retries still match
+        // after compaction. Otherwise the guard has no pointer to the original
+        // time, so look for the matching retained detail, newest first.
+        if constant_time_eq(stored_guard, blake3::hash(bytes).as_bytes()) {
+            return Ok(true);
+        }
+        let mut range = TenantKeyspace::system_domain_range(event_domain(tenant))
+            .map_err(|_| AuditStoreError::InvalidEvent)?;
+        let limit = self
+            .config
+            .maximum_page_records
+            .min(self.adapter.capabilities().maximum_scan_items);
+        loop {
+            let entries = self
+                .adapter
+                .scan(ScanRequest::new(
+                    range.clone(),
+                    ScanDirection::Reverse,
+                    limit,
+                ))
+                .await?;
+            for entry in &entries {
+                if constant_time_eq(stored_guard, blake3::hash(&entry.value).as_bytes()) {
+                    let first: AuditRecord = serde_json::from_slice(&entry.value)
+                        .map_err(|_| AuditStoreError::CorruptStore)?;
+                    first.validate_for(tenant)?;
+                    if event_key(tenant, &first.event)? != entry.key {
+                        return Err(AuditStoreError::CorruptStore);
+                    }
+                    return Ok(constant_time_eq(&first.retry_guard()?, retry_guard));
+                }
+            }
+            if entries.len() < limit.get() {
+                // Compaction may have replaced the legacy guard and removed
+                // the detail since the conditional write saw it.
+                return Ok(self
+                    .adapter
+                    .get(id_key)
+                    .await?
+                    .is_some_and(|guard| constant_time_eq(&guard, retry_guard)));
+            }
+            range.end_exclusive = entries
+                .last()
+                .ok_or(AuditStoreError::CorruptStore)?
+                .key
+                .clone();
         }
     }
 
@@ -575,21 +651,35 @@ impl AuditStore {
             if entries.is_empty() {
                 break;
             }
-            for entry in &entries {
-                let record: AuditRecord = serde_json::from_slice(&entry.value)
-                    .map_err(|_| AuditStoreError::CorruptStore)?;
-                record.validate_for(tenant)?;
-                if record.event.occurred_at_unix_milliseconds >= retained_from {
-                    return Err(AuditStoreError::CorruptStore);
-                }
-            }
-            eligible += entries.len();
-            if mode == RetentionMode::Apply {
-                for chunk in entries.chunks(maximum_batch) {
-                    let mut batch = WriteBatch::with_capacity(chunk.len());
-                    for entry in chunk {
-                        batch.delete(&entry.key);
+            // At most two operations per event: remove the detail and, only
+            // for a released record, upgrade its guard in the same commit.
+            for chunk in entries.chunks((maximum_batch / 2).max(1)) {
+                let mut batch = WriteBatch::with_capacity(chunk.len());
+                for entry in chunk {
+                    let record: AuditRecord = serde_json::from_slice(&entry.value)
+                        .map_err(|_| AuditStoreError::CorruptStore)?;
+                    record.validate_for(tenant)?;
+                    if record.event.occurred_at_unix_milliseconds >= retained_from
+                        || event_key(tenant, &record.event)? != entry.key
+                    {
+                        return Err(AuditStoreError::CorruptStore);
                     }
+                    let key = id_key(tenant, &record.event.event_id)?;
+                    let guard = self
+                        .adapter
+                        .get(&key)
+                        .await?
+                        .ok_or(AuditStoreError::CorruptStore)?;
+                    let current = record.retry_guard()?;
+                    if constant_time_eq(&guard, blake3::hash(&entry.value).as_bytes()) {
+                        batch.put(key, current);
+                    } else if !constant_time_eq(&guard, &current) {
+                        return Err(AuditStoreError::CorruptStore);
+                    }
+                    eligible += 1;
+                    batch.delete(&entry.key);
+                }
+                if mode == RetentionMode::Apply {
                     self.adapter.write(batch, self.config.durability).await?;
                     removed += chunk.len();
                 }
@@ -990,7 +1080,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 mod tests {
     use futures::executor::block_on;
     use mako_api::{EnvironmentId, ProjectId};
-    use mako_storage::MemoryAdapter;
+    use mako_storage::{FailurePoint, MemoryAdapter};
 
     use super::*;
     use crate::{
@@ -999,6 +1089,194 @@ mod tests {
     };
 
     const NOW: u64 = 20_000;
+
+    fn recent_records(store: &AuditStore, tenant: &TenantScope) -> Vec<AuditRecord> {
+        block_on(store.query(
+            tenant,
+            &AuditFilter::default(),
+            10_000,
+            None,
+            NonZeroUsize::new(2).unwrap(),
+            None,
+            NOW,
+        ))
+        .unwrap()
+        .records
+    }
+
+    #[test]
+    fn retry_one_second_later_keeps_the_first_audit_record() {
+        let store = store();
+        let tenant = test_tenant("example00", "example00");
+        let redactor = TelemetryRedactor::new(Vec::<String>::new()).unwrap();
+        let category = AuditCategory::Control;
+        let append = |event| block_on(store.append(&tenant, category, event, &redactor)).unwrap();
+        let first = audit_event(&tenant, "aud_retry00", 11_000, "project.update");
+        assert_eq!(append(first.clone()), AppendOutcome::Created);
+        let mut retry = first.clone();
+        retry.occurred_at_unix_milliseconds += 1_000;
+        assert_eq!(append(retry), AppendOutcome::AlreadyPresent);
+        let original = AuditRecord {
+            category,
+            event: first,
+        };
+        assert_eq!(recent_records(&store, &tenant), [original]);
+    }
+
+    #[test]
+    fn retry_rejects_changes_to_any_audit_content() {
+        use serde_json::json;
+
+        let adapter = Arc::new(MemoryAdapter::new());
+        let store = store_with_adapter(adapter.clone());
+        let tenant = test_tenant("example00", "example00");
+        let redactor = TelemetryRedactor::new(Vec::<String>::new()).unwrap();
+        let append = |record: AuditRecord| {
+            block_on(store.append(&tenant, record.category, record.event, &redactor))
+        };
+        let mut record = AuditRecord {
+            category: AuditCategory::Control,
+            event: audit_event(&tenant, "aud_retry00", 11_000, "project.update"),
+        };
+        assert_eq!(append(record.clone()).unwrap(), AppendOutcome::Created);
+        let before = adapter.dump().unwrap();
+        // Checking a conflicting current ID must not scan the tenant's history.
+        adapter
+            .fail_next(
+                FailurePoint::BeforeScan,
+                StorageError::invalid("scan", "unexpected scan"),
+            )
+            .unwrap();
+        record.event.occurred_at_unix_milliseconds += 1_000;
+        for (field, value) in [
+            ("/category", json!("operator")),
+            ("/event/context/actor/actorId", json!("dev_someone_else")),
+            ("/event/context/resource/id", json!("prj_other000")),
+            ("/event/context/requestId", json!("req_other000")),
+            ("/event/context/correlationId", json!("cor_other000")),
+            ("/event/action", json!("project.delete")),
+            ("/event/outcome", json!("denied")),
+            ("/event/reasonCode", json!("different")),
+            (
+                "/event/details",
+                json!({"bypass_reason":{"kind":"text","value":"different"}}),
+            ),
+        ] {
+            let mut changed = serde_json::to_value(&record).unwrap();
+            *changed.pointer_mut(field).unwrap() = value;
+            let result = append(serde_json::from_value(changed).unwrap());
+            assert!(
+                matches!(result, Err(AuditStoreError::EventIdConflict)),
+                "{field}: {result:?}"
+            );
+        }
+        assert_eq!(adapter.dump().unwrap(), before);
+    }
+
+    #[test]
+    fn concurrent_appends_leave_only_the_winners_record() {
+        use std::{sync::Barrier, thread};
+
+        for other_time in [11_000, 12_000] {
+            let store = store();
+            let tenant = test_tenant("example00", "example00");
+            let redactor = TelemetryRedactor::new(Vec::<String>::new()).unwrap();
+            let barrier = Barrier::new(2);
+            let append = |time| {
+                let event = audit_event(&tenant, "aud_race00", time, "project.update");
+                barrier.wait();
+                block_on(store.append(&tenant, AuditCategory::Control, event, &redactor)).unwrap()
+            };
+            let winner = thread::scope(|scope| {
+                let other = scope.spawn(|| append(other_time));
+                match (append(11_000), other.join().unwrap()) {
+                    (AppendOutcome::Created, AppendOutcome::AlreadyPresent) => 11_000,
+                    (AppendOutcome::AlreadyPresent, AppendOutcome::Created) => other_time,
+                    outcomes => panic!("expected one creator and one retry, got {outcomes:?}"),
+                }
+            });
+            let records = recent_records(&store, &tenant);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].event.occurred_at_unix_milliseconds, winner);
+        }
+    }
+
+    #[test]
+    fn released_audit_guards_accept_only_matching_retries() {
+        let adapter = Arc::new(MemoryAdapter::new());
+        let store = store_with_adapter(adapter.clone());
+        let tenant = test_tenant("example00", "example00");
+        let redactor = TelemetryRedactor::new(Vec::<String>::new()).unwrap();
+        let category = AuditCategory::Control;
+        let append = |event| block_on(store.append(&tenant, category, event, &redactor));
+        let event = audit_event(&tenant, "aud_legacy00", 11_000, "project.update");
+
+        // Reproduce the released layout without calling the current append.
+        let key = event_key(&tenant, &event).unwrap();
+        let id = id_key(&tenant, &event.event_id).unwrap();
+        let bytes = serde_json::to_vec(&AuditRecord {
+            category,
+            event: event.clone(),
+        })
+        .unwrap();
+        let mut batch = WriteBatch::new();
+        batch
+            .put(&key, &bytes)
+            .put(&id, blake3::hash(&bytes).as_bytes());
+        block_on(adapter.write(batch, Durability::Memory)).unwrap();
+        // Fill the first reverse page with unrelated events.
+        for newer in ["aud_newer_a", "aud_newer_b"] {
+            append(audit_event(&tenant, newer, 12_000, "project.read")).unwrap();
+        }
+        let before = adapter.dump().unwrap();
+        let mut later = event.clone();
+        later.occurred_at_unix_milliseconds += 1_000;
+        let mut changed = later.clone();
+        changed.outcome = AuditOutcome::Denied;
+        assert_eq!(
+            append(event.clone()).unwrap(),
+            AppendOutcome::AlreadyPresent
+        );
+        assert_eq!(
+            append(later.clone()).unwrap(),
+            AppendOutcome::AlreadyPresent
+        );
+        assert!(matches!(
+            append(changed.clone()),
+            Err(AuditStoreError::EventIdConflict)
+        ));
+        let compact = |mode| block_on(store.compact_expired(&tenant, 21_001, mode)).unwrap();
+        assert_eq!(compact(RetentionMode::DryRun).events_eligible, 1);
+        assert_eq!(adapter.dump().unwrap(), before);
+
+        // Compaction can preserve time-independent retries while it has the detail.
+        assert_eq!(compact(RetentionMode::Apply).events_removed, 1);
+        let compacted = adapter.dump().unwrap();
+        assert!(!compacted.contains_key(&key));
+        assert_eq!(
+            append(later.clone()).unwrap(),
+            AppendOutcome::AlreadyPresent
+        );
+        assert!(matches!(
+            append(changed.clone()),
+            Err(AuditStoreError::EventIdConflict)
+        ));
+        assert_eq!(adapter.dump().unwrap(), compacted);
+
+        // If a previous release already deleted the detail, only an exact
+        // retry is verifiable. Nothing can bring back the expired record.
+        let mut batch = WriteBatch::new();
+        batch.put(&id, blake3::hash(&bytes).as_bytes());
+        block_on(adapter.write(batch, Durability::Memory)).unwrap();
+        assert_eq!(append(event).unwrap(), AppendOutcome::AlreadyPresent);
+        for attempt in [later, changed] {
+            assert!(matches!(
+                append(attempt),
+                Err(AuditStoreError::EventIdConflict)
+            ));
+        }
+        assert_eq!(block_on(adapter.get(&key)).unwrap(), None);
+    }
 
     #[test]
     fn append_is_immutable_idempotent_and_tenant_scoped() {
@@ -1473,8 +1751,12 @@ mod tests {
     }
 
     fn store() -> AuditStore {
+        store_with_adapter(Arc::new(MemoryAdapter::new()))
+    }
+
+    fn store_with_adapter(adapter: Arc<MemoryAdapter>) -> AuditStore {
         AuditStore::new(
-            Arc::new(MemoryAdapter::new()),
+            adapter,
             AuditStoreConfig {
                 durability: Durability::Memory,
                 retention_milliseconds: 10_000,

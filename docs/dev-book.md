@@ -373,6 +373,8 @@ SQLite physical backup and restore are retired along with RocksDB backup and res
 
 Invariants: audit and log id digest guards remain after detail expires, so an old id cannot be reused; usage digest guards remain while raw detail is removed, so a retry cannot increment retained aggregates twice; a document retention barrier is advanced before history is deleted and checkpoints below it are expired first (which is where a client's `checkpoint_expired` comes from); tombstones are conditionally deleted only if their exact snapshotted value is still current, so compaction never deletes a concurrent resurrection; a job rejects duplicate collections and any collection whose trusted tenant differs from the job tenant; compaction never advances beyond committed high water and never weakens configured durability. A failed apply pass is safe to retry.
 
+Within one tenant, retrying an audit or usage ID at a different time keeps the first timestamp and the original usage bucket. Every other sanitized field must match, including the audit actor, outcome, reason and details. A retry never recreates expired detail. Earlier releases included the time in the ID digest. If the detail is still present, the store can verify a later retry against it. If an earlier release already removed the detail, only an exact retry can be verified.
+
 ### Where this is tested
 
 `crates/mako-storage/tests/`: `adapter_conformance.rs`, `fault_injection.rs`, `key_codec_properties.rs` (Proptest, 1 792 cases per run), `production_startup.rs`, `production_crash.rs`, `sqlite_adapter.rs`, `sqlite_differential.rs`, `control_sqlite_recovery.rs`, `ops_cli.rs`. The soak and production qualifications ([Release engineering](#storage-soak-qualification)) run these for 25 consecutive cycles.

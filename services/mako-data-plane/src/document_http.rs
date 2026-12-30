@@ -1297,6 +1297,144 @@ mod tests {
     use super::percent_decode;
 
     #[test]
+    fn service_write_retry_one_second_later_replays_without_a_second_charge_or_audit() {
+        use super::*;
+        use crate::{
+            auth_http::TEST_NOW_UNIX_SECONDS,
+            data_plane_router,
+            graph::test_support::{DeploymentEnvironment, config_for, local_tempdir, tenant},
+        };
+        use mako_audit::AuditFilter;
+        use mako_documents::{
+            CollectionMetadata, CollectionMetadataVersion, PrimaryKeyDefinition, SchemaVersion,
+        };
+        use mako_identity::{
+            ProjectCredentialId, ServiceCredentialOperation, ServiceCredentialScope,
+        };
+        use serde_json::json;
+
+        let directory = local_tempdir("service-write-retry");
+        let config = config_for(directory.path(), DeploymentEnvironment::Local);
+        let graph = Arc::new(DataPlaneGraph::open(&config).expect("graph"));
+        let tenant = tenant();
+        let collection = CollectionId::parse("notes").unwrap();
+        let metadata = CollectionMetadata::new(
+            collection.clone(),
+            CollectionMetadataVersion::new(1).unwrap(),
+            SchemaVersion::new(1).unwrap(),
+            json!({"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"}},
+                "required":["id","title"],"additionalProperties":false}),
+            PrimaryKeyDefinition::field("id").unwrap(),
+            SchemaCompatibility::Compatible,
+            CollectionLifecycle::Active,
+        )
+        .unwrap();
+        let scoped = graph
+            .document_engine()
+            .scope_collection(&tenant, CollectionScope::new(tenant.clone(), collection))
+            .unwrap();
+        block_on(scoped.install_collection_metadata(&metadata, Durability::Sync)).unwrap();
+        let identity = graph.identity_store(&tenant, &tenant).unwrap();
+        let scope = ServiceCredentialScope::new(
+            ["notes".to_owned()],
+            [
+                ServiceCredentialOperation::Create,
+                ServiceCredentialOperation::Update,
+            ],
+        )
+        .unwrap();
+        let credential = block_on(identity.create_service_credential(
+            ProjectCredentialId::parse("service_notes").unwrap(),
+            scope,
+            1,
+        ))
+        .unwrap();
+        let service_key = credential.credential.expose_once();
+        let router = data_plane_router(Arc::clone(&graph)).unwrap();
+        let write = |now, operation: &str, revision: &Value| {
+            let mutation_id = format!("service-write-retry-{operation}");
+            let request = HttpRequest::for_test(
+                HttpMethod::Post,
+                format!(
+                    "/v1/projects/{}/environments/{}/service/collections/notes/documents/note-1",
+                    tenant.project_id(),
+                    tenant.environment_id()
+                ),
+                [
+                    ("content-type", "application/json"),
+                    (REQUEST_ID_HEADER, "req_test_support"),
+                    (SERVICE_KEY_HEADER, service_key),
+                    (BYPASS_REASON_HEADER, "Save the note"),
+                    (IDEMPOTENCY_HEADER, mutation_id.as_str()),
+                ]
+                .map(|(name, value)| (name.to_owned(), value.to_owned())),
+                serde_json::to_vec(&json!({
+                    "mutationId": mutation_id, "schemaVersion": 1, "operation": operation,
+                    "expectedRevision": revision, "body": {"id":"note-1","title":operation},
+                }))
+                .unwrap(),
+                None,
+            );
+            TEST_NOW_UNIX_SECONDS.set(Some(now));
+            let response = router.respond_for_test(request);
+            TEST_NOW_UNIX_SECONDS.set(None);
+            let body: Value = serde_json::from_slice(response.body_for_test().unwrap()).unwrap();
+            assert_eq!(
+                response.status_for_test(),
+                200,
+                "{operation} at {now} returned {body}"
+            );
+            body
+        };
+
+        // Cross a quota minute as well as a clock second.
+        let now = 1_800_000_059;
+        let created = write(now, "create", &Value::Null);
+        assert_eq!(created["status"], "applied");
+        let revision = &created["document"]["revision"];
+        let applied = write(now, "update", revision);
+        assert_eq!(applied["status"], "applied");
+        assert_ne!(applied["document"]["revision"], *revision);
+        assert_eq!(applied["document"]["body"]["title"], "update");
+        let replayed = write(now + 1, "update", revision);
+        assert_eq!(replayed["status"], "replayed");
+        assert_eq!(replayed["document"], applied["document"]);
+        let page = block_on(graph.audit_store().query(
+            &tenant,
+            &AuditFilter {
+                action: Some("service_document_update".to_owned()),
+                ..AuditFilter::default()
+            },
+            now * 1_000,
+            None,
+            NonZeroUsize::new(10).unwrap(),
+            None,
+            (now + 1) * 1_000,
+        ))
+        .unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].category, AuditCategory::ServiceBypass);
+        assert_eq!(
+            page.records[0].event.occurred_at_unix_milliseconds,
+            now * 1_000
+        );
+        let resource = GatewayQuotaResource::DocumentRequests;
+        let window = graph.quota_policy().limit(resource).unwrap().rate.unwrap();
+        let charged = |at: u64| {
+            block_on(
+                graph
+                    .quota_engine()
+                    .rate_counter_used(&tenant, resource, window, at * 1_000),
+            )
+            .unwrap()
+        };
+        assert_eq!(charged(now), 2);
+        assert_eq!(charged(now + 1), 0);
+        drop(router);
+        block_on(Arc::into_inner(graph).unwrap().shutdown()).unwrap();
+    }
+
+    #[test]
     fn expired_document_views_advise_a_fresh_read_without_storage_details() {
         use mako_api::{ErrorCode, RetryAdvice};
         use mako_documents::TrustedQueryError;
