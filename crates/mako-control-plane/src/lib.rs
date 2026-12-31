@@ -5,6 +5,7 @@
 mod allowed_origins;
 mod application_mail;
 mod application_user;
+mod audited;
 mod automation;
 mod collection;
 mod credentials;
@@ -29,6 +30,7 @@ mod operator;
 mod operator_authentication;
 mod operator_control_center;
 mod organization;
+mod ownership;
 mod policy;
 mod production_observability;
 mod project;

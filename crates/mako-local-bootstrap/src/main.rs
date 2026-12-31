@@ -1026,8 +1026,18 @@ async fn deploy_sample(
 /// plane writes its own records once it is running.
 struct DiscardedAudit;
 
+#[async_trait::async_trait]
 impl ControlAuditSink for DiscardedAudit {
     fn record(&self, _event: ControlAuditEvent) {}
+
+    async fn commit(
+        &self,
+        adapter: &dyn KvAdapter,
+        write: mako_storage::AtomicWrite,
+        _events: &[ControlAuditEvent],
+    ) -> mako_storage::StorageResult<mako_storage::CompareAndWriteResult> {
+        adapter.compare_and_write(write).await
+    }
 }
 
 /// The schema the bootstrapped collection uses. Policy compilation validates

@@ -17,7 +17,8 @@ use mako_control_plane::{
     OperatorAuthenticationAuditSink, team_audit_tenant,
 };
 use mako_storage::{
-    AtomicWrite, CompareAndWriteResult, Durability, KeyCondition, KvAdapter, WriteBatch,
+    AtomicWrite, CompareAndWriteResult, Durability, KeyCondition, KvAdapter, StorageError,
+    StorageErrorKind, StorageResult, WriteBatch,
 };
 
 thread_local! {
@@ -43,6 +44,22 @@ pub(crate) fn acting_as_token<T>(token_id: &str, run: impl FnOnce() -> T) -> T {
 
 fn acting_token() -> Option<String> {
     ACTING_TOKEN.with(|cell| cell.borrow().clone())
+}
+
+struct PendingAudit {
+    tenant: TenantScope,
+    category: AuditCategory,
+    event: AuditEvent,
+    activity: ActivityRecord,
+}
+
+fn unavailable() -> StorageError {
+    StorageError::new(
+        StorageErrorKind::Unavailable,
+        "control_audit",
+        false,
+        "required control audit is unavailable",
+    )
 }
 
 /// Synchronous domain audit facade backed by the append-only control-plane store.
@@ -137,8 +154,7 @@ impl PersistentControlAudit {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn project_activity(
-        &self,
+    fn activity(
         source_event_id: &str,
         actor_id: &str,
         action: &str,
@@ -146,7 +162,7 @@ impl PersistentControlAudit {
         project_id: Option<ProjectId>,
         outcome: &str,
         at_unix_seconds: u64,
-    ) {
+    ) -> ActivityRecord {
         let digest = event_digest(&[
             source_event_id,
             actor_id,
@@ -169,14 +185,33 @@ impl PersistentControlAudit {
             integrity: String::new(),
         };
         record.integrity = record.computed_integrity();
+        record
+    }
+
+    // Reads, denials and effects owned by another service have no local
+    // mutation. Retain their independent append and idempotent projection.
+    fn record_one(&self, pending: Result<PendingAudit, AuditStoreError>) {
+        let Ok(PendingAudit {
+            tenant,
+            category,
+            event,
+            activity,
+        }) = pending
+        else {
+            self.fail_closed("prepare", "invalid_event");
+            return;
+        };
+        if !self.append(&tenant, category, event) {
+            return;
+        }
         let Ok(key) = ControlKeyspace::operator_activity_key(
-            at_unix_seconds.max(1).saturating_mul(1_000),
-            &id,
+            activity.at_unix_seconds.max(1).saturating_mul(1_000),
+            &activity.id,
         ) else {
             self.fail_closed("activity_key", "invalid_event");
             return;
         };
-        let Ok(value) = serde_json::to_vec(&record) else {
+        let Ok(value) = serde_json::to_vec(&activity) else {
             self.fail_closed("activity_serialization", "invalid_event");
             return;
         };
@@ -201,10 +236,76 @@ impl PersistentControlAudit {
                 })
         });
     }
-}
 
-impl ControlAuditSink for PersistentControlAudit {
-    fn record(&self, event: ControlAuditEvent) {
+    async fn commit_audited(
+        &self,
+        adapter: &dyn KvAdapter,
+        write: AtomicWrite,
+        pending: Result<Vec<PendingAudit>, AuditStoreError>,
+    ) -> StorageResult<CompareAndWriteResult> {
+        if !self.healthy() {
+            return Err(unavailable());
+        }
+        let events = pending.map_err(|error| {
+            self.fail_closed("prepare", &error.to_string());
+            unavailable()
+        })?;
+        if events.is_empty() {
+            self.fail_closed("prepare", "missing_event");
+            return Err(unavailable());
+        }
+        // Keep domain conditions first. A failed membership, idempotency or
+        // other domain condition must reach the caller with its original index.
+        // Only a race on appended conditions or a busy SQLite writer retries.
+        for attempt in 1..=3 {
+            let result = self.try_commit(adapter, write.clone(), &events).await;
+            match result {
+                Ok(CompareAndWriteResult::Conflict {
+                    failed_condition, ..
+                }) if failed_condition >= write.conditions.len() => {
+                    if attempt < 3 {
+                        continue;
+                    }
+                    self.fail_closed("commit", "audit_condition_conflict");
+                }
+                Ok(result) => return Ok(result),
+                Err(AuditStoreError::Storage(ref error))
+                    if error.retryable
+                        && error.kind == StorageErrorKind::Timeout
+                        && attempt < 3 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+                    continue;
+                }
+                Err(error) => self.fail_closed("commit", &error.to_string()),
+            }
+            return Err(unavailable());
+        }
+        unreachable!("the final attempt returns")
+    }
+
+    async fn try_commit(
+        &self,
+        adapter: &dyn KvAdapter,
+        mut write: AtomicWrite,
+        events: &[PendingAudit],
+    ) -> Result<CompareAndWriteResult, AuditStoreError> {
+        for pending in events {
+            self.store
+                .stage_append(
+                    &mut write,
+                    &pending.tenant,
+                    pending.category,
+                    pending.event.clone(),
+                    &self.redactor,
+                )
+                .await?;
+            pending.activity.stage(adapter, &mut write).await?;
+        }
+        Ok(adapter.compare_and_write(write).await?)
+    }
+
+    fn control(event: &ControlAuditEvent) -> Result<PendingAudit, AuditStoreError> {
         let digest = event_digest(&[
             event.organization_id.as_str(),
             event.actor_id.as_str(),
@@ -212,13 +313,10 @@ impl ControlAuditSink for PersistentControlAudit {
             &event.target,
             &event.at_unix_seconds.to_string(),
         ]);
-        let Some(tenant) = tenant_from_control_target(&event.target)
+        let tenant = tenant_from_control_target(&event.target)
             .or_else(|| team_audit_tenant(&event.organization_id))
-        else {
-            self.fail_closed("control_tenant", "invalid_event");
-            return;
-        };
-        let Some(mut audit) = build_event(
+            .ok_or(AuditStoreError::InvalidEvent)?;
+        let mut audit = build_event(
             &tenant,
             event.organization_id.as_str(),
             ActorIdentity::Developer {
@@ -232,34 +330,33 @@ impl ControlAuditSink for PersistentControlAudit {
                 ControlAuditOutcome::Denied => AuditOutcome::Denied,
             },
             event.at_unix_seconds,
-        ) else {
-            self.fail_closed("control_event", "invalid_event");
-            return;
-        };
+        )
+        .ok_or(AuditStoreError::InvalidEvent)?;
         // The stored resource is a digest; the target itself (the member,
         // invitation, or token acted on) is kept alongside when it is a plain
         // identifier, so the team's activity can say what was changed.
         audit.details = event_details(&event.target, acting_token().as_deref());
-        let source_event_id = audit.event_id.clone();
-        if self.append(&tenant, AuditCategory::Control, audit) {
-            self.project_activity(
-                &source_event_id,
-                event.actor_id.as_str(),
-                event.action.as_str(),
-                &event.target,
-                Some(tenant.project_id().clone()),
-                match event.outcome {
-                    ControlAuditOutcome::Allowed => "allowed",
-                    ControlAuditOutcome::Denied => "denied",
-                },
-                event.at_unix_seconds,
-            );
-        }
+        let activity = Self::activity(
+            &audit.event_id,
+            event.actor_id.as_str(),
+            event.action.as_str(),
+            &event.target,
+            Some(tenant.project_id().clone()),
+            match event.outcome {
+                ControlAuditOutcome::Allowed => "allowed",
+                ControlAuditOutcome::Denied => "denied",
+            },
+            event.at_unix_seconds,
+        );
+        Ok(PendingAudit {
+            tenant,
+            category: AuditCategory::Control,
+            event: audit,
+            activity,
+        })
     }
-}
 
-impl OperatorAuditSink for PersistentControlAudit {
-    fn record(&self, event: OperatorAuditEvent) {
+    fn operator(event: &OperatorAuditEvent) -> Result<PendingAudit, AuditStoreError> {
         let digest = event_digest(&[
             event.operator_id.as_str(),
             event.action.as_str(),
@@ -267,11 +364,9 @@ impl OperatorAuditSink for PersistentControlAudit {
             &event.target,
             &event.at_unix_seconds.to_string(),
         ]);
-        let Some(tenant) = project_audit_tenant(event.project_id.clone(), "operatoraudit") else {
-            self.fail_closed("operator_tenant", "invalid_event");
-            return;
-        };
-        let Some(audit) = build_event(
+        let tenant = project_audit_tenant(event.project_id.clone(), "operatoraudit")
+            .ok_or(AuditStoreError::InvalidEvent)?;
+        let audit = build_event(
             &tenant,
             event.project_id.as_str(),
             ActorIdentity::Operator {
@@ -286,30 +381,31 @@ impl OperatorAuditSink for PersistentControlAudit {
                 OperatorAuditOutcome::Denied => AuditOutcome::Denied,
             },
             event.at_unix_seconds,
-        ) else {
-            self.fail_closed("operator_event", "invalid_event");
-            return;
-        };
-        let source_event_id = audit.event_id.clone();
-        if self.append(&tenant, AuditCategory::Operator, audit) {
-            self.project_activity(
-                &source_event_id,
-                event.operator_id.as_str(),
-                event.action.as_str(),
-                &event.target,
-                Some(event.project_id),
-                match event.outcome {
-                    OperatorAuditOutcome::Allowed => "allowed",
-                    OperatorAuditOutcome::Denied => "denied",
-                },
-                event.at_unix_seconds,
-            );
-        }
+        )
+        .ok_or(AuditStoreError::InvalidEvent)?;
+        let activity = Self::activity(
+            &audit.event_id,
+            event.operator_id.as_str(),
+            event.action.as_str(),
+            &event.target,
+            Some(event.project_id.clone()),
+            match event.outcome {
+                OperatorAuditOutcome::Allowed => "allowed",
+                OperatorAuditOutcome::Denied => "denied",
+            },
+            event.at_unix_seconds,
+        );
+        Ok(PendingAudit {
+            tenant,
+            category: AuditCategory::Operator,
+            event: audit,
+            activity,
+        })
     }
-}
 
-impl OperatorAuthenticationAuditSink for PersistentControlAudit {
-    fn record(&self, event: OperatorAuthenticationAuditEvent) {
+    fn authentication(
+        event: &OperatorAuthenticationAuditEvent,
+    ) -> Result<PendingAudit, AuditStoreError> {
         let operator_id = event
             .operator_id
             .as_ref()
@@ -330,11 +426,9 @@ impl OperatorAuthenticationAuditSink for PersistentControlAudit {
             event.classification,
             &event.at_unix_seconds.to_string(),
         ]);
-        let Some(tenant) = synthetic_tenant(operator_id, "operatorauth") else {
-            self.fail_closed("operator_auth_tenant", "invalid_event");
-            return;
-        };
-        let Some(audit) = build_event(
+        let tenant =
+            synthetic_tenant(operator_id, "operatorauth").ok_or(AuditStoreError::InvalidEvent)?;
+        let audit = build_event(
             &tenant,
             operator_id,
             ActorIdentity::Operator {
@@ -350,26 +444,82 @@ impl OperatorAuthenticationAuditSink for PersistentControlAudit {
                 | OperatorAuthenticationAuditOutcome::Throttled => AuditOutcome::Denied,
             },
             event.at_unix_seconds,
-        ) else {
-            self.fail_closed("operator_auth_event", "invalid_event");
-            return;
-        };
-        let source_event_id = audit.event_id.clone();
-        if self.append(&tenant, AuditCategory::Operator, audit) {
-            self.project_activity(
-                &source_event_id,
-                operator_id,
-                action,
-                event.classification,
-                None,
-                match event.outcome {
-                    OperatorAuthenticationAuditOutcome::Allowed => "allowed",
-                    OperatorAuthenticationAuditOutcome::Denied => "denied",
-                    OperatorAuthenticationAuditOutcome::Throttled => "throttled",
-                },
-                event.at_unix_seconds,
-            );
-        }
+        )
+        .ok_or(AuditStoreError::InvalidEvent)?;
+        let activity = Self::activity(
+            &audit.event_id,
+            operator_id,
+            action,
+            event.classification,
+            None,
+            match event.outcome {
+                OperatorAuthenticationAuditOutcome::Allowed => "allowed",
+                OperatorAuthenticationAuditOutcome::Denied => "denied",
+                OperatorAuthenticationAuditOutcome::Throttled => "throttled",
+            },
+            event.at_unix_seconds,
+        );
+        Ok(PendingAudit {
+            tenant,
+            category: AuditCategory::Operator,
+            event: audit,
+            activity,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ControlAuditSink for PersistentControlAudit {
+    fn record(&self, event: ControlAuditEvent) {
+        self.record_one(Self::control(&event));
+    }
+
+    async fn commit(
+        &self,
+        adapter: &dyn KvAdapter,
+        write: AtomicWrite,
+        events: &[ControlAuditEvent],
+    ) -> StorageResult<CompareAndWriteResult> {
+        self.commit_audited(adapter, write, events.iter().map(Self::control).collect())
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl OperatorAuditSink for PersistentControlAudit {
+    fn record(&self, event: OperatorAuditEvent) {
+        self.record_one(Self::operator(&event));
+    }
+
+    async fn commit(
+        &self,
+        adapter: &dyn KvAdapter,
+        write: AtomicWrite,
+        events: &[OperatorAuditEvent],
+    ) -> StorageResult<CompareAndWriteResult> {
+        self.commit_audited(adapter, write, events.iter().map(Self::operator).collect())
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl OperatorAuthenticationAuditSink for PersistentControlAudit {
+    fn record(&self, event: OperatorAuthenticationAuditEvent) {
+        self.record_one(Self::authentication(&event));
+    }
+
+    async fn commit(
+        &self,
+        adapter: &dyn KvAdapter,
+        write: AtomicWrite,
+        events: &[OperatorAuthenticationAuditEvent],
+    ) -> StorageResult<CompareAndWriteResult> {
+        self.commit_audited(
+            adapter,
+            write,
+            events.iter().map(Self::authentication).collect(),
+        )
+        .await
     }
 }
 
@@ -547,6 +697,47 @@ mod tests {
             true,
             "control storage is temporarily busy",
         )
+    }
+
+    #[test]
+    fn busy_or_uncertain_mutations_retry_the_whole_batch_and_fail_closed_at_the_bound() {
+        for (point, failures) in [
+            (FailurePoint::BeforeCommit, 2),
+            (FailurePoint::BeforeCommit, 3),
+            (FailurePoint::AfterCommit, 1),
+        ] {
+            let (audit, adapter, _projection, _directory) = fixture();
+            for _ in 0..failures {
+                adapter.fail_next(point, busy()).unwrap();
+            }
+            let commit = || {
+                let mut batch = WriteBatch::new();
+                batch.put(b"business", b"updated");
+                let mut update = event();
+                update.action = mako_control_plane::ControlAuditAction::OrganizationUpdate;
+                block_on(ControlAuditSink::commit(
+                    &audit,
+                    &adapter,
+                    AtomicWrite::unconditional(batch, Durability::Memory),
+                    &[update],
+                ))
+            };
+            if failures == 3 {
+                assert_eq!(commit().unwrap_err().kind, StorageErrorKind::Unavailable);
+                assert!(!audit.healthy());
+                assert_eq!(commit().unwrap_err().kind, StorageErrorKind::Unavailable);
+                assert!(adapter.dump().unwrap().is_empty());
+            } else {
+                assert_eq!(commit().unwrap(), CompareAndWriteResult::Applied);
+                assert!(audit.healthy());
+                // The mutation, event, ID and activity all landed exactly once.
+                assert_eq!(adapter.dump().unwrap().len(), 4);
+                assert_eq!(
+                    block_on(adapter.get(b"business")).unwrap(),
+                    Some(b"updated".to_vec())
+                );
+            }
+        }
     }
 
     #[test]
@@ -730,3 +921,6 @@ mod tests {
         assert!(tenant_from_control_target("org_example00/invitations").is_none());
     }
 }
+
+#[cfg(test)]
+mod atomic_tests;

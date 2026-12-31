@@ -139,10 +139,19 @@ fn handle_create(
         if name_in_use(&existing, &body.name, now) {
             return Err(crate::management_http::conflict(request, NAME_IN_USE));
         }
+        let token = new_token_id(request)?;
+        let event = token_event(
+            &actor,
+            &team,
+            ControlAuditAction::AutomationTokenCreate,
+            token.as_str(),
+            now,
+        );
         let issued = graph
             .automation_token_service()
+            .audited(&graph.control_audit(), event)
             .issue(
-                new_token_id(request)?,
+                token,
                 body.name,
                 scope,
                 actor.identity_id().clone(),
@@ -151,14 +160,6 @@ fn handle_create(
             )
             .await
             .map_err(|error| token_error(request, error))?;
-        audit_token(
-            graph,
-            &actor,
-            &team,
-            ControlAuditAction::AutomationTokenCreate,
-            issued.record.id().as_str(),
-            now,
-        );
         issue_response(request, &issued, now)
     })
 }
@@ -180,22 +181,21 @@ fn name_in_use(tokens: &[AutomationTokenRecord], name: &str, now: u64) -> bool {
 
 /// Token changes are audited to the team, so its activity shows who issued,
 /// rotated, or revoked a credential that acts for the team.
-fn audit_token(
-    graph: &ControlPlaneGraph,
+fn token_event(
     actor: &DeveloperPrincipal,
     team: &OrganizationId,
     action: ControlAuditAction,
     token: &str,
     now: u64,
-) {
-    graph.control_audit().record(ControlAuditEvent {
+) -> ControlAuditEvent {
+    ControlAuditEvent {
         organization_id: team.clone(),
         actor_id: actor.identity_id().clone(),
         action,
         target: format!("{}/automation-tokens/{token}", team.as_str()),
         outcome: ControlAuditOutcome::Allowed,
         at_unix_seconds: now,
-    });
+    }
 }
 
 fn handle_revoke(
@@ -207,20 +207,24 @@ fn handle_revoke(
     let token = token_id(request)?;
     with_session(graph, request, |actor, now| async move {
         require_token_manager(graph, request, &actor, &team).await?;
-        team_token(graph, request, &team, &token).await?;
-        graph
-            .automation_token_service()
-            .revoke(&token, now)
-            .await
-            .map_err(|error| token_error(request, error))?;
-        audit_token(
-            graph,
+        let previous = team_token(graph, request, &team, &token).await?;
+        let event = token_event(
             &actor,
             &team,
             ControlAuditAction::AutomationTokenRevoke,
             token.as_str(),
             now,
         );
+        if previous.status() != AutomationTokenStatus::Active {
+            graph.control_audit().record(event);
+            return Ok(HttpResponse::empty(204));
+        }
+        graph
+            .automation_token_service()
+            .audited(&graph.control_audit(), event)
+            .revoke(&token, now)
+            .await
+            .map_err(|error| token_error(request, error))?;
         Ok(HttpResponse::empty(204))
     })
 }
@@ -241,19 +245,19 @@ fn handle_rotate(
         require_token_manager(graph, request, &actor, &team).await?;
         team_token(graph, request, &team, &token).await?;
         let expires_at = expiry(request, &body.expires_at, now)?;
-        let issued = graph
-            .automation_token_service()
-            .rotate(&token, replacement, now, expires_at)
-            .await
-            .map_err(|error| token_error(request, error))?;
-        audit_token(
-            graph,
+        let event = token_event(
             &actor,
             &team,
             ControlAuditAction::AutomationTokenRotate,
             token.as_str(),
             now,
         );
+        let issued = graph
+            .automation_token_service()
+            .audited(&graph.control_audit(), event)
+            .rotate(&token, replacement, now, expires_at)
+            .await
+            .map_err(|error| token_error(request, error))?;
         issue_response(request, &issued, now)
     })
 }

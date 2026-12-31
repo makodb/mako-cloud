@@ -1392,9 +1392,7 @@ impl OperatorControlCenterService {
                 at_unix_seconds: now_unix_seconds,
             }],
         };
-        self.create_record(ControlKeyspace::operator_incident_key(&id)?, &record)
-            .await?;
-        self.append_activity(
+        let activity = self.activity_record(
             actor,
             "incident_create",
             &id,
@@ -1402,8 +1400,14 @@ impl OperatorControlCenterService {
             "allowed",
             guard,
             now_unix_seconds,
+        );
+        self.create_record(
+            activity,
+            ControlKeyspace::operator_incident_key(&id)?,
+            &record,
         )
         .await?;
+
         Ok(record)
     }
 
@@ -1478,8 +1482,7 @@ impl OperatorControlCenterService {
         if next.timeline.len() > MAX_PAGE {
             return Err(OperatorControlCenterError::BoundExceeded);
         }
-        self.replace_record(key, &previous, &next).await?;
-        self.append_activity(
+        let activity = self.activity_record(
             actor,
             action,
             id,
@@ -1487,8 +1490,10 @@ impl OperatorControlCenterService {
             "allowed",
             guard,
             now_unix_seconds,
-        )
-        .await?;
+        );
+        self.replace_record(Some(activity), key, &previous, &next)
+            .await?;
+
         Ok(next)
     }
 
@@ -1543,12 +1548,7 @@ impl OperatorControlCenterService {
             expires_at_unix_seconds: now_unix_seconds + MAX_RECOVERY_JOB_SECONDS,
             last_error_class: None,
         };
-        self.create_record(
-            ControlKeyspace::operator_recovery_job_key(&record.id)?,
-            &record,
-        )
-        .await?;
-        self.append_activity(
+        let activity = self.activity_record(
             actor,
             "recovery_create",
             &record.id,
@@ -1556,8 +1556,14 @@ impl OperatorControlCenterService {
             "allowed",
             &request.guard,
             now_unix_seconds,
+        );
+        self.create_record(
+            activity,
+            ControlKeyspace::operator_recovery_job_key(&record.id)?,
+            &record,
         )
         .await?;
+
         Ok(record)
     }
 
@@ -1695,8 +1701,7 @@ impl OperatorControlCenterService {
         next.updated_at_unix_seconds = now_unix_seconds;
         next.verification_succeeded |= verification_succeeded;
         next.last_error_class = error_class;
-        self.replace_record(key, &previous, &next).await?;
-        self.append_activity(
+        let activity = self.activity_record(
             actor,
             "recovery_advance",
             id,
@@ -1704,8 +1709,10 @@ impl OperatorControlCenterService {
             "allowed",
             guard,
             now_unix_seconds,
-        )
-        .await?;
+        );
+        self.replace_record(Some(activity), key, &previous, &next)
+            .await?;
+
         Ok(next)
     }
 
@@ -1831,9 +1838,7 @@ impl OperatorControlCenterService {
             created_at_unix_seconds: now_unix_seconds,
             expires_at_unix_seconds: now_unix_seconds + 60 * 60,
         };
-        self.create_record(ControlKeyspace::operator_activity_export_key(&id)?, &record)
-            .await?;
-        self.append_activity(
+        let activity = self.activity_record(
             actor,
             "activity_export",
             &id,
@@ -1841,8 +1846,14 @@ impl OperatorControlCenterService {
             "allowed",
             guard,
             now_unix_seconds,
+        );
+        self.create_record(
+            activity,
+            ControlKeyspace::operator_activity_export_key(&id)?,
+            &record,
         )
         .await?;
+
         Ok(record)
     }
 
@@ -1925,7 +1936,7 @@ impl OperatorControlCenterService {
         next.state = ActivityExportState::Ready;
         next.record_count = selected.len();
         next.checksum = Some(blake3::hash(&bytes).to_hex().to_string());
-        self.replace_record(key, &previous, &next).await?;
+        self.replace_record(None, key, &previous, &next).await?;
         Ok(next)
     }
 
@@ -2214,36 +2225,63 @@ impl OperatorControlCenterService {
 
     async fn create_record<T: Serialize>(
         &self,
+        activity: ActivityRecord,
         key: Vec<u8>,
         record: &T,
     ) -> Result<(), OperatorControlCenterError> {
         let mut batch = WriteBatch::new();
         batch.put(&key, serde_json::to_vec(record)?);
-        self.apply(AtomicWrite {
-            conditions: vec![KeyCondition::Missing { key }],
-            batch,
-            durability: self.durability,
-        })
+        self.apply_with_activity(
+            Some(activity),
+            AtomicWrite {
+                conditions: vec![KeyCondition::Missing { key }],
+                batch,
+                durability: self.durability,
+            },
+        )
         .await
     }
 
     async fn replace_record<T: Serialize>(
         &self,
+        activity: Option<ActivityRecord>,
         key: Vec<u8>,
         previous: &T,
         next: &T,
     ) -> Result<(), OperatorControlCenterError> {
         let mut batch = WriteBatch::new();
         batch.put(&key, serde_json::to_vec(next)?);
-        self.apply(AtomicWrite {
-            conditions: vec![KeyCondition::ValueEquals {
-                key,
-                value: serde_json::to_vec(previous)?,
-            }],
-            batch,
-            durability: self.durability,
-        })
+        self.apply_with_activity(
+            activity,
+            AtomicWrite {
+                conditions: vec![KeyCondition::ValueEquals {
+                    key,
+                    value: serde_json::to_vec(previous)?,
+                }],
+                batch,
+                durability: self.durability,
+            },
+        )
         .await
+    }
+
+    async fn apply_with_activity(
+        &self,
+        activity: Option<ActivityRecord>,
+        mut write: AtomicWrite,
+    ) -> Result<(), OperatorControlCenterError> {
+        let Some(activity) = activity else {
+            return self.apply(write).await;
+        };
+        let first_activity_condition = write.conditions.len();
+        activity.stage(self.adapter.as_ref(), &mut write).await?;
+        match self.adapter.compare_and_write(write).await? {
+            CompareAndWriteResult::Applied => Ok(()),
+            CompareAndWriteResult::Conflict {
+                failed_condition, ..
+            } if failed_condition >= first_activity_condition => Err(activity_unavailable().into()),
+            CompareAndWriteResult::Conflict { .. } => Err(OperatorControlCenterError::Conflict),
+        }
     }
 
     async fn apply(&self, write: AtomicWrite) -> Result<(), OperatorControlCenterError> {
@@ -2254,7 +2292,7 @@ impl OperatorControlCenterService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn append_activity(
+    fn activity_record(
         &self,
         actor: &OperatorPrincipal,
         action: &str,
@@ -2263,7 +2301,7 @@ impl OperatorControlCenterService {
         outcome: &str,
         guard: &GuardedMutation,
         now_unix_seconds: u64,
-    ) -> Result<(), OperatorControlCenterError> {
+    ) -> ActivityRecord {
         let id = format!(
             "evt_{}",
             &blake3::hash(format!("{}:{}:{}", guard.operation_key, action, target).as_bytes())
@@ -2282,11 +2320,7 @@ impl OperatorControlCenterService {
             integrity: String::new(),
         };
         record.integrity = record.computed_integrity();
-        let key = ControlKeyspace::operator_activity_key(now_unix_seconds * 1_000, &id)?;
-        match self.create_record(key, &record).await {
-            Ok(()) | Err(OperatorControlCenterError::Conflict) => Ok(()),
-            Err(error) => Err(error),
-        }
+        record
     }
 
     fn require_global(
@@ -2457,7 +2491,45 @@ pub struct ActivityRecord {
     pub integrity: String,
 }
 
+fn activity_unavailable() -> StorageError {
+    StorageError::new(
+        mako_storage::StorageErrorKind::Unavailable,
+        "activity",
+        false,
+        "required activity is unavailable",
+    )
+}
+
 impl ActivityRecord {
+    /// Keep the original key and integrity digest. Identical activity may be
+    /// reused only if its bytes are still identical when the mutation commits.
+    pub async fn stage(
+        &self,
+        adapter: &dyn KvAdapter,
+        write: &mut AtomicWrite,
+    ) -> Result<(), StorageError> {
+        let key = ControlKeyspace::operator_activity_key(
+            self.at_unix_seconds.max(1).saturating_mul(1_000),
+            &self.id,
+        )
+        .map_err(|_| activity_unavailable())?;
+        if !self.integrity_valid() || write.batch.operations().iter().any(|op| op.key() == key) {
+            return Err(activity_unavailable());
+        }
+        let value = serde_json::to_vec(self).map_err(|_| activity_unavailable())?;
+        match adapter.get(&key).await? {
+            Some(actual) if actual == value => write
+                .conditions
+                .push(KeyCondition::ValueEquals { key, value }),
+            Some(_) => return Err(activity_unavailable()),
+            None => {
+                write.batch.put(&key, value);
+                write.conditions.push(KeyCondition::Missing { key });
+            }
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn computed_integrity(&self) -> String {
         let canonical = serde_json::json!({
@@ -2888,7 +2960,7 @@ mod tests {
     #[derive(Default)]
     struct Audit(Mutex<Vec<OperatorAuditEvent>>);
 
-    impl OperatorAuditSink for Audit {
+    impl crate::audited::Observer<OperatorAuditEvent> for Audit {
         fn record(&self, event: OperatorAuditEvent) {
             self.0.lock().expect("audit lock").push(event);
         }
@@ -3941,7 +4013,7 @@ mod tests {
             OperatorPermission::ActivityExport,
         ]);
         let activity_guard = guard("test_activity", "target-example", 0, "operation-activity");
-        futures::executor::block_on(service.append_activity(
+        let activity = service.activity_record(
             &operator,
             "test_activity",
             "target-example",
@@ -3949,18 +4021,23 @@ mod tests {
             "allowed",
             &activity_guard,
             1_000,
-        ))
-        .expect("first projection");
-        futures::executor::block_on(service.append_activity(
-            &operator,
-            "test_activity",
-            "target-example",
-            None,
-            "allowed",
-            &activity_guard,
-            1_000,
-        ))
-        .expect("duplicate projection is idempotent");
+        );
+        let write = |value: &[u8]| {
+            let mut batch = WriteBatch::new();
+            batch.put(b"test_record", value);
+            futures::executor::block_on(service.apply_with_activity(
+                Some(activity.clone()),
+                AtomicWrite::unconditional(batch, service.durability),
+            ))
+        };
+        write(b"first").expect("first projection");
+        write(b"second").expect("duplicate projection is idempotent");
+        assert_eq!(
+            futures::executor::block_on(adapter.get(b"test_record"))
+                .unwrap()
+                .as_deref(),
+            Some(b"second".as_slice())
+        );
 
         let activity = futures::executor::block_on(service.activity(
             &operator,

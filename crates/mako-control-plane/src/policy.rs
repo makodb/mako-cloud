@@ -82,6 +82,13 @@ impl fmt::Debug for PolicyAdminService {
 }
 
 impl PolicyAdminService {
+    fn audited(&self, event: ControlAuditEvent) -> Self {
+        Self {
+            adapter: crate::audited::Audit::control(&self.audit, event).on(&self.adapter),
+            ..self.clone()
+        }
+    }
+
     pub fn new(
         adapter: Arc<dyn KvAdapter>,
         durability: Durability,
@@ -126,10 +133,7 @@ impl PolicyAdminService {
             input.rules,
             [],
         )?;
-        self.store(&input.tenant, &input.collection_id)?
-            .create_draft(&policy)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization_id,
             ControlAuditAction::PolicyDraftCreate,
@@ -139,6 +143,10 @@ impl PolicyAdminService {
             input.now_unix_seconds,
             ControlAuditOutcome::Allowed,
         );
+        self.audited(event)
+            .store(&input.tenant, &input.collection_id)?
+            .create_draft(&policy)
+            .await?;
         Ok(policy)
     }
 
@@ -165,7 +173,7 @@ impl PolicyAdminService {
             .policy_version(version)
             .await?
             .ok_or(PolicyAdminError::NotFound)?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization_id,
             ControlAuditAction::PolicyRead,
@@ -174,7 +182,7 @@ impl PolicyAdminService {
             version.get(),
             now_unix_seconds,
             ControlAuditOutcome::Allowed,
-        );
+        ));
         Ok(policy)
     }
 
@@ -196,7 +204,7 @@ impl PolicyAdminService {
             .await?;
         let policy = self.store(tenant, collection_id)?.active_policy().await?;
         let epoch = self.epochs(tenant)?.environment_epoch().await?.get();
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization_id,
             ControlAuditAction::PolicyRead,
@@ -205,7 +213,7 @@ impl PolicyAdminService {
             policy.as_ref().map_or(0, |policy| policy.version().get()),
             now_unix_seconds,
             ControlAuditOutcome::Allowed,
-        );
+        ));
         Ok(ActivePolicyView {
             default_deny: policy.is_none(),
             policy,
@@ -232,15 +240,7 @@ impl PolicyAdminService {
             .await?;
         let schema = self.collection_schema(tenant, collection_id).await?;
         let version = PolicyVersion::new(version)?;
-        let validation = self
-            .store(tenant, collection_id)?
-            .validate_version(version, &schema, &self.compiler)
-            .await?;
-        let view = PolicyValidationView {
-            valid: validation.compilation().compiled().is_some(),
-            policy: validation.policy().clone(),
-        };
-        self.audit(
+        let event = self.event(
             actor,
             &organization_id,
             ControlAuditAction::PolicyValidate,
@@ -250,6 +250,15 @@ impl PolicyAdminService {
             now_unix_seconds,
             ControlAuditOutcome::Allowed,
         );
+        let validation = self
+            .audited(event)
+            .store(tenant, collection_id)?
+            .validate_version(version, &schema, &self.compiler)
+            .await?;
+        let view = PolicyValidationView {
+            valid: validation.compilation().compiled().is_some(),
+            policy: validation.policy().clone(),
+        };
         Ok(view)
     }
 
@@ -280,7 +289,7 @@ impl PolicyAdminService {
             .store(tenant, collection_id)?
             .test_examples(version, &schema, &self.compiler, examples)
             .await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization_id,
             ControlAuditAction::PolicyTest,
@@ -289,7 +298,7 @@ impl PolicyAdminService {
             version.get(),
             now_unix_seconds,
             ControlAuditOutcome::Allowed,
-        );
+        ));
         Ok(decisions.into_iter().map(Into::into).collect())
     }
 
@@ -350,18 +359,7 @@ impl PolicyAdminService {
             .await?;
         let schema = self.collection_schema(tenant, collection_id).await?;
         let version = PolicyVersion::new(version)?;
-        let store = self.store(tenant, collection_id)?;
-        if rollback {
-            store.rollback(version, &schema, &self.compiler).await?;
-        } else {
-            store.activate(version, &schema, &self.compiler).await?;
-        }
-        let policy = store
-            .active_policy()
-            .await?
-            .ok_or(PolicyAdminError::NotFound)?;
-        let authorization_epoch = self.epochs(tenant)?.environment_epoch().await?.get();
-        self.audit(
+        let event = self.event(
             actor,
             &organization_id,
             action,
@@ -371,6 +369,18 @@ impl PolicyAdminService {
             now_unix_seconds,
             ControlAuditOutcome::Allowed,
         );
+        let store = self.audited(event.clone()).store(tenant, collection_id)?;
+        if !store
+            .activate_atomically(version, &schema, &self.compiler)
+            .await?
+        {
+            self.audit.record(event);
+        }
+        let policy = store
+            .active_policy()
+            .await?
+            .ok_or(PolicyAdminError::NotFound)?;
+        let authorization_epoch = self.epochs(tenant)?.environment_epoch().await?.get();
         Ok(ActivePolicyView {
             policy: Some(policy),
             authorization_epoch,
@@ -440,7 +450,7 @@ impl PolicyAdminService {
             .get_membership(project.organization_id(), actor.identity_id())
             .await?;
         let Some(membership) = membership else {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 project.organization_id(),
                 action,
@@ -449,7 +459,7 @@ impl PolicyAdminService {
                 0,
                 now_unix_seconds,
                 ControlAuditOutcome::Denied,
-            );
+            ));
             return Err(PolicyAdminError::Forbidden);
         };
         if mutation && !membership.role().can_mutate_projects() {
@@ -459,7 +469,7 @@ impl PolicyAdminService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn audit(
+    fn event(
         &self,
         actor: &DeveloperPrincipal,
         organization_id: &OrganizationId,
@@ -469,8 +479,8 @@ impl PolicyAdminService {
         version: u64,
         at_unix_seconds: u64,
         outcome: ControlAuditOutcome,
-    ) {
-        self.audit.record(ControlAuditEvent {
+    ) -> ControlAuditEvent {
+        ControlAuditEvent {
             organization_id: organization_id.clone(),
             actor_id: actor.identity_id().clone(),
             action,
@@ -483,7 +493,7 @@ impl PolicyAdminService {
             ),
             outcome,
             at_unix_seconds,
-        });
+        }
     }
 }
 
@@ -571,7 +581,7 @@ mod tests {
     #[derive(Default)]
     struct AuditLog(Mutex<Vec<ControlAuditEvent>>);
 
-    impl ControlAuditSink for AuditLog {
+    impl crate::audited::Observer<ControlAuditEvent> for AuditLog {
         fn record(&self, event: ControlAuditEvent) {
             self.0.lock().expect("audit lock").push(event);
         }
@@ -781,6 +791,107 @@ mod tests {
                 .expect("rollback");
             assert_eq!(rolled_back.policy.expect("policy").version().get(), 1);
             assert_eq!(rolled_back.authorization_epoch, 3);
+        });
+    }
+
+    #[test]
+    fn activation_and_rollback_cannot_commit_validation_or_advance_the_epoch_without_audit() {
+        use mako_storage::{AtomicWrite, CompareAndWriteResult, StorageErrorKind, StorageResult};
+
+        struct Reject(ControlAuditAction);
+
+        #[async_trait::async_trait]
+        impl ControlAuditSink for Reject {
+            fn record(&self, _: ControlAuditEvent) {
+                panic!("a policy change must use the atomic sink");
+            }
+
+            async fn commit(
+                &self,
+                _: &dyn KvAdapter,
+                write: AtomicWrite,
+                events: &[ControlAuditEvent],
+            ) -> StorageResult<CompareAndWriteResult> {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].action, self.0);
+                // A single-record validation write would expose an intermediate state.
+                assert!(write.batch.operations().len() >= 3);
+                Err(StorageError::new(
+                    StorageErrorKind::Unavailable,
+                    "audit",
+                    false,
+                    "audit failure",
+                ))
+            }
+        }
+
+        futures::executor::block_on(async {
+            let (service, actor, tenant, collection) = fixture().await;
+            for version in 1..=2 {
+                service
+                    .create_draft(
+                        &actor,
+                        NewPolicyDraft {
+                            tenant: tenant.clone(),
+                            collection_id: collection.clone(),
+                            version,
+                            rules: vec![rule("true")],
+                            now_unix_seconds: 2,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            service
+                .activate(&actor, &tenant, &collection, 1, 3)
+                .await
+                .unwrap();
+            let store = service.store(&tenant, &collection).unwrap();
+            for (action, version) in [
+                (ControlAuditAction::PolicyActivate, 2),
+                (ControlAuditAction::PolicyRollback, 1),
+            ] {
+                let candidate = PolicyVersion::new(version).unwrap();
+                let before = store.policy_version(candidate).await.unwrap();
+                let active = service
+                    .active_policy(&actor, &tenant, &collection, 4)
+                    .await
+                    .unwrap();
+                let mut failing = service.clone();
+                failing.audit = Arc::new(Reject(action));
+                let result = if action == ControlAuditAction::PolicyActivate {
+                    failing
+                        .activate(&actor, &tenant, &collection, version, 5)
+                        .await
+                } else {
+                    failing
+                        .rollback(&actor, &tenant, &collection, version, 5)
+                        .await
+                };
+                assert!(matches!(
+                    result,
+                    Err(PolicyAdminError::Store(PolicyStoreError::Storage(
+                        StorageError {
+                            kind: StorageErrorKind::Unavailable,
+                            ..
+                        }
+                    )))
+                ));
+                assert_eq!(store.policy_version(candidate).await.unwrap(), before);
+                assert_eq!(
+                    service
+                        .active_policy(&actor, &tenant, &collection, 6)
+                        .await
+                        .unwrap(),
+                    active
+                );
+                if version == 2 {
+                    service
+                        .activate(&actor, &tenant, &collection, 2, 7)
+                        .await
+                        .unwrap();
+                }
+            }
         });
     }
 

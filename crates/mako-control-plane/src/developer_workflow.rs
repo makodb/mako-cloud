@@ -795,6 +795,31 @@ impl DeveloperRegistrationService {
         password: &str,
         now_unix_seconds: u64,
     ) -> Result<Option<AuthenticationIdentityRecord>, DeveloperWorkflowError> {
+        let Some((previous, identity)) = self
+            .check_password_identity(email, password, now_unix_seconds)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if previous != identity {
+            self.store
+                .replace_authentication_identity(&previous, &identity)
+                .await?;
+        }
+        Ok(Some(identity))
+    }
+
+    /// Return the stored and verified identity so an operator sign-in can
+    /// commit a password hash upgrade with its session and audit entry.
+    pub(crate) async fn check_password_identity(
+        &self,
+        email: &str,
+        password: &str,
+        now_unix_seconds: u64,
+    ) -> Result<
+        Option<(AuthenticationIdentityRecord, AuthenticationIdentityRecord)>,
+        DeveloperWorkflowError,
+    > {
         if password.len() > MAXIMUM_PASSWORD_BYTES {
             return Ok(None);
         }
@@ -827,14 +852,11 @@ impl DeveloperRegistrationService {
         if !has_stored_password {
             return Ok(None);
         }
+        let previous = identity.clone();
         if let Some(upgraded) = upgraded {
-            let previous = identity.clone();
             identity.upgrade_password_hash(upgraded.encoded(), now_unix_seconds)?;
-            self.store
-                .replace_authentication_identity(&previous, &identity)
-                .await?;
         }
-        Ok(Some(identity))
+        Ok(Some((previous, identity)))
     }
 
     pub async fn refresh(
@@ -1018,6 +1040,18 @@ impl DeveloperRegistrationService {
         source: &str,
         now_unix_seconds: u64,
     ) -> Result<DeveloperRecoveryOutcome, DeveloperWorkflowError> {
+        self.complete_recovery(raw_token, new_password, source, now_unix_seconds, None)
+            .await
+    }
+
+    pub(crate) async fn complete_recovery(
+        &self,
+        raw_token: &str,
+        new_password: &str,
+        source: &str,
+        now_unix_seconds: u64,
+        operators: Option<&crate::OperatorAuthenticationService>,
+    ) -> Result<DeveloperRecoveryOutcome, DeveloperWorkflowError> {
         self.require_enabled()?;
         validate_public_text(source, 1, MAXIMUM_SOURCE_BYTES)?;
         // Refused before the token is looked at, so the answer says nothing
@@ -1066,16 +1100,29 @@ impl DeveloperRegistrationService {
         next_identity.replace_password_hash(new_hash.encoded(), now_unix_seconds)?;
         let mut consumed = previous_token.clone();
         consumed.consume(now_unix_seconds)?;
-        match self
-            .store
-            .consume_token_and_replace_authentication_identity(
+        let result = if let Some(operators) = operators {
+            // Recovery changes the hash and credential epoch only. The same
+            // decision consumes the token and invalidates operator sessions.
+            let write = self.store.identity_token_write(
                 &previous_identity,
                 &next_identity,
                 &previous_token,
                 &consumed,
-            )
-            .await
-        {
+            )?;
+            operators
+                .commit_recovery(previous_identity.id(), now_unix_seconds, write)
+                .await
+        } else {
+            self.store
+                .consume_token_and_replace_authentication_identity(
+                    &previous_identity,
+                    &next_identity,
+                    &previous_token,
+                    &consumed,
+                )
+                .await
+        };
+        match result {
             Ok(()) => Ok(DeveloperRecoveryOutcome::Completed {
                 identity_id: previous_identity.id().clone(),
             }),

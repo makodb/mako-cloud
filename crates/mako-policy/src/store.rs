@@ -177,6 +177,37 @@ impl PolicyStore {
             ));
         };
 
+        self.commit_activation(version).await?;
+        Ok(compiled)
+    }
+
+    /// Control-plane activation and rollback carry a required audit entry.
+    /// Validate in memory so neither the validated state nor a success event
+    /// can escape before the active pointer and epoch have committed.
+    /// Returns false for a replay of the already active version.
+    pub async fn activate_atomically(
+        &self,
+        version: PolicyVersion,
+        schema: &Value,
+        compiler: &PolicyCompiler,
+    ) -> Result<bool, PolicyStoreError> {
+        let policy = self
+            .policy_version(version)
+            .await?
+            .ok_or(PolicyStoreError::VersionNotFound)?;
+        if self.active_version().await? == Some(version) && policy.state() != PolicyState::Active {
+            return Err(PolicyStoreError::CorruptActivePointer);
+        }
+        let compilation = compiler.compile(&policy, schema)?;
+        if compilation.compiled().is_none() {
+            return Err(PolicyStoreError::ValidationFailed(
+                compilation.diagnostics().to_vec(),
+            ));
+        }
+        self.commit_activation(version).await
+    }
+
+    async fn commit_activation(&self, version: PolicyVersion) -> Result<bool, PolicyStoreError> {
         let candidate_key = self.version_key(version)?;
         let active_key = self.active_key()?;
         for _ in 0..8 {
@@ -189,7 +220,7 @@ impl PolicyStore {
             let active_bytes = self.adapter.get(&active_key).await?;
             let active_version = active_bytes.as_deref().map(decode_version).transpose()?;
             if active_version == Some(version) && candidate.state() == PolicyState::Active {
-                return Ok(compiled);
+                return Ok(false);
             }
             let authorization = prepare_environment_advance(
                 self.adapter.as_ref(),
@@ -254,7 +285,7 @@ impl PolicyStore {
                 .await?
                 == CompareAndWriteResult::Applied
             {
-                return Ok(compiled);
+                return Ok(true);
             }
         }
         Err(PolicyStoreError::ConcurrentLifecycleChange)

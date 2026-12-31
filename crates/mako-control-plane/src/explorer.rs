@@ -250,8 +250,23 @@ impl ExplorerGrantService {
             }
         };
 
+        let nonce = random_id("xnonce_");
+        let grant_id = grant_id_for_nonce(&nonce)?;
+        let event = ControlAuditEvent {
+            organization_id: project.organization_id().clone(),
+            actor_id: actor.identity_id().clone(),
+            action: ControlAuditAction::ExplorerGrantIssue,
+            target: format!(
+                "{}/{}/{}:{grant_id}",
+                request.tenant.project_id(),
+                request.tenant.environment_id(),
+                request.collection_id
+            ),
+            outcome: ControlAuditOutcome::Allowed,
+            at_unix_seconds: now_unix_seconds,
+        };
         let authority = ExplorerAuthorizationStore::new(
-            Arc::clone(&self.adapter),
+            crate::audited::Audit::control(&self.audit, event).on(&self.adapter),
             &request.tenant,
             &request.tenant,
             self.durability,
@@ -261,18 +276,11 @@ impl ExplorerGrantService {
         // local copy instead stranded the explorer at the first such change:
         // the data plane refused every grant as stale from then on.
         let authorization_epoch = self.epochs.current(actor, &request.tenant).await?;
-        catch_up_epoch(
-            &authority,
-            actor.identity_id().as_str(),
-            authorization_epoch,
-        )
-        .await?;
-        let nonce = random_id("xnonce_");
         let expires_at_unix_seconds = now_unix_seconds
             .checked_add(request.duration_seconds.min(EXPLORER_MAX_GRANT_SECONDS))
             .ok_or(ExplorerGrantError::InvalidRequest)?;
         authority
-            .record_issue(&ExplorerGrantAuthorityRecord {
+            .record_issue_with_catch_up(&ExplorerGrantAuthorityRecord {
                 nonce: nonce.clone(),
                 developer_identity_id: actor.identity_id().as_str().to_owned(),
                 mode: request.mode,
@@ -298,20 +306,6 @@ impl ExplorerGrantService {
             expires_at_unix_seconds,
             key_id: String::new(),
         })?;
-        let grant_id = grant_id_for_nonce(&nonce)?;
-        self.audit.record(ControlAuditEvent {
-            organization_id: project.organization_id().clone(),
-            actor_id: actor.identity_id().clone(),
-            action: ControlAuditAction::ExplorerGrantIssue,
-            target: format!(
-                "{}/{}/{}:{grant_id}",
-                request.tenant.project_id(),
-                request.tenant.environment_id(),
-                request.collection_id
-            ),
-            outcome: ControlAuditOutcome::Allowed,
-            at_unix_seconds: now_unix_seconds,
-        });
         Ok(ExplorerGrantView {
             grant_id,
             capability: token.expose_for_authorization_header().to_owned(),
@@ -340,16 +334,7 @@ impl ExplorerGrantService {
             .get_membership(project.organization_id(), actor.identity_id())
             .await?
             .ok_or(ExplorerGrantError::NotFound)?;
-        let authority = ExplorerAuthorizationStore::new(
-            Arc::clone(&self.adapter),
-            tenant,
-            tenant,
-            self.durability,
-        )?;
-        authority
-            .revoke(nonce, actor.identity_id().as_str(), now_unix_seconds)
-            .await?;
-        self.audit.record(ControlAuditEvent {
+        let event = ControlAuditEvent {
             organization_id: project.organization_id().clone(),
             actor_id: actor.identity_id().clone(),
             action: ControlAuditAction::ExplorerGrantRevoke,
@@ -360,7 +345,21 @@ impl ExplorerGrantService {
             ),
             outcome: ControlAuditOutcome::Allowed,
             at_unix_seconds: now_unix_seconds,
-        });
+        };
+        let authority = ExplorerAuthorizationStore::new(
+            crate::audited::Audit::control(&self.audit, event.clone()).on(&self.adapter),
+            tenant,
+            tenant,
+            self.durability,
+        )?;
+        let grant = authority
+            .revoke(nonce, actor.identity_id().as_str(), now_unix_seconds)
+            .await?;
+        if grant.revoked_at_unix_seconds != Some(now_unix_seconds) {
+            // The grant was already revoked. A same-second retry already
+            // has this exact event ID.
+            self.audit.record(event);
+        }
         Ok(ExplorerGrantRevocation {
             grant_id: grant_id_for_nonce(nonce)?,
             revoked_at_unix_seconds: now_unix_seconds,
@@ -620,27 +619,6 @@ impl ExplorerEpochs for DataPlaneExplorerEpochs {
     }
 }
 
-/// Brings control storage's copy of a developer's epoch up to `target`, so the
-/// grant it records there carries the same epoch as the capability. A copy
-/// that is already ahead cannot be wound back and fails the grant.
-async fn catch_up_epoch(
-    authority: &ExplorerAuthorizationStore,
-    developer_identity_id: &str,
-    target: u64,
-) -> Result<(), ExplorerGrantError> {
-    const MAX_ADVANCES: u64 = 4_096;
-    let mut local = authority.current_epoch(developer_identity_id).await?;
-    if local > target || target - local > MAX_ADVANCES {
-        return Err(ExplorerGrantError::Authority(
-            ExplorerAuthorizationError::StaleEpoch,
-        ));
-    }
-    while local < target {
-        local = authority.advance_epoch(developer_identity_id).await?;
-    }
-    Ok(())
-}
-
 #[derive(Debug)]
 pub enum ExplorerGrantError {
     InvalidRequest,
@@ -714,28 +692,53 @@ mod tests {
     fn control_storage_catches_up_with_the_authoritative_epoch() {
         futures::executor::block_on(async {
             let authority = store();
+            let grant = |nonce: &str, epoch| ExplorerGrantAuthorityRecord {
+                nonce: nonce.to_owned(),
+                developer_identity_id: "dev_abcdefgh".to_owned(),
+                mode: ExplorerAccessMode::Administrative,
+                authorization_epoch: epoch,
+                issued_at_unix_seconds: 1,
+                expires_at_unix_seconds: 20,
+                revoked_at_unix_seconds: None,
+            };
             assert_eq!(
                 authority.current_epoch("dev_abcdefgh").await.expect("read"),
                 1
             );
-            catch_up_epoch(&authority, "dev_abcdefgh", 3)
+            authority
+                .record_issue_with_catch_up(&grant("nonce_abcdefghijklmno1", 3))
                 .await
                 .expect("catch up");
             assert_eq!(
                 authority.current_epoch("dev_abcdefgh").await.expect("read"),
                 3
             );
-            // Already current: nothing to do.
-            catch_up_epoch(&authority, "dev_abcdefgh", 3)
+            // An already-current epoch is accepted without advancing it.
+            authority
+                .record_issue_with_catch_up(&grant("nonce_abcdefghijklmno2", 3))
                 .await
                 .expect("current");
             // A copy ahead of the authority cannot be wound back.
             assert!(matches!(
-                catch_up_epoch(&authority, "dev_abcdefgh", 2).await,
-                Err(ExplorerGrantError::Authority(
-                    ExplorerAuthorizationError::StaleEpoch
-                ))
+                authority
+                    .record_issue_with_catch_up(&grant("nonce_abcdefghijklmno3", 2))
+                    .await,
+                Err(ExplorerAuthorizationError::StaleEpoch)
             ));
+            assert!(matches!(
+                authority
+                    .record_issue_with_catch_up(&grant("nonce_abcdefghijklmno3", 4_100))
+                    .await,
+                Err(ExplorerAuthorizationError::StaleEpoch)
+            ));
+            // A colliding nonce cannot advance the epoch on its own.
+            assert!(matches!(
+                authority
+                    .record_issue_with_catch_up(&grant("nonce_abcdefghijklmno1", 4))
+                    .await,
+                Err(ExplorerAuthorizationError::ConcurrentUpdate)
+            ));
+            assert_eq!(authority.current_epoch("dev_abcdefgh").await.unwrap(), 3);
         });
     }
 }

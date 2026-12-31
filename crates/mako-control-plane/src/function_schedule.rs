@@ -1575,6 +1575,13 @@ impl fmt::Debug for FunctionScheduleService {
 }
 
 impl FunctionScheduleService {
+    fn audited(&self, event: ControlAuditEvent) -> FunctionScheduleStore {
+        FunctionScheduleStore {
+            adapter: crate::audited::Audit::control(&self.audit, event).on(&self.store.adapter),
+            durability: self.store.durability,
+        }
+    }
+
     #[must_use]
     pub fn new(
         store: FunctionScheduleStore,
@@ -1684,8 +1691,7 @@ impl FunctionScheduleService {
             created_at_unix_seconds: now_unix_seconds,
             updated_at_unix_seconds: now_unix_seconds,
         };
-        self.store.insert_schedule(&record).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -1693,6 +1699,7 @@ impl FunctionScheduleService {
             &schedule_target(function_name, &record.id),
             now_unix_seconds,
         );
+        self.audited(event).insert_schedule(&record).await?;
         Ok(record)
     }
 
@@ -1757,17 +1764,7 @@ impl FunctionScheduleService {
             };
         }
         next.updated_at_unix_seconds = now_unix_seconds;
-        if next != previous
-            && !self
-                .store
-                .replace_schedule(&previous, &next, WriteBatch::new())
-                .await?
-        {
-            return Err(FunctionScheduleError::Conflict(
-                "function schedule changed concurrently; read it again",
-            ));
-        }
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -1775,6 +1772,17 @@ impl FunctionScheduleService {
             &schedule_target(function_name, id),
             now_unix_seconds,
         );
+        if next == previous {
+            self.audit.record(event);
+        } else if !self
+            .audited(event)
+            .replace_schedule(&previous, &next, WriteBatch::new())
+            .await?
+        {
+            return Err(FunctionScheduleError::Conflict(
+                "function schedule changed concurrently; read it again",
+            ));
+        }
         Ok(next)
     }
 
@@ -1802,8 +1810,7 @@ impl FunctionScheduleService {
             .get_schedule(tenant, function_name, id)
             .await?
             .ok_or(FunctionScheduleError::ScheduleNotFound)?;
-        self.store.remove_schedule(&record).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -1811,6 +1818,7 @@ impl FunctionScheduleService {
             &schedule_target(function_name, id),
             now_unix_seconds,
         );
+        self.audited(event).remove_schedule(&record).await?;
         Ok(())
     }
 
@@ -1852,8 +1860,7 @@ impl FunctionScheduleService {
         }
         let run =
             FunctionScheduleRunRecord::new(&schedule, now_unix_seconds, true, now_unix_seconds);
-        self.store.insert_queued_run(&run).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -1861,6 +1868,7 @@ impl FunctionScheduleService {
             &format!("{}/{}", schedule_target(function_name, id), run.id.as_str()),
             now_unix_seconds,
         );
+        self.audited(event).insert_queued_run(&run).await?;
         Ok(run)
     }
 
@@ -1945,7 +1953,7 @@ impl FunctionScheduleService {
         Ok(project.organization_id().clone())
     }
 
-    fn audit(
+    fn event(
         &self,
         actor: &DeveloperPrincipal,
         organization: &OrganizationId,
@@ -1953,15 +1961,15 @@ impl FunctionScheduleService {
         action: ControlAuditAction,
         target: &str,
         at_unix_seconds: u64,
-    ) {
-        self.audit.record(ControlAuditEvent {
+    ) -> ControlAuditEvent {
+        ControlAuditEvent {
             organization_id: organization.clone(),
             actor_id: actor.identity_id().clone(),
             action,
             target: audit_target(tenant, target),
             outcome: ControlAuditOutcome::Allowed,
             at_unix_seconds,
-        });
+        }
     }
 }
 

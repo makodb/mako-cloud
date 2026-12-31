@@ -157,6 +157,53 @@ impl AuditRecord {
     }
 }
 
+struct EncodedAppend {
+    event_key: Vec<u8>,
+    id_key: Vec<u8>,
+    bytes: Vec<u8>,
+    guard: [u8; 1 + blake3::OUT_LEN],
+}
+
+impl EncodedAppend {
+    fn new(
+        tenant: &TenantScope,
+        category: AuditCategory,
+        event: AuditEvent,
+        redactor: &TelemetryRedactor,
+    ) -> Result<Self, AuditStoreError> {
+        let mut wrapped = ObservabilityEvent::Audit(event);
+        redactor.sanitize_event(&mut wrapped)?;
+        let ObservabilityEvent::Audit(event) = wrapped else {
+            return Err(AuditStoreError::InvalidEvent);
+        };
+        let record = AuditRecord { category, event };
+        record.validate_for(tenant)?;
+        let bytes = serde_json::to_vec(&record).map_err(|_| AuditStoreError::Serialization)?;
+        let event_key = event_key(tenant, &record.event)?;
+        let id_key = id_key(tenant, &record.event.event_id)?;
+        let guard = record.retry_guard()?;
+        Ok(Self {
+            event_key,
+            id_key,
+            bytes,
+            guard,
+        })
+    }
+
+    fn insert(&self, write: &mut AtomicWrite) {
+        write.conditions.push(KeyCondition::Missing {
+            key: self.id_key.clone(),
+        });
+        write.conditions.push(KeyCondition::Missing {
+            key: self.event_key.clone(),
+        });
+        write
+            .batch
+            .put(&self.event_key, &self.bytes)
+            .put(&self.id_key, self.guard);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppendOutcome {
     Created,
@@ -269,39 +316,23 @@ impl AuditStore {
         event: AuditEvent,
         redactor: &TelemetryRedactor,
     ) -> Result<AppendOutcome, AuditStoreError> {
-        let mut wrapped = ObservabilityEvent::Audit(event);
-        redactor.sanitize_event(&mut wrapped)?;
-        let ObservabilityEvent::Audit(event) = wrapped else {
-            return Err(AuditStoreError::InvalidEvent);
-        };
-        let record = AuditRecord { category, event };
-        record.validate_for(tenant)?;
-        let bytes = serde_json::to_vec(&record).map_err(|_| AuditStoreError::Serialization)?;
-        let event_key = event_key(tenant, &record.event)?;
-        let id_key = id_key(tenant, &record.event.event_id)?;
-        let guard = record.retry_guard()?;
-        let mut batch = WriteBatch::with_capacity(2);
-        batch.put(&event_key, &bytes).put(&id_key, guard);
-        match self
-            .adapter
-            .compare_and_write(AtomicWrite {
-                conditions: vec![
-                    KeyCondition::Missing {
-                        key: id_key.clone(),
-                    },
-                    KeyCondition::Missing { key: event_key },
-                ],
-                batch,
-                durability: self.config.durability,
-            })
-            .await?
-        {
+        let append = EncodedAppend::new(tenant, category, event, redactor)?;
+        let mut write =
+            AtomicWrite::unconditional(WriteBatch::with_capacity(2), self.config.durability);
+        append.insert(&mut write);
+        match self.adapter.compare_and_write(write).await? {
             CompareAndWriteResult::Applied => Ok(AppendOutcome::Created),
             CompareAndWriteResult::Conflict {
                 failed_condition: 0,
                 actual_value: Some(actual),
             } if self
-                .is_retry(tenant, &id_key, &actual, &guard, &bytes)
+                .is_retry(
+                    tenant,
+                    &append.id_key,
+                    &actual,
+                    &append.guard,
+                    &append.bytes,
+                )
                 .await? =>
             {
                 Ok(AppendOutcome::AlreadyPresent)
@@ -312,6 +343,54 @@ impl AuditStore {
             } => Err(AuditStoreError::EventIdConflict),
             CompareAndWriteResult::Conflict { .. } => Err(AuditStoreError::CorruptStore),
         }
+    }
+
+    /// Add an immutable event and its ID guard to a mutation of this database.
+    /// A matching retry (including a compacted or legacy guard) still has to
+    /// prove that exact guard at commit. A racing append or compaction conflicts
+    /// on an appended condition, so the caller can rebuild the batch.
+    pub async fn stage_append(
+        &self,
+        write: &mut AtomicWrite,
+        tenant: &TenantScope,
+        category: AuditCategory,
+        event: AuditEvent,
+        redactor: &TelemetryRedactor,
+    ) -> Result<(), AuditStoreError> {
+        let append = EncodedAppend::new(tenant, category, event, redactor)?;
+        // Conditions are evaluated against the pre-write image. Two pending
+        // inserts of the same ID could both see a missing key and the second
+        // one would silently replace the first within the batch.
+        if write
+            .batch
+            .operations()
+            .iter()
+            .any(|op| op.key() == append.id_key || op.key() == append.event_key)
+        {
+            return Err(AuditStoreError::EventIdConflict);
+        }
+        if let Some(actual) = self.adapter.get(&append.id_key).await? {
+            if !self
+                .is_retry(
+                    tenant,
+                    &append.id_key,
+                    &actual,
+                    &append.guard,
+                    &append.bytes,
+                )
+                .await?
+            {
+                return Err(AuditStoreError::EventIdConflict);
+            }
+            write.conditions.push(KeyCondition::ValueEquals {
+                key: append.id_key,
+                value: actual,
+            });
+        } else {
+            append.insert(write);
+        }
+        write.durability = write.durability.max(self.config.durability);
+        Ok(())
     }
 
     async fn is_retry(
@@ -1102,6 +1181,141 @@ mod tests {
         ))
         .unwrap()
         .records
+    }
+
+    #[test]
+    fn staged_appends_are_byte_compatible_and_preserve_conditional_order() {
+        let tenant = test_tenant("example00", "example00");
+        let redactor = TelemetryRedactor::new(Vec::<String>::new()).unwrap();
+        let event = audit_event(&tenant, "aud_stage000", 11_000, "project.update");
+        let original = Arc::new(MemoryAdapter::new());
+        let staged = Arc::new(MemoryAdapter::new());
+        let standalone = store_with_adapter(original.clone());
+        let store = store_with_adapter(staged.clone());
+        block_on(standalone.append(&tenant, AuditCategory::Control, event.clone(), &redactor))
+            .unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b"project", b"updated");
+        let mut write = AtomicWrite {
+            conditions: vec![KeyCondition::Missing {
+                key: b"project".to_vec(),
+            }],
+            batch,
+            durability: Durability::Memory,
+        };
+        block_on(store.stage_append(
+            &mut write,
+            &tenant,
+            AuditCategory::Control,
+            event,
+            &redactor,
+        ))
+        .unwrap();
+        assert!(staged.dump().unwrap().is_empty());
+        assert_eq!(
+            block_on(staged.compare_and_write(write.clone())).unwrap(),
+            CompareAndWriteResult::Applied
+        );
+        let mut rows = staged.dump().unwrap();
+        assert_eq!(
+            rows.remove(b"project".as_slice()),
+            Some(b"updated".to_vec())
+        );
+        assert_eq!(rows, original.dump().unwrap());
+        assert_eq!(
+            block_on(staged.compare_and_write(write)).unwrap(),
+            CompareAndWriteResult::Conflict {
+                failed_condition: 0,
+                actual_value: Some(b"updated".to_vec())
+            }
+        );
+    }
+
+    #[test]
+    fn conflicting_event_ids_in_one_batch_cannot_overwrite_the_first_event() {
+        let tenant = test_tenant("example00", "example00");
+        let adapter = Arc::new(MemoryAdapter::new());
+        let store = store_with_adapter(adapter.clone());
+        let redactor = TelemetryRedactor::new(Vec::<String>::new()).unwrap();
+        let mut write = AtomicWrite::unconditional(WriteBatch::new(), Durability::Memory);
+        let first = audit_event(&tenant, "aud_stage002", 11_000, "project.create");
+        let other = audit_event(&tenant, "aud_stage002", 12_000, "project.delete");
+        block_on(store.stage_append(
+            &mut write,
+            &tenant,
+            AuditCategory::Control,
+            first,
+            &redactor,
+        ))
+        .unwrap();
+        let before = write.clone();
+        assert!(matches!(
+            block_on(store.stage_append(
+                &mut write,
+                &tenant,
+                AuditCategory::Control,
+                other,
+                &redactor
+            )),
+            Err(AuditStoreError::EventIdConflict)
+        ));
+        assert_eq!(write, before);
+        assert!(adapter.dump().unwrap().is_empty());
+    }
+
+    #[test]
+    fn staged_legacy_retry_rechecks_the_guard_at_commit_across_compaction() {
+        let tenant = test_tenant("example00", "example00");
+        let adapter = Arc::new(MemoryAdapter::new());
+        let store = store_with_adapter(adapter.clone());
+        let redactor = TelemetryRedactor::new(Vec::<String>::new()).unwrap();
+        let category = AuditCategory::Control;
+        let event = audit_event(&tenant, "aud_stage001", 11_000, "project.update");
+        let key = event_key(&tenant, &event).unwrap();
+        let id = id_key(&tenant, &event.event_id).unwrap();
+        let bytes = serde_json::to_vec(&AuditRecord {
+            category,
+            event: event.clone(),
+        })
+        .unwrap();
+        let mut legacy = WriteBatch::new();
+        legacy
+            .put(&key, &bytes)
+            .put(&id, blake3::hash(&bytes).as_bytes());
+        block_on(adapter.write(legacy, Durability::Memory)).unwrap();
+        let mut later = event;
+        later.occurred_at_unix_milliseconds += 1_000;
+        let stage = || {
+            let mut batch = WriteBatch::new();
+            batch.put(b"project", b"updated");
+            let mut write = AtomicWrite::unconditional(batch, Durability::Memory);
+            block_on(store.stage_append(&mut write, &tenant, category, later.clone(), &redactor))
+                .unwrap();
+            write
+        };
+        let before = stage();
+        let removed =
+            block_on(store.compact_expired(&tenant, 21_001, RetentionMode::Apply)).unwrap();
+        assert_eq!(removed.events_removed, 1);
+        assert!(matches!(
+            block_on(adapter.compare_and_write(before)).unwrap(),
+            CompareAndWriteResult::Conflict {
+                failed_condition: 0,
+                ..
+            }
+        ));
+        assert!(block_on(adapter.get(b"project")).unwrap().is_none());
+        let guard = block_on(adapter.get(&id)).unwrap().unwrap();
+        assert_eq!(
+            block_on(adapter.compare_and_write(stage())).unwrap(),
+            CompareAndWriteResult::Applied
+        );
+        assert_eq!(block_on(adapter.get(&id)).unwrap(), Some(guard));
+        assert_eq!(
+            block_on(adapter.get(b"project")).unwrap(),
+            Some(b"updated".to_vec())
+        );
+        assert!(recent_records(&store, &tenant).is_empty());
     }
 
     #[test]

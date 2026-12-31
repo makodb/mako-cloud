@@ -355,6 +355,14 @@ impl fmt::Debug for ProjectEnvironmentService {
 }
 
 impl ProjectEnvironmentService {
+    fn audited(&self, events: Vec<ControlAuditEvent>) -> ProjectStore {
+        ProjectStore {
+            adapter: crate::audited::Audit::Control(self.audit.clone(), events)
+                .on(&self.projects.adapter),
+            durability: self.projects.durability,
+        }
+    }
+
     #[must_use]
     pub fn new(
         projects: ProjectStore,
@@ -387,8 +395,7 @@ impl ProjectEnvironmentService {
             input.region,
             input.now_unix_seconds,
         )?;
-        self.projects.create_project(&project).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &input.organization_id,
             ControlAuditAction::ProjectCreate,
@@ -396,6 +403,7 @@ impl ProjectEnvironmentService {
             ControlAuditOutcome::Allowed,
             input.now_unix_seconds,
         );
+        self.audited(vec![event]).create_project(&project).await?;
         Ok(project)
     }
 
@@ -414,14 +422,14 @@ impl ProjectEnvironmentService {
         )
         .await?;
         let projects = self.projects.list_projects(organization_id, limit).await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             organization_id,
             ControlAuditAction::ProjectRead,
             "projects",
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
-        );
+        ));
         Ok(projects)
     }
 
@@ -439,14 +447,14 @@ impl ProjectEnvironmentService {
             now_unix_seconds,
         )
         .await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             project.organization_id(),
             ControlAuditAction::ProjectRead,
             project.id().as_str(),
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
-        );
+        ));
         Ok(project)
     }
 
@@ -581,14 +589,13 @@ impl ProjectEnvironmentService {
             .await?;
         let mut next = previous.clone();
         next.transfer_to(target.clone(), now_unix_seconds)?;
-        self.projects.transfer_project(&previous, &next).await?;
         let record = format!(
             "{} {} -> {}",
             project_id.as_str(),
             previous.organization_id().as_str(),
             target.as_str()
         );
-        self.audit(
+        let source = self.event(
             actor,
             previous.organization_id(),
             ControlAuditAction::ProjectTransfer,
@@ -596,7 +603,7 @@ impl ProjectEnvironmentService {
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
         );
-        self.audit(
+        let destination = self.event(
             actor,
             target,
             ControlAuditAction::ProjectTransfer,
@@ -604,6 +611,9 @@ impl ProjectEnvironmentService {
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
         );
+        self.audited(vec![source, destination])
+            .transfer_project(&previous, &next)
+            .await?;
         Ok(next)
     }
 
@@ -647,8 +657,7 @@ impl ProjectEnvironmentService {
             input.name,
             input.now_unix_seconds,
         )?;
-        self.projects.create_environment(&environment).await?;
-        self.audit(
+        let event = self.event(
             actor,
             project.organization_id(),
             ControlAuditAction::EnvironmentCreate,
@@ -656,6 +665,9 @@ impl ProjectEnvironmentService {
             ControlAuditOutcome::Allowed,
             input.now_unix_seconds,
         );
+        self.audited(vec![event])
+            .create_environment(&environment)
+            .await?;
         Ok(environment)
     }
 
@@ -675,14 +687,14 @@ impl ProjectEnvironmentService {
         )
         .await?;
         let environment = self.environment(project_id, environment_id).await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             project.organization_id(),
             ControlAuditAction::EnvironmentRead,
             environment.id().as_str(),
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
-        );
+        ));
         Ok(environment)
     }
 
@@ -775,8 +787,7 @@ impl ProjectEnvironmentService {
             .await?;
         let mut next = previous.clone();
         mutate(&mut next)?;
-        self.projects.replace_project(&previous, &next).await?;
-        self.audit(
+        let event = self.event(
             actor,
             previous.organization_id(),
             action,
@@ -784,6 +795,9 @@ impl ProjectEnvironmentService {
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
         );
+        self.audited(vec![event])
+            .replace_project(&previous, &next)
+            .await?;
         Ok(next)
     }
 
@@ -805,8 +819,7 @@ impl ProjectEnvironmentService {
         let previous = self.environment(project_id, environment_id).await?;
         let mut next = previous.clone();
         mutate(&mut next)?;
-        self.projects.replace_environment(&previous, &next).await?;
-        self.audit(
+        let event = self.event(
             actor,
             project.organization_id(),
             action,
@@ -814,6 +827,9 @@ impl ProjectEnvironmentService {
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
         );
+        self.audited(vec![event])
+            .replace_environment(&previous, &next)
+            .await?;
         Ok(next)
     }
 
@@ -828,14 +844,14 @@ impl ProjectEnvironmentService {
             .require_member(actor, organization_id, action, now_unix_seconds)
             .await?;
         if !membership.role().can_mutate_projects() {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 organization_id,
                 action,
                 "authorization",
                 ControlAuditOutcome::Denied,
                 now_unix_seconds,
-            );
+            ));
             return Err(ProjectStoreError::Forbidden);
         }
         Ok(())
@@ -855,14 +871,14 @@ impl ProjectEnvironmentService {
             .require_member(actor, organization_id, action, now_unix_seconds)
             .await?;
         if !membership.role().can_manage_members() {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 organization_id,
                 action,
                 "authorization",
                 ControlAuditOutcome::Denied,
                 now_unix_seconds,
-            );
+            ));
             return Err(ProjectStoreError::Forbidden);
         }
         Ok(())
@@ -880,14 +896,14 @@ impl ProjectEnvironmentService {
             .get_membership(organization_id, actor.identity_id())
             .await?;
         membership.ok_or_else(|| {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 organization_id,
                 action,
                 "authorization",
                 ControlAuditOutcome::Denied,
                 now_unix_seconds,
-            );
+            ));
             ProjectStoreError::Forbidden
         })
     }
@@ -910,7 +926,7 @@ impl ProjectEnvironmentService {
             .ok_or(ProjectStoreError::NotFound)
     }
 
-    fn audit(
+    fn event(
         &self,
         actor: &DeveloperPrincipal,
         organization_id: &OrganizationId,
@@ -918,15 +934,15 @@ impl ProjectEnvironmentService {
         target: impl Into<String>,
         outcome: ControlAuditOutcome,
         at_unix_seconds: u64,
-    ) {
-        self.audit.record(ControlAuditEvent {
+    ) -> ControlAuditEvent {
+        ControlAuditEvent {
             organization_id: organization_id.clone(),
             actor_id: actor.identity_id().clone(),
             action,
             target: target.into(),
             outcome,
             at_unix_seconds,
-        });
+        }
     }
 }
 
@@ -1026,7 +1042,7 @@ mod tests {
     #[derive(Default)]
     struct AuditLog(Mutex<Vec<ControlAuditEvent>>);
 
-    impl ControlAuditSink for AuditLog {
+    impl crate::audited::Observer<ControlAuditEvent> for AuditLog {
         fn record(&self, event: ControlAuditEvent) {
             self.0.lock().expect("audit lock").push(event);
         }

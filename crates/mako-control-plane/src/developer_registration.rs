@@ -13,7 +13,7 @@ use crate::{ControlKeyspace, ControlKeyspaceError, DeveloperIdentityId, Develope
 
 const AUTHENTICATION_IDENTITY_SCHEMA_VERSION: u32 = 1;
 const DEVELOPER_ROLE_SCHEMA_VERSION: u32 = 1;
-const DEVELOPER_MIGRATION_VERSION: u32 = 2;
+pub(crate) const DEVELOPER_MIGRATION_VERSION: u32 = 2;
 const DEVELOPER_REFRESH_SESSION_SCHEMA_VERSION: u32 = 2;
 const SECRET_BYTES: usize = 32;
 const MAXIMUM_REVIEW_PAGE: usize = 100;
@@ -2071,6 +2071,22 @@ impl DeveloperRegistrationStore {
         previous_token: &DeveloperAuthTokenRecord,
         consumed_token: &DeveloperAuthTokenRecord,
     ) -> Result<(), DeveloperRegistrationError> {
+        let write = self.identity_token_write(
+            previous_identity,
+            next_identity,
+            previous_token,
+            consumed_token,
+        )?;
+        self.apply(write).await
+    }
+
+    pub(crate) fn identity_token_write(
+        &self,
+        previous_identity: &AuthenticationIdentityRecord,
+        next_identity: &AuthenticationIdentityRecord,
+        previous_token: &DeveloperAuthTokenRecord,
+        consumed_token: &DeveloperAuthTokenRecord,
+    ) -> Result<AtomicWrite, DeveloperRegistrationError> {
         if previous_identity.id() != next_identity.id()
             || previous_identity.normalized_email() != next_identity.normalized_email()
             || previous_token.identity_id != *previous_identity.id()
@@ -2090,7 +2106,7 @@ impl DeveloperRegistrationStore {
         batch.put(&identity_key, serde_json::to_vec(next_identity)?);
         batch.put(&token_key, serde_json::to_vec(consumed_token)?);
         batch.delete(&identity_token_key);
-        self.apply(AtomicWrite {
+        Ok(AtomicWrite {
             conditions: vec![
                 KeyCondition::ValueEquals {
                     key: identity_key,
@@ -2108,7 +2124,6 @@ impl DeveloperRegistrationStore {
             batch,
             durability: self.durability,
         })
-        .await
     }
 
     pub async fn get_current_token(
@@ -3172,7 +3187,9 @@ struct LegacyDeveloperIdentity {
     last_authenticated_at_unix_seconds: u64,
 }
 
-fn parse_legacy_account(value: &[u8]) -> Result<DeveloperAccount, DeveloperRegistrationError> {
+pub(crate) fn parse_legacy_account(
+    value: &[u8],
+) -> Result<DeveloperAccount, DeveloperRegistrationError> {
     if let Ok(account) = serde_json::from_slice::<LegacyDeveloperAccountV1>(value) {
         return account.into_account();
     }

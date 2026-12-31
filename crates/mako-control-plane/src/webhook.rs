@@ -1379,13 +1379,13 @@ impl WebhookStore {
             .transpose()
     }
 
-    async fn put_cursors(
+    fn cursor_changes(
         &self,
         tenant: &TenantScope,
         endpoint_id: &WebhookEndpointId,
         cursors: &BTreeMap<CollectionId, u64>,
         removed: &[CollectionId],
-    ) -> Result<(), WebhookError> {
+    ) -> Result<WriteBatch, WebhookError> {
         let mut batch = WriteBatch::with_capacity(cursors.len() + removed.len());
         for (collection_id, position) in cursors {
             batch.put(
@@ -1398,10 +1398,21 @@ impl WebhookStore {
         for collection_id in removed {
             batch.delete(self.cursor_key(tenant, endpoint_id, collection_id)?);
         }
+        Ok(batch)
+    }
+
+    async fn put_cursors(
+        &self,
+        tenant: &TenantScope,
+        endpoint_id: &WebhookEndpointId,
+        cursors: &BTreeMap<CollectionId, u64>,
+        removed: &[CollectionId],
+    ) -> Result<(), WebhookError> {
         if cursors.is_empty() && removed.is_empty() {
             return Ok(());
         }
-        self.write_unconditionally(batch).await
+        self.write_unconditionally(self.cursor_changes(tenant, endpoint_id, cursors, removed)?)
+            .await
     }
 
     /// Stores a page of deliveries and advances the cursor that produced
@@ -1792,8 +1803,8 @@ impl WebhookStore {
         tenant: &TenantScope,
         endpoint_id: &WebhookEndpointId,
         now_unix_seconds: u64,
-    ) -> Result<usize, WebhookError> {
-        let mut resumed = 0;
+    ) -> Result<bool, WebhookError> {
+        let mut changed = false;
         for PendingIndexEntry { key, entry } in self.pending(tenant, endpoint_id).await? {
             match self
                 .get_delivery_by_item(tenant, endpoint_id, &entry.delivery_item)
@@ -1803,13 +1814,16 @@ impl WebhookStore {
                     let mut next = previous.clone();
                     next.next_attempt_at_unix_seconds = Some(now_unix_seconds);
                     if next != previous && self.replace_delivery(&previous, &next).await? {
-                        resumed += 1;
+                        changed = true;
                     }
                 }
-                _ => self.repair_pending(&key, &entry).await?,
+                _ => {
+                    self.repair_pending(&key, &entry).await?;
+                    changed = true;
+                }
             }
         }
-        Ok(resumed)
+        Ok(changed)
     }
 
     /// Drops a pending-index entry and its due twin: the delivery they name
@@ -1951,6 +1965,13 @@ impl fmt::Debug for WebhookService {
 }
 
 impl WebhookService {
+    fn audited(&self, event: ControlAuditEvent) -> WebhookStore {
+        WebhookStore {
+            adapter: crate::audited::Audit::control(&self.audit, event).on(&self.store.adapter),
+            durability: self.store.durability,
+        }
+    }
+
     pub fn new(
         store: WebhookStore,
         projects: ProjectStore,
@@ -2059,8 +2080,7 @@ impl WebhookService {
             created_at_unix_seconds: now_unix_seconds,
             updated_at_unix_seconds: now_unix_seconds,
         };
-        self.store.insert_endpoint(&record, &cursors).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -2068,6 +2088,8 @@ impl WebhookService {
             id.as_str(),
             now_unix_seconds,
         );
+        let store = self.audited(event);
+        store.insert_endpoint(&record, &cursors).await?;
         Ok(WebhookEndpointCreated {
             endpoint: record,
             signing_secret: secret,
@@ -2146,27 +2168,7 @@ impl WebhookService {
             after.difference(&before).copied().collect()
         };
         let cursors = self.initial_cursors(tenant, fresh.into_iter())?;
-        if re_enabled {
-            next.clear_pause(now_unix_seconds);
-            self.store
-                .abandon_pending(tenant, id, LAST_ERROR_DISABLED)
-                .await?;
-        }
-        next.updated_at_unix_seconds = now_unix_seconds;
-        if next != previous
-            && !self
-                .store
-                .replace_endpoint(&previous, &next, WriteBatch::new())
-                .await?
-        {
-            return Err(WebhookError::Conflict(
-                "webhook endpoint changed concurrently; read it again",
-            ));
-        }
-        self.store
-            .put_cursors(tenant, id, &cursors, &removed)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -2174,6 +2176,21 @@ impl WebhookService {
             id.as_str(),
             now_unix_seconds,
         );
+        let store = self.audited(event);
+        if re_enabled {
+            next.clear_pause(now_unix_seconds);
+            store
+                .abandon_pending(tenant, id, LAST_ERROR_DISABLED)
+                .await?;
+        }
+        next.updated_at_unix_seconds = now_unix_seconds;
+        // Subscriptions and their initial cursors describe one change.
+        let changes = store.cursor_changes(tenant, id, &cursors, &removed)?;
+        if !store.replace_endpoint(&previous, &next, changes).await? {
+            return Err(WebhookError::Conflict(
+                "webhook endpoint changed concurrently; read it again",
+            ));
+        }
         Ok(next)
     }
 
@@ -2198,8 +2215,7 @@ impl WebhookService {
             .get_endpoint(tenant, id)
             .await?
             .ok_or(WebhookError::EndpointNotFound)?;
-        self.store.remove_endpoint(tenant, id).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -2207,6 +2223,8 @@ impl WebhookService {
             id.as_str(),
             now_unix_seconds,
         );
+        let store = self.audited(event);
+        store.remove_endpoint(tenant, id).await?;
         Ok(())
     }
 
@@ -2230,8 +2248,16 @@ impl WebhookService {
             .await?;
         let secret = WebhookSigningSecret::generate();
         let cipher = self.cipher.clone();
-        let endpoint = self
-            .store
+        let event = self.event(
+            actor,
+            &organization,
+            tenant,
+            ControlAuditAction::WebhookEndpointRotateSecret,
+            id.as_str(),
+            now_unix_seconds,
+        );
+        let store = self.audited(event);
+        let endpoint = store
             .update_endpoint_with(tenant, id, |record| {
                 let version = record
                     .secret_version
@@ -2244,14 +2270,6 @@ impl WebhookService {
                 Ok(())
             })
             .await?;
-        self.audit(
-            actor,
-            &organization,
-            tenant,
-            ControlAuditAction::WebhookEndpointRotateSecret,
-            id.as_str(),
-            now_unix_seconds,
-        );
         Ok(WebhookEndpointCreated {
             endpoint,
             signing_secret: secret,
@@ -2276,24 +2294,7 @@ impl WebhookService {
                 now_unix_seconds,
             )
             .await?;
-        let endpoint = self
-            .store
-            .update_endpoint_with(tenant, id, |record| {
-                if !record.enabled {
-                    return Err(WebhookError::Conflict(
-                        "webhook endpoint is disabled; enable it instead",
-                    ));
-                }
-                if record.paused_at_unix_seconds.is_some() || record.consecutive_failures > 0 {
-                    record.clear_pause(now_unix_seconds);
-                }
-                Ok(())
-            })
-            .await?;
-        self.store
-            .resume_pending(tenant, id, now_unix_seconds)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -2301,6 +2302,27 @@ impl WebhookService {
             id.as_str(),
             now_unix_seconds,
         );
+        let store = self.audited(event.clone());
+        let mut changed = false;
+        let endpoint = store
+            .update_endpoint_with(tenant, id, |record| {
+                if !record.enabled {
+                    return Err(WebhookError::Conflict(
+                        "webhook endpoint is disabled; enable it instead",
+                    ));
+                }
+                changed =
+                    record.paused_at_unix_seconds.is_some() || record.consecutive_failures > 0;
+                if changed {
+                    record.clear_pause(now_unix_seconds);
+                }
+                Ok(())
+            })
+            .await?;
+        let deliveries_changed = store.resume_pending(tenant, id, now_unix_seconds).await?;
+        if !changed && !deliveries_changed {
+            self.audit.record(event);
+        }
         Ok(endpoint)
     }
 
@@ -2379,8 +2401,7 @@ impl WebhookService {
             .await?
             .ok_or(WebhookError::DeliveryNotFound)?;
         let record = original.redelivery(now_unix_seconds);
-        self.store.insert_delivery(&record).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -2388,6 +2409,8 @@ impl WebhookService {
             &format!("{}/{}", id.as_str(), delivery_id.as_str()),
             now_unix_seconds,
         );
+        let store = self.audited(event);
+        store.insert_delivery(&record).await?;
         Ok(record)
     }
 
@@ -2459,7 +2482,7 @@ impl WebhookService {
         Ok(project.organization_id().clone())
     }
 
-    fn audit(
+    fn event(
         &self,
         actor: &DeveloperPrincipal,
         organization: &OrganizationId,
@@ -2467,15 +2490,15 @@ impl WebhookService {
         action: ControlAuditAction,
         target: &str,
         at_unix_seconds: u64,
-    ) {
-        self.audit.record(ControlAuditEvent {
+    ) -> ControlAuditEvent {
+        ControlAuditEvent {
             organization_id: organization.clone(),
             actor_id: actor.identity_id().clone(),
             action,
             target: webhook_target(tenant, target),
             outcome: ControlAuditOutcome::Allowed,
             at_unix_seconds,
-        });
+        }
     }
 }
 

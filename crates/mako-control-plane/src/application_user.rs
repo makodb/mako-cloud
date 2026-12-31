@@ -222,7 +222,7 @@ mod tests {
     #[derive(Default)]
     struct ControlAudit;
 
-    impl ControlAuditSink for ControlAudit {
+    impl crate::audited::Observer<ControlAuditEvent> for ControlAudit {
         fn record(&self, _: ControlAuditEvent) {}
     }
 

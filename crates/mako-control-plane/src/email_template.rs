@@ -580,14 +580,14 @@ impl EmailTemplateService {
                 )
             })
             .collect();
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::EmailTemplateRead,
             "email-templates",
             now_unix_seconds,
-        );
+        ));
         Ok(views)
     }
 
@@ -611,14 +611,14 @@ impl EmailTemplateService {
             || EmailTemplateView::default_for(kind),
             EmailTemplateView::from_record,
         );
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::EmailTemplateRead,
             kind.as_str(),
             now_unix_seconds,
-        );
+        ));
         Ok(view)
     }
 
@@ -669,13 +669,7 @@ impl EmailTemplateService {
         };
         let mut batch = WriteBatch::with_capacity(1);
         batch.put(&key, serde_json::to_vec(&next)?);
-        self.apply(AtomicWrite {
-            conditions: vec![condition],
-            batch,
-            durability: self.durability,
-        })
-        .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -683,6 +677,15 @@ impl EmailTemplateService {
             kind.as_str(),
             now_unix_seconds,
         );
+        self.apply(
+            event,
+            AtomicWrite {
+                conditions: vec![condition],
+                batch,
+                durability: self.durability,
+            },
+        )
+        .await?;
         Ok(EmailTemplateView::from_record(next))
     }
 
@@ -710,20 +713,7 @@ impl EmailTemplateService {
             tenant.environment_id(),
             kind,
         )?;
-        if let Some(previous) = self.stored_template(tenant, kind).await? {
-            let mut batch = WriteBatch::with_capacity(1);
-            batch.delete(&key);
-            self.apply(AtomicWrite {
-                conditions: vec![KeyCondition::ValueEquals {
-                    key,
-                    value: serde_json::to_vec(&previous)?,
-                }],
-                batch,
-                durability: self.durability,
-            })
-            .await?;
-        }
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -731,6 +721,24 @@ impl EmailTemplateService {
             kind.as_str(),
             now_unix_seconds,
         );
+        if let Some(previous) = self.stored_template(tenant, kind).await? {
+            let mut batch = WriteBatch::with_capacity(1);
+            batch.delete(&key);
+            self.apply(
+                event,
+                AtomicWrite {
+                    conditions: vec![KeyCondition::ValueEquals {
+                        key,
+                        value: serde_json::to_vec(&previous)?,
+                    }],
+                    batch,
+                    durability: self.durability,
+                },
+            )
+            .await?;
+        } else {
+            self.audit.record(event);
+        }
         Ok(EmailTemplateView::default_for(kind))
     }
 
@@ -772,14 +780,14 @@ impl EmailTemplateService {
         }
         .validate(kind)?;
         let render = resolved.render(&preview_variables(kind, &project_name, &environment_name))?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::EmailTemplateRead,
             kind.as_str(),
             now_unix_seconds,
-        );
+        ));
         Ok(render)
     }
 
@@ -871,8 +879,15 @@ impl EmailTemplateService {
         Ok(stored)
     }
 
-    async fn apply(&self, write: AtomicWrite) -> Result<(), EmailTemplateError> {
-        match self.adapter.compare_and_write(write).await? {
+    async fn apply(
+        &self,
+        event: ControlAuditEvent,
+        write: AtomicWrite,
+    ) -> Result<(), EmailTemplateError> {
+        match crate::audited::Audit::control(&self.audit, event)
+            .commit(self.adapter.as_ref(), write)
+            .await?
+        {
             CompareAndWriteResult::Applied => Ok(()),
             CompareAndWriteResult::Conflict { .. } => Err(EmailTemplateError::Conflict),
         }
@@ -902,20 +917,20 @@ impl EmailTemplateService {
         let allowed =
             membership.is_some_and(|membership| !write || membership.role().can_mutate_projects());
         if !allowed {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 project.organization_id(),
                 tenant,
                 action,
                 "authorization",
                 now_unix_seconds,
-            );
+            ));
             return Err(EmailTemplateError::Forbidden);
         }
         Ok(project.organization_id().clone())
     }
 
-    fn audit(
+    fn event(
         &self,
         actor: &DeveloperPrincipal,
         organization: &OrganizationId,
@@ -923,8 +938,8 @@ impl EmailTemplateService {
         action: ControlAuditAction,
         target: &str,
         at_unix_seconds: u64,
-    ) {
-        self.audit.record(ControlAuditEvent {
+    ) -> ControlAuditEvent {
+        ControlAuditEvent {
             organization_id: organization.clone(),
             actor_id: actor.identity_id().clone(),
             action,
@@ -940,7 +955,7 @@ impl EmailTemplateService {
                 ControlAuditOutcome::Allowed
             },
             at_unix_seconds,
-        });
+        }
     }
 }
 
@@ -1044,7 +1059,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct RecordingAudit(pub(crate) Mutex<Vec<ControlAuditEvent>>);
 
-    impl ControlAuditSink for RecordingAudit {
+    impl crate::audited::Observer<ControlAuditEvent> for RecordingAudit {
         fn record(&self, event: ControlAuditEvent) {
             self.0.lock().expect("audit lock").push(event);
         }

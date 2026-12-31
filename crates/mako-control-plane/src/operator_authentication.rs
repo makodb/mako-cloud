@@ -659,6 +659,72 @@ impl fmt::Debug for OperatorAuthenticationStore {
 }
 
 impl OperatorAuthenticationStore {
+    fn audited(
+        &self,
+        audit: &Arc<dyn OperatorAuthenticationAuditSink>,
+        event: OperatorAuthenticationAuditEvent,
+    ) -> Self {
+        Self {
+            adapter: crate::audited::Audit::Authentication(audit.clone(), event).on(&self.adapter),
+            ..self.clone()
+        }
+    }
+
+    async fn commit_password_session(
+        &self,
+        previous: Option<&OperatorSessionRecord>,
+        next: &OperatorSessionRecord,
+        stored: &AuthenticationIdentityRecord,
+        verified: &AuthenticationIdentityRecord,
+        attempts: [&str; 2],
+    ) -> Result<(), OperatorAuthenticationStoreError> {
+        next.validate()?;
+        if stored.id() != verified.id()
+            || next.developer_identity_id != *verified.id()
+            || previous.is_some_and(|old| {
+                old.digest != next.digest
+                    || old.developer_identity_id != next.developer_identity_id
+                    || old.operator_id != next.operator_id
+            })
+        {
+            return Err(OperatorAuthenticationStoreError::ScopeMismatch);
+        }
+        let key = ControlKeyspace::operator_session_key(&next.digest)?;
+        let mut batch = WriteBatch::new();
+        batch.put(&key, encode_record(next)?);
+        let mut conditions = vec![match previous {
+            Some(old) => KeyCondition::ValueEquals {
+                key,
+                value: encode_record(old)?,
+            },
+            None => KeyCondition::Missing { key },
+        }];
+        let identity_key = ControlKeyspace::authentication_identity_key(stored.id())?;
+        if stored != verified {
+            batch.put(&identity_key, encode_record(verified)?);
+        }
+        conditions.push(KeyCondition::ValueEquals {
+            key: identity_key,
+            value: encode_record(stored)?,
+        });
+        for digest in attempts {
+            if let Some(record) = self.get_attempt(digest).await? {
+                let key = ControlKeyspace::operator_attempt_key(digest)?;
+                batch.delete(&key);
+                conditions.push(KeyCondition::ValueEquals {
+                    key,
+                    value: encode_record(&record)?,
+                });
+            }
+        }
+        self.apply(AtomicWrite {
+            conditions,
+            batch,
+            durability: self.durability,
+        })
+        .await
+    }
+
     pub fn new(
         adapter: Arc<dyn KvAdapter>,
         durability: Durability,
@@ -1190,11 +1256,28 @@ impl OperatorAuthenticationStore {
         identity_id: &DeveloperIdentityId,
         now_unix_seconds: u64,
     ) -> Result<usize, OperatorAuthenticationStoreError> {
+        let mut write = AtomicWrite::unconditional(WriteBatch::new(), self.durability);
+        let revoked = self
+            .stage_session_revocations(identity_id, now_unix_seconds, &mut write)
+            .await?;
+        if !write.batch.is_empty() {
+            self.apply(write).await?;
+        }
+        Ok(revoked)
+    }
+
+    async fn stage_session_revocations(
+        &self,
+        identity_id: &DeveloperIdentityId,
+        now_unix_seconds: u64,
+        write: &mut AtomicWrite,
+    ) -> Result<usize, OperatorAuthenticationStoreError> {
         let entries = self
             .scan_all(ControlKeyspace::operator_sessions_range()?)
             .await?;
-        let mut conditions = Vec::new();
-        let mut batch = WriteBatch::new();
+        let AtomicWrite {
+            conditions, batch, ..
+        } = write;
         let mut revoked = 0;
         for entry in entries {
             match decode_operator_session(&entry.value)? {
@@ -1223,14 +1306,6 @@ impl OperatorAuthenticationStore {
                 }
                 _ => {}
             }
-        }
-        if !batch.is_empty() {
-            self.apply(AtomicWrite {
-                conditions,
-                batch,
-                durability: self.durability,
-            })
-            .await?;
         }
         Ok(revoked)
     }
@@ -1489,8 +1564,17 @@ pub struct OperatorAuthenticationAuditEvent {
     pub at_unix_seconds: u64,
 }
 
+#[async_trait::async_trait]
 pub trait OperatorAuthenticationAuditSink: Send + Sync {
     fn record(&self, event: OperatorAuthenticationAuditEvent);
+
+    /// Persistent sinks must commit all events in the mutation's atomic batch.
+    async fn commit(
+        &self,
+        adapter: &dyn KvAdapter,
+        write: AtomicWrite,
+        events: &[OperatorAuthenticationAuditEvent],
+    ) -> mako_storage::StorageResult<CompareAndWriteResult>;
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1664,16 +1748,7 @@ impl OperatorEntitlementService {
                 .checked_add(idempotency_retention_seconds)
                 .ok_or(OperatorPasswordAuthenticationError::InvalidConfiguration)?,
         )?;
-        let revoked_sessions = self
-            .store
-            .commit_entitlement_change(
-                previous.as_ref(),
-                next.as_ref(),
-                &idempotency,
-                now_unix_seconds,
-            )
-            .await?;
-        self.audit.record(OperatorAuthenticationAuditEvent {
+        let event = OperatorAuthenticationAuditEvent {
             action: OperatorAuthenticationAuditAction::EntitlementChange,
             outcome: OperatorAuthenticationAuditOutcome::Allowed,
             operator_id: next
@@ -1686,7 +1761,17 @@ impl OperatorEntitlementService {
                 OperatorEntitlementChangeKind::Revoke => "revoke",
             },
             at_unix_seconds: now_unix_seconds,
-        });
+        };
+        let revoked_sessions = self
+            .store
+            .audited(&self.audit, event)
+            .commit_entitlement_change(
+                previous.as_ref(),
+                next.as_ref(),
+                &idempotency,
+                now_unix_seconds,
+            )
+            .await?;
         Ok(OperatorEntitlementChangeResult {
             entitlement: next,
             resulting_operator_epoch,
@@ -2281,16 +2366,17 @@ impl OperatorBootstrapService {
                 .checked_add(365 * 24 * 60 * 60)
                 .ok_or(OperatorPasswordAuthenticationError::InvalidConfiguration)?,
         )?;
-        self.store
-            .commit_bootstrap(&identity, &entitlement, &idempotency, now_unix_seconds)
-            .await?;
-        self.audit.record(OperatorAuthenticationAuditEvent {
+        let event = OperatorAuthenticationAuditEvent {
             action: OperatorAuthenticationAuditAction::EntitlementChange,
             outcome: OperatorAuthenticationAuditOutcome::Allowed,
             operator_id: Some(entitlement.operator_id.clone()),
             classification: "initial_bootstrap",
             at_unix_seconds: now_unix_seconds,
-        });
+        };
+        self.store
+            .audited(&self.audit, event)
+            .commit_bootstrap(&identity, &entitlement, &idempotency, now_unix_seconds)
+            .await?;
         Ok(OperatorBootstrapResult {
             environment_binding: plan.environment_binding,
             developer_identity_id: plan.developer_identity_id,
@@ -2662,7 +2748,15 @@ impl BootstrapDeveloperAdmissionRepairService {
                 .checked_add(365 * 24 * 60 * 60)
                 .ok_or(OperatorPasswordAuthenticationError::InvalidConfiguration)?,
         )?;
+        let event = OperatorAuthenticationAuditEvent {
+            action: OperatorAuthenticationAuditAction::DeveloperRoleRepair,
+            outcome: OperatorAuthenticationAuditOutcome::Allowed,
+            operator_id: Some(entitlement.operator_id().clone()),
+            classification: "combined_bootstrap_developer_admission_repair",
+            at_unix_seconds: now_unix_seconds,
+        };
         self.store
+            .audited(&self.audit, event)
             .commit_bootstrap_developer_admission_repair(
                 &identity,
                 &previous_role,
@@ -2671,14 +2765,13 @@ impl BootstrapDeveloperAdmissionRepairService {
                 &provenance,
                 &repair_idempotency,
             )
-            .await?;
-        self.audit.record(OperatorAuthenticationAuditEvent {
-            action: OperatorAuthenticationAuditAction::DeveloperRoleRepair,
-            outcome: OperatorAuthenticationAuditOutcome::Allowed,
-            operator_id: Some(entitlement.operator_id().clone()),
-            classification: "combined_bootstrap_developer_admission_repair",
-            at_unix_seconds: now_unix_seconds,
-        });
+            .await
+            .map_err(|error| match error {
+                OperatorAuthenticationStoreError::Conflict => {
+                    OperatorPasswordAuthenticationError::Conflict
+                }
+                error => error.into(),
+            })?;
         Ok(BootstrapDeveloperAdmissionRepairResult {
             environment_binding: plan.environment_binding,
             developer_identity_id: plan.developer_identity_id,
@@ -2951,20 +3044,20 @@ impl OperatorAuthenticationService {
 
         let identity = self
             .developers
-            .verify_password_authentication_identity(email, password, now_unix_seconds)
+            .check_password_identity(email, password, now_unix_seconds)
             .await
             .map_err(OperatorPasswordAuthenticationError::Developer)?;
         let eligible = match identity {
-            Some(identity)
+            Some((stored, identity))
                 if identity.security_status() == AuthenticationSecurityStatus::Active
                     && identity.email_verified_at_unix_seconds().is_some() =>
             {
                 let entitlement = self.store.get_entitlement(identity.id()).await?;
-                entitlement.map(|entitlement| (identity, entitlement))
+                entitlement.map(|entitlement| (stored, identity, entitlement))
             }
             _ => None,
         };
-        let Some((identity, entitlement)) = eligible else {
+        let Some((stored, identity, entitlement)) = eligible else {
             self.record_failures(&source_digest, &identity_digest, now_unix_seconds)
                 .await?;
             self.audit.record(OperatorAuthenticationAuditEvent {
@@ -2987,8 +3080,6 @@ impl OperatorAuthenticationService {
                 OperatorAuthenticationStoreError::InvalidRecord,
             ));
         }
-        self.clear_attempt(&source_digest).await?;
-        self.clear_attempt(&identity_digest).await?;
         let credential = OperatorSessionCredential::generate();
         let digest = self.store.authentication_key.session_digest(&credential);
         let expires_at_unix_seconds = now_unix_seconds
@@ -3005,7 +3096,23 @@ impl OperatorAuthenticationService {
             expires_at_unix_seconds,
             "operator_password_signin",
         )?;
-        self.store.create_session(&session).await?;
+        let event = OperatorAuthenticationAuditEvent {
+            action: OperatorAuthenticationAuditAction::SignIn,
+            outcome: OperatorAuthenticationAuditOutcome::Allowed,
+            operator_id: Some(entitlement.operator_id.clone()),
+            classification: "password",
+            at_unix_seconds: now_unix_seconds,
+        };
+        self.store
+            .audited(&self.audit, event)
+            .commit_password_session(
+                None,
+                &session,
+                &stored,
+                &identity,
+                [&source_digest, &identity_digest],
+            )
+            .await?;
         let developer_status = self
             .developers
             .store()
@@ -3015,13 +3122,6 @@ impl OperatorAuthenticationService {
             .map_err(OperatorPasswordAuthenticationError::Developer)?
             .map(|role| role.status());
         let profile = profile(&identity, developer_status, &session);
-        self.audit.record(OperatorAuthenticationAuditEvent {
-            action: OperatorAuthenticationAuditAction::SignIn,
-            outcome: OperatorAuthenticationAuditOutcome::Allowed,
-            operator_id: Some(entitlement.operator_id.clone()),
-            classification: "password",
-            at_unix_seconds: now_unix_seconds,
-        });
         Ok(OperatorSessionGrant {
             profile,
             set_cookie_header: format!(
@@ -3112,17 +3212,23 @@ impl OperatorAuthenticationService {
         };
         let mut revoked = previous.clone();
         revoked.revoke(now_unix_seconds)?;
-        match self.store.replace_session(&previous, &revoked).await {
-            Ok(()) | Err(OperatorAuthenticationStoreError::Conflict) => {}
-            Err(error) => return Err(error.into()),
-        }
-        self.audit.record(OperatorAuthenticationAuditEvent {
+        let event = OperatorAuthenticationAuditEvent {
             action: OperatorAuthenticationAuditAction::SignOut,
             outcome: OperatorAuthenticationAuditOutcome::Allowed,
             operator_id: Some(authenticated.profile.operator_id),
             classification: "password_session",
             at_unix_seconds: now_unix_seconds,
-        });
+        };
+        match self
+            .store
+            .audited(&self.audit, event.clone())
+            .replace_session(&previous, &revoked)
+            .await
+        {
+            Ok(()) => {}
+            Err(OperatorAuthenticationStoreError::Conflict) => self.audit.record(event),
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     }
 
@@ -3166,14 +3272,16 @@ impl OperatorAuthenticationService {
         .await?;
         let verified = self
             .developers
-            .verify_password_authentication_identity(
+            .check_password_identity(
                 identity.normalized_email().as_str(),
                 password,
                 now_unix_seconds,
             )
             .await
             .map_err(OperatorPasswordAuthenticationError::Developer)?;
-        if verified.as_ref().map(AuthenticationIdentityRecord::id) != Some(identity.id()) {
+        let Some((stored, verified)) =
+            verified.filter(|(_, verified)| verified.id() == identity.id())
+        else {
             self.record_failures(&source_digest, &identity_digest, now_unix_seconds)
                 .await?;
             self.audit.record(OperatorAuthenticationAuditEvent {
@@ -3184,7 +3292,7 @@ impl OperatorAuthenticationService {
                 at_unix_seconds: now_unix_seconds,
             });
             return Err(OperatorPasswordAuthenticationError::InvalidCredentials);
-        }
+        };
         let previous = self
             .store
             .get_session(&authenticated.digest)
@@ -3192,16 +3300,23 @@ impl OperatorAuthenticationService {
             .ok_or(OperatorPasswordAuthenticationError::Unauthenticated)?;
         let mut next = previous.clone();
         next.verify_password(now_unix_seconds)?;
-        self.store.replace_session(&previous, &next).await?;
-        self.clear_attempt(&source_digest).await?;
-        self.clear_attempt(&identity_digest).await?;
-        self.audit.record(OperatorAuthenticationAuditEvent {
+        let event = OperatorAuthenticationAuditEvent {
             action: OperatorAuthenticationAuditAction::PasswordStepUp,
             outcome: OperatorAuthenticationAuditOutcome::Allowed,
             operator_id: Some(authenticated.profile.operator_id),
             classification: "password",
             at_unix_seconds: now_unix_seconds,
-        });
+        };
+        self.store
+            .audited(&self.audit, event)
+            .commit_password_session(
+                Some(&previous),
+                &next,
+                &stored,
+                &verified,
+                [&source_digest, &identity_digest],
+            )
+            .await?;
         let developer_status = self
             .developers
             .store()
@@ -3227,23 +3342,80 @@ impl OperatorAuthenticationService {
             .ok_or(OperatorPasswordAuthenticationError::StepUpRequired)
     }
 
+    /// Hosted recovery always revokes operator sessions, including when the
+    /// developer has no current operator entitlement or no live session.
+    pub async fn complete_password_recovery(
+        &self,
+        raw_token: &str,
+        new_password: &str,
+        source: &str,
+        now_unix_seconds: u64,
+    ) -> Result<crate::DeveloperRecoveryOutcome, DeveloperWorkflowError> {
+        self.developers
+            .complete_recovery(
+                raw_token,
+                new_password,
+                source,
+                now_unix_seconds,
+                Some(self),
+            )
+            .await
+    }
+
+    pub(crate) async fn commit_recovery(
+        &self,
+        identity_id: &DeveloperIdentityId,
+        now: u64,
+        mut write: AtomicWrite,
+    ) -> Result<(), crate::DeveloperRegistrationError> {
+        use crate::DeveloperRegistrationError as Error;
+        let token_conditions = write.conditions.len();
+        self.store
+            .stage_session_revocations(identity_id, now, &mut write)
+            .await
+            .map_err(|error| match error {
+                OperatorAuthenticationStoreError::Storage(error) => Error::Storage(error),
+                _ => Error::CorruptRecord,
+            })?;
+        let store = self.store.audited(&self.audit, Self::revocation_event(now));
+        match store.adapter.compare_and_write(write).await? {
+            CompareAndWriteResult::Applied => Ok(()),
+            CompareAndWriteResult::Conflict {
+                failed_condition, ..
+            } if failed_condition < token_conditions => Err(Error::Conflict),
+            // A racing session change is not evidence of a spent token.
+            CompareAndWriteResult::Conflict { .. } => Err(Error::Storage(StorageError::new(
+                mako_storage::StorageErrorKind::Unavailable,
+                "session_revocation",
+                true,
+                "operator sessions changed",
+            ))),
+        }
+    }
+
+    fn revocation_event(now: u64) -> OperatorAuthenticationAuditEvent {
+        OperatorAuthenticationAuditEvent {
+            action: OperatorAuthenticationAuditAction::SessionRevocation,
+            outcome: OperatorAuthenticationAuditOutcome::Allowed,
+            operator_id: None,
+            classification: "identity_security_event",
+            at_unix_seconds: now,
+        }
+    }
+
     pub async fn revoke_identity_sessions(
         &self,
         identity_id: &DeveloperIdentityId,
         now_unix_seconds: u64,
     ) -> Result<usize, OperatorPasswordAuthenticationError> {
+        let event = Self::revocation_event(now_unix_seconds);
         let revoked = self
             .store
+            .audited(&self.audit, event.clone())
             .revoke_identity_sessions(identity_id, now_unix_seconds)
             .await?;
-        if revoked > 0 {
-            self.audit.record(OperatorAuthenticationAuditEvent {
-                action: OperatorAuthenticationAuditAction::SessionRevocation,
-                outcome: OperatorAuthenticationAuditOutcome::Allowed,
-                operator_id: None,
-                classification: "identity_security_event",
-                at_unix_seconds: now_unix_seconds,
-            });
+        if revoked == 0 {
+            self.audit.record(event);
         }
         Ok(revoked)
     }
@@ -3358,20 +3530,6 @@ impl OperatorAuthenticationService {
         Err(OperatorPasswordAuthenticationError::RateLimited {
             retry_after_seconds: self.config.base_backoff_seconds,
         })
-    }
-
-    async fn clear_attempt(&self, digest: &str) -> Result<(), OperatorPasswordAuthenticationError> {
-        for _ in 0..4 {
-            let Some(record) = self.store.get_attempt(digest).await? else {
-                return Ok(());
-            };
-            match self.store.clear_attempt(&record).await {
-                Ok(()) => return Ok(()),
-                Err(OperatorAuthenticationStoreError::Conflict) => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
     }
 }
 
@@ -3590,7 +3748,7 @@ mod tests {
     #[derive(Default)]
     struct Audit(Mutex<Vec<OperatorAuthenticationAuditEvent>>);
 
-    impl OperatorAuthenticationAuditSink for Audit {
+    impl crate::audited::Observer<OperatorAuthenticationAuditEvent> for Audit {
         fn record(&self, event: OperatorAuthenticationAuditEvent) {
             self.0.lock().expect("audit lock").push(event);
         }
@@ -4569,6 +4727,56 @@ mod tests {
             idempotency_key: "developer-admission-repair-0001".to_owned(),
             prior_bootstrap_idempotency_key: "combined-bootstrap-provenance-0001".to_owned(),
         }
+    }
+
+    #[test]
+    fn bootstrap_repair_preserves_a_sole_owners_membership() {
+        let (authentication, adapter, audit) =
+            authentication_service(DeveloperIdentityStatus::Active, true, |_| {});
+        let input = bootstrap_developer_admission_repair_input();
+        seed_combined_bootstrap_provenance(&authentication, &input.prior_bootstrap_idempotency_key);
+        let service = authentication.bootstrap_developer_admission_repair_service();
+        let plan = block_on(service.plan(&input)).expect("repair plan");
+        // Acquiring a team after the plan was confirmed must not block repair.
+        let team = crate::OrganizationId::parse("org_repair00").unwrap();
+        let store = crate::OrganizationStore::new(Arc::new(adapter), Durability::Memory).unwrap();
+        let owner = crate::MembershipRecord::new(
+            team.clone(),
+            identity(),
+            crate::OrganizationRole::Owner,
+            NOW,
+        );
+        block_on(store.create_organization(
+            &crate::OrganizationRecord::new(team.clone(), "Team", NOW).unwrap(),
+            &owner,
+        ))
+        .unwrap();
+        let result = block_on(service.apply(&input, &plan.typed_confirmation, NOW + 1))
+            .expect("repair despite sole ownership");
+        assert!(!result.replayed);
+        assert_eq!(
+            block_on(authentication.developers.store().get_account(&identity()))
+                .unwrap()
+                .unwrap()
+                .status(),
+            DeveloperIdentityStatus::Waitlisted
+        );
+        assert_eq!(
+            block_on(store.get_membership(&team, &identity())).unwrap(),
+            Some(owner)
+        );
+        assert_eq!(
+            audit
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(
+                    |event| event.action == OperatorAuthenticationAuditAction::DeveloperRoleRepair
+                )
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -272,6 +272,13 @@ impl fmt::Debug for CredentialAdminService {
 }
 
 impl CredentialAdminService {
+    fn audited(&self, event: ControlAuditEvent) -> Self {
+        Self {
+            adapter: crate::audited::Audit::control(&self.audit, event).on(&self.adapter),
+            ..self.clone()
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         adapter: Arc<dyn KvAdapter>,
@@ -304,18 +311,19 @@ impl CredentialAdminService {
         now_unix_seconds: u64,
     ) -> Result<IssuedProjectCredential, CredentialAdminError> {
         let organization = self.authorize(actor, tenant, now_unix_seconds).await?;
-        let issue = self
-            .identity(tenant)?
-            .create_public_project_key(id, now_unix_seconds)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::CredentialCreate,
-            issue.metadata.id().as_str(),
+            id.as_str(),
             now_unix_seconds,
         );
+        let issue = self
+            .audited(event)
+            .identity(tenant)?
+            .create_public_project_key(id, now_unix_seconds)
+            .await?;
         Ok(issue)
     }
 
@@ -328,18 +336,19 @@ impl CredentialAdminService {
         now_unix_seconds: u64,
     ) -> Result<IssuedProjectCredential, CredentialAdminError> {
         let organization = self.authorize(actor, tenant, now_unix_seconds).await?;
-        let issue = self
-            .identity(tenant)?
-            .create_service_credential(id, scope, now_unix_seconds)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::CredentialCreate,
-            issue.metadata.id().as_str(),
+            id.as_str(),
             now_unix_seconds,
         );
+        let issue = self
+            .audited(event)
+            .identity(tenant)?
+            .create_service_credential(id, scope, now_unix_seconds)
+            .await?;
         Ok(issue)
     }
 
@@ -356,14 +365,14 @@ impl CredentialAdminService {
             .project_credential_metadata(id)
             .await?
             .ok_or(CredentialAdminError::NotFound)?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::CredentialRead,
             id.as_str(),
             now_unix_seconds,
-        );
+        ));
         Ok(metadata)
     }
 
@@ -378,7 +387,16 @@ impl CredentialAdminService {
         now_unix_seconds: u64,
     ) -> Result<IssuedProjectCredential, CredentialAdminError> {
         let organization = self.authorize(actor, tenant, now_unix_seconds).await?;
+        let event = self.event(
+            actor,
+            &organization,
+            tenant,
+            ControlAuditAction::CredentialRotate,
+            current_id.as_str(),
+            now_unix_seconds,
+        );
         let issue = self
+            .audited(event)
             .identity(tenant)?
             .rotate_project_credential(
                 current_id,
@@ -387,14 +405,6 @@ impl CredentialAdminService {
                 now_unix_seconds,
             )
             .await?;
-        self.audit(
-            actor,
-            &organization,
-            tenant,
-            ControlAuditAction::CredentialRotate,
-            current_id.as_str(),
-            now_unix_seconds,
-        );
         Ok(issue)
     }
 
@@ -406,10 +416,7 @@ impl CredentialAdminService {
         now_unix_seconds: u64,
     ) -> Result<(), CredentialAdminError> {
         let organization = self.authorize(actor, tenant, now_unix_seconds).await?;
-        self.identity(tenant)?
-            .retire_project_credential(id, now_unix_seconds)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -417,6 +424,10 @@ impl CredentialAdminService {
             id.as_str(),
             now_unix_seconds,
         );
+        self.audited(event)
+            .identity(tenant)?
+            .retire_project_credential(id, now_unix_seconds)
+            .await?;
         Ok(())
     }
 
@@ -431,8 +442,7 @@ impl CredentialAdminService {
         let view = SigningKeyView::from(
             ring.create_initial(&self.signing_encryption_key, now_unix_seconds)?,
         );
-        self.save_ring(tenant, stored, &ring).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -440,6 +450,7 @@ impl CredentialAdminService {
             &view.key_id,
             now_unix_seconds,
         );
+        self.audited(event).save_ring(tenant, stored, &ring).await?;
         Ok(view)
     }
 
@@ -457,8 +468,7 @@ impl CredentialAdminService {
             now_unix_seconds,
             overlap_seconds,
         )?);
-        self.save_ring(tenant, stored, &ring).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -466,6 +476,7 @@ impl CredentialAdminService {
             &view.key_id,
             now_unix_seconds,
         );
+        self.audited(event).save_ring(tenant, stored, &ring).await?;
         Ok(view)
     }
 
@@ -477,14 +488,14 @@ impl CredentialAdminService {
     ) -> Result<Vec<SigningKeyView>, CredentialAdminError> {
         let organization = self.authorize(actor, tenant, now_unix_seconds).await?;
         let (_, ring) = self.load_ring(tenant).await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::CredentialRead,
             "signing-keys",
             now_unix_seconds,
-        );
+        ));
         Ok(ring.records().iter().map(Into::into).collect())
     }
 
@@ -542,16 +553,7 @@ impl CredentialAdminService {
         let mut batch = WriteBatch::new();
         batch.put(&key, serde_json::to_vec(&stored)?);
         batch.put(&version_key, serde_json::to_vec(&stored)?);
-        self.apply(AtomicWrite {
-            conditions: vec![
-                KeyCondition::Missing { key },
-                KeyCondition::Missing { key: version_key },
-            ],
-            batch,
-            durability: self.durability,
-        })
-        .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -559,6 +561,16 @@ impl CredentialAdminService {
             metadata.name.as_str(),
             now_unix_seconds,
         );
+        self.audited(event)
+            .apply(AtomicWrite {
+                conditions: vec![
+                    KeyCondition::Missing { key },
+                    KeyCondition::Missing { key: version_key },
+                ],
+                batch,
+                durability: self.durability,
+            })
+            .await?;
         Ok(metadata)
     }
 
@@ -573,14 +585,14 @@ impl CredentialAdminService {
             .authorize_function_secrets(actor, tenant, now_unix_seconds)
             .await?;
         let stored = self.stored_secret(tenant, name).await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::CredentialRead,
             name.as_str(),
             now_unix_seconds,
-        );
+        ));
         Ok(stored.metadata)
     }
 
@@ -638,8 +650,7 @@ impl CredentialAdminService {
         metadata.state = FunctionSecretState::Active;
         metadata.retired_at_unix_seconds = None;
         let next = self.encrypt_secret(metadata.clone(), value)?;
-        self.rotate_secret(&previous, &next).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -647,6 +658,7 @@ impl CredentialAdminService {
             name.as_str(),
             now_unix_seconds,
         );
+        self.audited(event).rotate_secret(&previous, &next).await?;
         Ok(metadata)
     }
 
@@ -664,8 +676,7 @@ impl CredentialAdminService {
         let mut next = previous.clone();
         next.metadata.state = FunctionSecretState::Retired;
         next.metadata.retired_at_unix_seconds = Some(now_unix_seconds);
-        self.replace_secret(&previous, &next).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -673,6 +684,7 @@ impl CredentialAdminService {
             name.as_str(),
             now_unix_seconds,
         );
+        self.audited(event).replace_secret(&previous, &next).await?;
         Ok(next.metadata)
     }
 
@@ -958,20 +970,20 @@ impl CredentialAdminService {
             .get_membership(project.organization_id(), actor.identity_id())
             .await?;
         if membership.is_none_or(|membership| !allowed(membership.role())) {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 project.organization_id(),
                 tenant,
                 ControlAuditAction::CredentialRead,
                 "authorization",
                 now_unix_seconds,
-            );
+            ));
             return Err(CredentialAdminError::Forbidden);
         }
         Ok(project.organization_id().clone())
     }
 
-    fn audit(
+    fn event(
         &self,
         actor: &DeveloperPrincipal,
         organization: &OrganizationId,
@@ -979,8 +991,8 @@ impl CredentialAdminService {
         action: ControlAuditAction,
         target: &str,
         at_unix_seconds: u64,
-    ) {
-        self.audit.record(ControlAuditEvent {
+    ) -> ControlAuditEvent {
+        ControlAuditEvent {
             organization_id: organization.clone(),
             actor_id: actor.identity_id().clone(),
             action,
@@ -996,7 +1008,7 @@ impl CredentialAdminService {
                 ControlAuditOutcome::Allowed
             },
             at_unix_seconds,
-        });
+        }
     }
 }
 
@@ -1136,7 +1148,7 @@ mod tests {
     use crate::{EnvironmentRecord, MembershipRecord, OrganizationRecord, ProjectRecord};
 
     struct Audit;
-    impl ControlAuditSink for Audit {
+    impl crate::audited::Observer<ControlAuditEvent> for Audit {
         fn record(&self, _: ControlAuditEvent) {}
     }
 
@@ -1153,10 +1165,14 @@ mod tests {
         let projects = ProjectStore::new(adapter.clone(), Durability::Memory).expect("projects");
         let organization = OrganizationId::parse("org_example00").expect("organization");
         let developer = crate::DeveloperIdentityId::parse("dev_example00").expect("developer");
-        // A team is created with its owner; the role under test replaces that.
+        // Keep an owner when the role under test is less privileged.
         let owner = MembershipRecord::new(
             organization.clone(),
-            developer.clone(),
+            if role == OrganizationRole::Owner {
+                developer.clone()
+            } else {
+                crate::DeveloperIdentityId::parse("dev_owner000").unwrap()
+            },
             OrganizationRole::Owner,
             1,
         );
@@ -1168,11 +1184,28 @@ mod tests {
             .await
             .expect("organization");
         if role != OrganizationRole::Owner {
-            organizations
-                .replace_membership(
-                    &owner,
-                    &MembershipRecord::new(organization.clone(), developer.clone(), role, 1),
+            let service = crate::OrganizationService::new(organizations.clone(), Arc::new(Audit));
+            let actor = DeveloperPrincipal::for_test(
+                owner.developer_identity_id().clone(),
+                "owner@example.test",
+            );
+            let member = DeveloperPrincipal::for_test(developer.clone(), "member@example.test");
+            let invite = service
+                .invite(
+                    &actor,
+                    crate::NewInvitation {
+                        id: crate::InvitationId::parse("inv_example00").unwrap(),
+                        organization_id: organization.clone(),
+                        normalized_email: member.normalized_email().to_owned(),
+                        role,
+                        created_at_unix_seconds: 1,
+                        expires_at_unix_seconds: 10,
+                    },
                 )
+                .await
+                .expect("invitation");
+            service
+                .accept_invitation(&member, invite.invitation.id(), &invite.token, 2)
                 .await
                 .expect("role");
         }

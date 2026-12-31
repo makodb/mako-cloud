@@ -149,6 +149,13 @@ impl fmt::Debug for DataJobService {
 }
 
 impl DataJobService {
+    fn audited(&self, event: ControlAuditEvent) -> Self {
+        Self {
+            adapter: crate::audited::Audit::control(&self.audit, event).on(&self.adapter),
+            ..self.clone()
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         adapter: Arc<dyn KvAdapter>,
@@ -289,7 +296,17 @@ impl DataJobService {
         for index_key in index_keys(&record.view)? {
             batch.put(index_key, job_id.as_bytes());
         }
+        let event = self
+            .event(
+                actor,
+                tenant,
+                ControlAuditAction::DataJobCreate,
+                &format!("{}:{}", record.view.collection_id, record.view.job_id),
+                now_unix_seconds,
+            )
+            .await?;
         match self
+            .audited(event)
             .adapter
             .compare_and_write(AtomicWrite {
                 conditions: vec![KeyCondition::Missing { key }],
@@ -301,14 +318,6 @@ impl DataJobService {
             CompareAndWriteResult::Applied => {
                 self.metrics.observe_state(record.view.state);
                 let _ = role;
-                self.audit_success(
-                    actor,
-                    tenant,
-                    ControlAuditAction::DataJobCreate,
-                    &format!("{}:{}", record.view.collection_id, record.view.job_id),
-                    now_unix_seconds,
-                )
-                .await?;
                 Ok(record.view)
             }
             CompareAndWriteResult::Conflict { .. } => Err(DataJobError::Conflict),
@@ -386,17 +395,19 @@ impl DataJobService {
             digest,
             expires_at_unix_seconds: expires,
         };
-        self.audit_success(
-            actor,
-            tenant,
-            match method {
-                ArtifactMethod::Upload => ControlAuditAction::DataJobArtifactUpload,
-                ArtifactMethod::Download => ControlAuditAction::DataJobArtifactDownload,
-            },
-            &format!("{}:{job_id}:grant", record.view.collection_id),
-            now_unix_seconds,
-        )
-        .await?;
+        self.audit.record(
+            self.event(
+                actor,
+                tenant,
+                match method {
+                    ArtifactMethod::Upload => ControlAuditAction::DataJobArtifactUpload,
+                    ArtifactMethod::Download => ControlAuditAction::DataJobArtifactDownload,
+                },
+                &format!("{}:{job_id}:grant", record.view.collection_id),
+                now_unix_seconds,
+            )
+            .await?,
+        );
         Ok(view)
     }
 
@@ -435,7 +446,18 @@ impl DataJobService {
             digest,
         )?;
         self.objects.put_immutable(tenant, &address, bytes).await?;
+        let record = self.get_record(tenant, job_id).await?;
+        let event = self
+            .event(
+                actor,
+                tenant,
+                ControlAuditAction::DataJobArtifactUpload,
+                &format!("{}:{job_id}:stored", record.view.collection_id),
+                now_unix_seconds,
+            )
+            .await?;
         let record = self
+            .audited(event)
             .update_record(tenant, job_id, |record| {
                 if record.view.state != DataJobState::AwaitingUpload {
                     return Err(DataJobError::InvalidState);
@@ -446,14 +468,6 @@ impl DataJobService {
                 Ok(())
             })
             .await?;
-        self.audit_success(
-            actor,
-            tenant,
-            ControlAuditAction::DataJobArtifactUpload,
-            &format!("{}:{job_id}:stored", record.view.collection_id),
-            now_unix_seconds,
-        )
-        .await?;
         Ok(record.view)
     }
 
@@ -505,14 +519,16 @@ impl DataJobService {
             _ => return Err(DataJobError::InvalidRequest),
         };
         let bytes = self.read_export_part(&record, &part).await?;
-        self.audit_success(
-            actor,
-            tenant,
-            ControlAuditAction::DataJobArtifactDownload,
-            &format!("{}:{job_id}:read", record.view.collection_id),
-            now_unix_seconds,
-        )
-        .await?;
+        self.audit.record(
+            self.event(
+                actor,
+                tenant,
+                ControlAuditAction::DataJobArtifactDownload,
+                &format!("{}:{job_id}:read", record.view.collection_id),
+                now_unix_seconds,
+            )
+            .await?,
+        );
         Ok(bytes)
     }
 
@@ -568,7 +584,17 @@ impl DataJobService {
         let validator = mako_documents::DocumentValidator::compile(&metadata)
             .map_err(|_| DataJobError::InvalidState)?;
         let (failed, errors) = rows_failing_schema(&bytes, &validator);
+        let event = self
+            .event(
+                actor,
+                tenant,
+                ControlAuditAction::DataJobDryRun,
+                &format!("{}:{job_id}", record.view.collection_id),
+                now_unix_seconds,
+            )
+            .await?;
         let record = self
+            .audited(event)
             .update_record(tenant, job_id, |record| {
                 record.view.state = DataJobState::AwaitingConfirmation;
                 record.view.progress.processed = rows;
@@ -590,14 +616,6 @@ impl DataJobService {
                 Ok(())
             })
             .await?;
-        self.audit_success(
-            actor,
-            tenant,
-            ControlAuditAction::DataJobDryRun,
-            &format!("{}:{job_id}", record.view.collection_id),
-            now_unix_seconds,
-        )
-        .await?;
         Ok(record.view)
     }
 
@@ -613,7 +631,17 @@ impl DataJobService {
         let record = self.get_record(tenant, job_id).await?;
         self.authorize(actor, tenant, job_permission(record.view.kind))
             .await?;
+        let event = self
+            .event(
+                actor,
+                tenant,
+                ControlAuditAction::DataJobConfirm,
+                &format!("{}:{job_id}", record.view.collection_id),
+                now_unix_seconds,
+            )
+            .await?;
         let record = self
+            .audited(event)
             .update_record(tenant, job_id, |record| {
                 if record.view.state != DataJobState::AwaitingConfirmation
                     || record.view.kind == DataJobKind::Import
@@ -636,14 +664,6 @@ impl DataJobService {
                 Ok(())
             })
             .await?;
-        self.audit_success(
-            actor,
-            tenant,
-            ControlAuditAction::DataJobConfirm,
-            &format!("{}:{job_id}", record.view.collection_id),
-            now_unix_seconds,
-        )
-        .await?;
         Ok(record.view)
     }
 
@@ -657,7 +677,17 @@ impl DataJobService {
         let record = self.get_record(tenant, job_id).await?;
         self.authorize(actor, tenant, job_permission(record.view.kind))
             .await?;
+        let event = self
+            .event(
+                actor,
+                tenant,
+                ControlAuditAction::DataJobCancel,
+                &format!("{}:{job_id}", record.view.collection_id),
+                now_unix_seconds,
+            )
+            .await?;
         let record = self
+            .audited(event)
             .update_record(tenant, job_id, |record| {
                 if job_is_terminal(record.view.state) {
                     return Err(DataJobError::InvalidState);
@@ -675,14 +705,6 @@ impl DataJobService {
                 Ok(())
             })
             .await?;
-        self.audit_success(
-            actor,
-            tenant,
-            ControlAuditAction::DataJobCancel,
-            &format!("{}:{job_id}", record.view.collection_id),
-            now_unix_seconds,
-        )
-        .await?;
         Ok(record.view)
     }
 
@@ -1281,20 +1303,20 @@ impl DataJobService {
         .map(|record| record.view.state == DataJobState::Failed)
     }
 
-    async fn audit_success(
+    async fn event(
         &self,
         actor: &DeveloperPrincipal,
         tenant: &mako_api::TenantScope,
         action: ControlAuditAction,
         target_suffix: &str,
         now_unix_seconds: u64,
-    ) -> Result<(), DataJobError> {
+    ) -> Result<ControlAuditEvent, DataJobError> {
         let project = self
             .projects
             .get_project(tenant.project_id())
             .await?
             .ok_or(DataJobError::NotFound)?;
-        self.audit.record(ControlAuditEvent {
+        Ok(ControlAuditEvent {
             organization_id: project.organization_id().clone(),
             actor_id: actor.identity_id().clone(),
             action,
@@ -1305,8 +1327,7 @@ impl DataJobService {
             ),
             outcome: ControlAuditOutcome::Allowed,
             at_unix_seconds: now_unix_seconds,
-        });
-        Ok(())
+        })
     }
 
     async fn authorize(
@@ -1895,7 +1916,7 @@ mod tests {
 
     struct NoopAudit;
 
-    impl ControlAuditSink for NoopAudit {
+    impl crate::audited::Observer<ControlAuditEvent> for NoopAudit {
         fn record(&self, _event: ControlAuditEvent) {}
     }
 

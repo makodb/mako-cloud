@@ -352,6 +352,19 @@ impl fmt::Debug for AutomationTokenService {
 }
 
 impl AutomationTokenService {
+    /// Scope a management operation to the acting developer's team event.
+    #[must_use]
+    pub fn audited(
+        &self,
+        sink: &Arc<dyn crate::ControlAuditSink>,
+        event: crate::ControlAuditEvent,
+    ) -> Self {
+        Self {
+            adapter: crate::audited::Audit::control(sink, event).on(&self.adapter),
+            durability: self.durability,
+        }
+    }
+
     pub fn new(
         adapter: Arc<dyn KvAdapter>,
         durability: Durability,

@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     ControlKeyspace, ControlKeyspaceError, ControlModelError, DeveloperIdentityId,
     DeveloperPrincipal, InvitationId, InvitationInput, InvitationRecord, InvitationStatus,
-    MembershipRecord, OrganizationId, OrganizationRecord, OrganizationRole,
+    MembershipRecord, OrganizationId, OrganizationRecord, OrganizationRole, audited::Audit,
+    ownership,
 };
 
 /// A closed billing period, stored the first time it is derived after the
@@ -60,6 +61,13 @@ impl OrganizationStore {
             adapter,
             durability,
         })
+    }
+
+    fn audited(&self, audit: Audit) -> Self {
+        Self {
+            adapter: audit.on(&self.adapter),
+            durability: self.durability,
+        }
     }
 
     pub async fn create_organization(
@@ -236,42 +244,62 @@ impl OrganizationStore {
         previous: &MembershipRecord,
         next: &MembershipRecord,
     ) -> Result<(), OrganizationStoreError> {
-        if previous.organization_id() != next.organization_id()
-            || previous.developer_identity_id() != next.developer_identity_id()
-        {
-            return Err(OrganizationStoreError::RecordScopeMismatch);
-        }
-        let key = ControlKeyspace::membership_key(
-            previous.organization_id(),
-            previous.developer_identity_id(),
-        )?;
-        self.replace(&key, previous, next).await
+        self.change_membership(previous, Some(next), None).await
     }
 
     pub async fn delete_membership(
         &self,
         previous: &MembershipRecord,
     ) -> Result<(), OrganizationStoreError> {
-        let key = ControlKeyspace::membership_key(
-            previous.organization_id(),
-            previous.developer_identity_id(),
-        )?;
-        let encoded = serde_json::to_vec(previous)?;
+        self.change_membership(previous, None, None).await
+    }
+
+    async fn change_membership(
+        &self,
+        previous: &MembershipRecord,
+        next: Option<&MembershipRecord>,
+        actor: Option<&MembershipRecord>,
+    ) -> Result<(), OrganizationStoreError> {
+        let organization = previous.organization_id();
+        let developer = previous.developer_identity_id();
+        let key = ControlKeyspace::membership_key(organization, developer)?;
+        let mut conditions = vec![KeyCondition::ValueEquals {
+            key: key.clone(),
+            value: serde_json::to_vec(previous)?,
+        }];
+        if let Some(actor) = actor
+            && actor.developer_identity_id() != developer
+        {
+            conditions.push(KeyCondition::ValueEquals {
+                key: ControlKeyspace::membership_key(organization, actor.developer_identity_id())?,
+                value: serde_json::to_vec(actor)?,
+            });
+        }
         let mut batch = WriteBatch::with_capacity(2);
-        batch.delete(&key);
-        batch.delete(ControlKeyspace::developer_organization_key(
-            previous.developer_identity_id(),
-            previous.organization_id(),
-        )?);
-        self.apply(AtomicWrite {
-            conditions: vec![KeyCondition::ValueEquals {
-                key,
-                value: encoded,
-            }],
+        if let Some(next) = next {
+            if organization != next.organization_id() || developer != next.developer_identity_id() {
+                return Err(OrganizationStoreError::RecordScopeMismatch);
+            }
+            batch.put(&key, serde_json::to_vec(next)?);
+        } else {
+            batch.delete(key);
+            batch.delete(ControlKeyspace::developer_organization_key(
+                developer,
+                organization,
+            )?);
+        }
+        let write = AtomicWrite {
+            conditions,
             batch,
             durability: self.durability,
-        })
-        .await
+        };
+        if previous.role() == OrganizationRole::Owner
+            && !next.is_some_and(|member| member.role() == OrganizationRole::Owner)
+        {
+            return ownership::commit_loss(self.adapter.as_ref(), previous, write, actor.is_some())
+                .await;
+        }
+        self.apply(write).await
     }
 
     pub async fn create_invitation(
@@ -755,8 +783,17 @@ pub struct ControlAuditEvent {
     pub at_unix_seconds: u64,
 }
 
+#[async_trait::async_trait]
 pub trait ControlAuditSink: Send + Sync {
     fn record(&self, event: ControlAuditEvent);
+
+    /// Persistent sinks must commit all events in the mutation's atomic batch.
+    async fn commit(
+        &self,
+        adapter: &dyn KvAdapter,
+        write: AtomicWrite,
+        events: &[ControlAuditEvent],
+    ) -> mako_storage::StorageResult<CompareAndWriteResult>;
 }
 
 #[derive(Clone)]
@@ -794,10 +831,7 @@ impl OrganizationService {
             OrganizationRole::Owner,
             now_unix_seconds,
         );
-        self.store
-            .create_organization(&organization, &owner)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             ControlAuditAction::OrganizationCreate,
@@ -805,6 +839,10 @@ impl OrganizationService {
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
         );
+        self.store
+            .audited(Audit::control(&self.audit, event))
+            .create_organization(&organization, &owner)
+            .await?;
         Ok(organization)
     }
 
@@ -835,7 +873,20 @@ impl OrganizationService {
             OrganizationRole::Owner,
             now_unix_seconds,
         );
-        match self.store.create_organization(&organization, &owner).await {
+        let event = self.event(
+            actor,
+            &organization,
+            ControlAuditAction::OrganizationCreate,
+            "personal_space",
+            ControlAuditOutcome::Allowed,
+            now_unix_seconds,
+        );
+        match self
+            .store
+            .audited(Audit::control(&self.audit, event))
+            .create_organization(&organization, &owner)
+            .await
+        {
             Ok(()) => {}
             Err(OrganizationStoreError::Conflict) => {
                 let existing = self
@@ -847,14 +898,6 @@ impl OrganizationService {
             }
             Err(error) => return Err(error.into()),
         }
-        self.audit(
-            actor,
-            &organization,
-            ControlAuditAction::OrganizationCreate,
-            "personal_space",
-            ControlAuditOutcome::Allowed,
-            now_unix_seconds,
-        );
         Ok(organization)
     }
 
@@ -884,14 +927,14 @@ impl OrganizationService {
             .list_organizations_for(actor.identity_id(), limit)
             .await?;
         for organization in &organizations {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 organization,
                 ControlAuditAction::OrganizationRead,
                 "organizations",
                 ControlAuditOutcome::Allowed,
                 now_unix_seconds,
-            );
+            ));
         }
         Ok(organizations)
     }
@@ -910,14 +953,14 @@ impl OrganizationService {
             now_unix_seconds,
         )
         .await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             ControlAuditAction::OrganizationRead,
             "organization",
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
-        );
+        ));
         Ok(organization)
     }
 
@@ -938,20 +981,19 @@ impl OrganizationService {
             )
             .await?;
         if !membership.role().can_manage_members() {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 &previous,
                 ControlAuditAction::OrganizationUpdate,
                 "organization",
                 ControlAuditOutcome::Denied,
                 now_unix_seconds,
-            );
+            ));
             return Err(OrganizationServiceError::Forbidden);
         }
         let mut next = previous.clone();
         next.rename(name, now_unix_seconds)?;
-        self.store.replace_organization(&previous, &next).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &next,
             ControlAuditAction::OrganizationUpdate,
@@ -959,6 +1001,10 @@ impl OrganizationService {
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
         );
+        self.store
+            .audited(Audit::control(&self.audit, event))
+            .replace_organization(&previous, &next)
+            .await?;
         Ok(next)
     }
 
@@ -983,14 +1029,14 @@ impl OrganizationService {
         if !actor_membership.role().can_manage_members()
             || !actor_membership.role().can_assign(input.role)
         {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 &organization,
                 ControlAuditAction::InvitationCreate,
                 input.normalized_email.clone(),
                 ControlAuditOutcome::Denied,
                 input.created_at_unix_seconds,
-            );
+            ));
             return Err(OrganizationServiceError::Forbidden);
         }
         let token = InvitationToken::generate();
@@ -1004,8 +1050,7 @@ impl OrganizationService {
             created_at_unix_seconds: input.created_at_unix_seconds,
             expires_at_unix_seconds: input.expires_at_unix_seconds,
         })?;
-        self.store.create_invitation(&invitation).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             ControlAuditAction::InvitationCreate,
@@ -1013,6 +1058,10 @@ impl OrganizationService {
             ControlAuditOutcome::Allowed,
             input.created_at_unix_seconds,
         );
+        self.store
+            .audited(Audit::control(&self.audit, event))
+            .create_invitation(&invitation)
+            .await?;
         Ok(IssuedInvitation { invitation, token })
     }
 
@@ -1037,14 +1086,14 @@ impl OrganizationService {
                 token.digest().as_bytes(),
             )
         {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 &organization,
                 ControlAuditAction::InvitationAccept,
                 invitation_id.as_str(),
                 ControlAuditOutcome::Denied,
                 now_unix_seconds,
-            );
+            ));
             return Err(OrganizationServiceError::InvalidInvitation);
         }
         let mut accepted = previous.clone();
@@ -1055,10 +1104,7 @@ impl OrganizationService {
             previous.role(),
             now_unix_seconds,
         );
-        self.store
-            .accept_invitation(&previous, &accepted, &membership)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             ControlAuditAction::InvitationAccept,
@@ -1066,6 +1112,10 @@ impl OrganizationService {
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
         );
+        self.store
+            .audited(Audit::control(&self.audit, event))
+            .accept_invitation(&previous, &accepted, &membership)
+            .await?;
         Ok(membership)
     }
 
@@ -1085,14 +1135,14 @@ impl OrganizationService {
         )
         .await?;
         let memberships = self.store.list_memberships(organization_id, limit).await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             ControlAuditAction::MembershipList,
             "memberships",
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
-        );
+        ));
         Ok(memberships)
     }
 
@@ -1104,56 +1154,14 @@ impl OrganizationService {
         role: OrganizationRole,
         now_unix_seconds: u64,
     ) -> Result<MembershipRecord, OrganizationServiceError> {
-        let organization = self.organization(organization_id).await?;
-        // One person's space has nothing to invite, change, remove, or delete.
-        if organization.is_personal() {
-            return Err(OrganizationServiceError::PersonalSpace);
-        }
-        let actor_membership = self
-            .require_membership(
-                actor,
-                organization_id,
-                ControlAuditAction::MembershipUpdate,
-                now_unix_seconds,
-            )
-            .await?;
-        let previous = self
-            .store
-            .get_membership(organization_id, target_id)
-            .await?
-            .ok_or(OrganizationServiceError::NotFound)?;
-        if !actor_membership.role().can_manage_members()
-            || !actor_membership.role().can_assign(previous.role())
-            || !actor_membership.role().can_assign(role)
-        {
-            self.audit(
-                actor,
-                &organization,
-                ControlAuditAction::MembershipUpdate,
-                target_id.as_str(),
-                ControlAuditOutcome::Denied,
-                now_unix_seconds,
-            );
-            return Err(OrganizationServiceError::Forbidden);
-        }
-        if previous.role() == OrganizationRole::Owner
-            && role != OrganizationRole::Owner
-            && self.owner_count(organization_id).await? <= 1
-        {
-            return Err(OrganizationServiceError::LastOwner);
-        }
-        let mut next = previous.clone();
-        next.change_role(role, now_unix_seconds);
-        self.store.replace_membership(&previous, &next).await?;
-        self.audit(
+        self.mutate_member(
             actor,
-            &organization,
-            ControlAuditAction::MembershipUpdate,
-            target_id.as_str(),
-            ControlAuditOutcome::Allowed,
+            organization_id,
+            target_id,
+            Some(role),
             now_unix_seconds,
-        );
-        Ok(next)
+        )
+        .await
     }
 
     pub async fn remove_membership(
@@ -1163,51 +1171,81 @@ impl OrganizationService {
         target_id: &DeveloperIdentityId,
         now_unix_seconds: u64,
     ) -> Result<(), OrganizationServiceError> {
-        let organization = self.organization(organization_id).await?;
-        // One person's space has nothing to invite, change, remove, or delete.
-        if organization.is_personal() {
-            return Err(OrganizationServiceError::PersonalSpace);
-        }
-        let actor_membership = self
-            .require_membership(
-                actor,
-                organization_id,
-                ControlAuditAction::MembershipDelete,
-                now_unix_seconds,
-            )
-            .await?;
-        let target = self
-            .store
-            .get_membership(organization_id, target_id)
-            .await?
-            .ok_or(OrganizationServiceError::NotFound)?;
-        if !actor_membership.role().can_manage_members()
-            || !actor_membership.role().can_assign(target.role())
-        {
-            self.audit(
+        self.mutate_member(actor, organization_id, target_id, None, now_unix_seconds)
+            .await
+            .map(|_| ())
+    }
+
+    async fn mutate_member(
+        &self,
+        actor: &DeveloperPrincipal,
+        organization_id: &OrganizationId,
+        target_id: &DeveloperIdentityId,
+        role: Option<OrganizationRole>,
+        now: u64,
+    ) -> Result<MembershipRecord, OrganizationServiceError> {
+        let action = if role.is_some() {
+            ControlAuditAction::MembershipUpdate
+        } else {
+            ControlAuditAction::MembershipDelete
+        };
+        for _ in 0..ownership::ATTEMPTS {
+            let organization = self.organization(organization_id).await?;
+            if organization.is_personal() {
+                return Err(OrganizationServiceError::PersonalSpace);
+            }
+            let author = self
+                .require_membership(actor, organization_id, action, now)
+                .await?;
+            // For a self-change the target CAS must guard the exact record
+            // that authorized this attempt, even if another owner intervenes.
+            let previous = if author.developer_identity_id() == target_id {
+                author.clone()
+            } else {
+                self.store
+                    .get_membership(organization_id, target_id)
+                    .await?
+                    .ok_or(OrganizationServiceError::NotFound)?
+            };
+            if !author.role().can_manage_members()
+                || !author.role().can_assign(previous.role())
+                || role.is_some_and(|role| !author.role().can_assign(role))
+            {
+                self.audit.record(self.event(
+                    actor,
+                    &organization,
+                    action,
+                    target_id.as_str(),
+                    ControlAuditOutcome::Denied,
+                    now,
+                ));
+                return Err(OrganizationServiceError::Forbidden);
+            }
+            let next = role.map(|role| {
+                let mut next = previous.clone();
+                next.change_role(role, now);
+                next
+            });
+            let event = self.event(
                 actor,
                 &organization,
-                ControlAuditAction::MembershipDelete,
+                action,
                 target_id.as_str(),
-                ControlAuditOutcome::Denied,
-                now_unix_seconds,
+                ControlAuditOutcome::Allowed,
+                now,
             );
-            return Err(OrganizationServiceError::Forbidden);
+            match self
+                .store
+                .audited(Audit::control(&self.audit, event))
+                .change_membership(&previous, next.as_ref(), Some(&author))
+                .await
+            {
+                Ok(()) => return Ok(next.unwrap_or(previous)),
+                Err(OrganizationStoreError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
-        if target.role() == OrganizationRole::Owner && self.owner_count(organization_id).await? <= 1
-        {
-            return Err(OrganizationServiceError::LastOwner);
-        }
-        self.store.delete_membership(&target).await?;
-        self.audit(
-            actor,
-            &organization,
-            ControlAuditAction::MembershipDelete,
-            target_id.as_str(),
-            ControlAuditOutcome::Allowed,
-            now_unix_seconds,
-        );
-        Ok(())
+        Err(OrganizationStoreError::Conflict.into())
     }
 
     pub async fn request_organization_deletion(
@@ -1231,20 +1269,19 @@ impl OrganizationService {
             )
             .await?;
         if !membership.role().can_delete_organization() {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 &previous,
                 ControlAuditAction::OrganizationDeleteRequest,
                 "organization",
                 ControlAuditOutcome::Denied,
                 now_unix_seconds,
-            );
+            ));
             return Err(OrganizationServiceError::Forbidden);
         }
         let mut next = previous.clone();
         next.request_deletion(now_unix_seconds, deadline_unix_seconds)?;
-        self.store.replace_organization(&previous, &next).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &next,
             ControlAuditAction::OrganizationDeleteRequest,
@@ -1252,6 +1289,10 @@ impl OrganizationService {
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
         );
+        self.store
+            .audited(Audit::control(&self.audit, event))
+            .replace_organization(&previous, &next)
+            .await?;
         Ok(next)
     }
 
@@ -1271,20 +1312,19 @@ impl OrganizationService {
             )
             .await?;
         if !membership.role().can_delete_organization() {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 &previous,
                 ControlAuditAction::OrganizationRestore,
                 "organization",
                 ControlAuditOutcome::Denied,
                 now_unix_seconds,
-            );
+            ));
             return Err(OrganizationServiceError::Forbidden);
         }
         let mut next = previous.clone();
         next.restore(now_unix_seconds)?;
-        self.store.replace_organization(&previous, &next).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &next,
             ControlAuditAction::OrganizationRestore,
@@ -1292,6 +1332,10 @@ impl OrganizationService {
             ControlAuditOutcome::Allowed,
             now_unix_seconds,
         );
+        self.store
+            .audited(Audit::control(&self.audit, event))
+            .replace_organization(&previous, &next)
+            .await?;
         Ok(next)
     }
 
@@ -1330,21 +1374,7 @@ impl OrganizationService {
         Err(OrganizationServiceError::Forbidden)
     }
 
-    async fn owner_count(
-        &self,
-        organization_id: &OrganizationId,
-    ) -> Result<usize, OrganizationServiceError> {
-        let limit = NonZeroUsize::new(10_000).expect("non-zero constant");
-        Ok(self
-            .store
-            .list_memberships(organization_id, limit)
-            .await?
-            .into_iter()
-            .filter(|membership| membership.role() == OrganizationRole::Owner)
-            .count())
-    }
-
-    fn audit(
+    fn event(
         &self,
         actor: &DeveloperPrincipal,
         organization: &OrganizationRecord,
@@ -1352,15 +1382,15 @@ impl OrganizationService {
         target: impl Into<String>,
         outcome: ControlAuditOutcome,
         at_unix_seconds: u64,
-    ) {
-        self.audit.record(ControlAuditEvent {
+    ) -> ControlAuditEvent {
+        ControlAuditEvent {
             organization_id: organization.id().clone(),
             actor_id: actor.identity_id().clone(),
             action,
             target: target.into(),
             outcome,
             at_unix_seconds,
-        });
+        }
     }
 }
 
@@ -1368,6 +1398,7 @@ impl OrganizationService {
 pub enum OrganizationStoreError {
     UnsupportedDurability(Durability),
     RecordScopeMismatch,
+    LastOwner,
     Conflict,
     CorruptRecord,
     Keyspace(ControlKeyspaceError),
@@ -1385,6 +1416,7 @@ impl fmt::Display for OrganizationStoreError {
                 )
             }
             Self::RecordScopeMismatch => formatter.write_str("control record scope does not match"),
+            Self::LastOwner => formatter.write_str("organization must retain an owner"),
             Self::Conflict => formatter.write_str("control record changed concurrently"),
             Self::CorruptRecord => formatter.write_str("control record is corrupt"),
             Self::Keyspace(error) => error.fmt(formatter),
@@ -1470,7 +1502,10 @@ impl From<ControlModelError> for OrganizationServiceError {
 
 impl From<OrganizationStoreError> for OrganizationServiceError {
     fn from(error: OrganizationStoreError) -> Self {
-        Self::Store(error)
+        match error {
+            OrganizationStoreError::LastOwner => Self::LastOwner,
+            error => Self::Store(error),
+        }
     }
 }
 
@@ -1503,7 +1538,7 @@ mod tests {
     #[derive(Default)]
     struct AuditLog(Mutex<Vec<ControlAuditEvent>>);
 
-    impl ControlAuditSink for AuditLog {
+    impl crate::audited::Observer<ControlAuditEvent> for AuditLog {
         fn record(&self, event: ControlAuditEvent) {
             self.0.lock().expect("audit lock").push(event);
         }
@@ -1554,6 +1589,75 @@ mod tests {
         let adapter: Arc<dyn KvAdapter> = Arc::new(MemoryAdapter::new());
         let store = OrganizationStore::new(adapter, Durability::Memory).expect("store");
         OrganizationService::new(store, audit)
+    }
+
+    #[test]
+    fn bootstrap_and_external_principals_can_take_ownership_without_local_accounts() {
+        futures::executor::block_on(async {
+            let bootstrap = DeveloperPrincipal::for_local_bootstrap(
+                DeveloperIdentityId::parse("dev_bootstrap").unwrap(),
+                "bootstrap@example.test",
+            );
+            let external = principal("dev_external0", "external@example.test").await;
+            for migrated in [false, true] {
+                let adapter = Arc::new(MemoryAdapter::new());
+                let accounts = crate::DeveloperRegistrationStore::new(
+                    adapter.clone(),
+                    Durability::Memory,
+                    crate::DeveloperLookupKey::derive(b"ownership compatibility"),
+                )
+                .unwrap();
+                if migrated {
+                    accounts.migrate_legacy_developers().await.unwrap();
+                }
+                let service = OrganizationService::new(
+                    OrganizationStore::new(adapter, Durability::Memory).unwrap(),
+                    Arc::new(AuditLog::default()),
+                );
+                for (i, owner, guest) in [(0, &bootstrap, &external), (1, &external, &bootstrap)] {
+                    let personal = OrganizationId::parse(format!("org_personal{i}")).unwrap();
+                    let team = OrganizationId::parse(format!("org_business{i}")).unwrap();
+                    assert!(
+                        service
+                            .ensure_personal_organization(owner, personal, 10)
+                            .await
+                            .unwrap()
+                            .is_personal()
+                    );
+                    service
+                        .create_organization(owner, team.clone(), "Team", 10)
+                        .await
+                        .unwrap();
+                    let invitation = service
+                        .invite(
+                            owner,
+                            NewInvitation {
+                                id: InvitationId::parse(format!("inv_external{i}")).unwrap(),
+                                organization_id: team.clone(),
+                                normalized_email: guest.normalized_email().to_owned(),
+                                role: OrganizationRole::Owner,
+                                created_at_unix_seconds: 11,
+                                expires_at_unix_seconds: 100,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let member = service
+                        .accept_invitation(guest, invitation.invitation.id(), &invitation.token, 12)
+                        .await
+                        .unwrap();
+                    assert_eq!(member.role(), OrganizationRole::Owner);
+                    assert_eq!(member.developer_identity_id(), guest.identity_id());
+                    assert!(
+                        accounts
+                            .get_account(owner.identity_id())
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+            }
+        });
     }
 
     #[test]

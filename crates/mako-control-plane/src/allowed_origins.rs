@@ -162,14 +162,14 @@ impl AllowedOriginsService {
             .stored(tenant)
             .await?
             .map_or_else(Vec::new, |record| record.origins);
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::AllowedOriginsRead,
             false,
             now_unix_seconds,
-        );
+        ));
         Ok(origins)
     }
 
@@ -215,19 +215,7 @@ impl AllowedOriginsService {
         };
         let mut batch = WriteBatch::with_capacity(1);
         batch.put(&key, serde_json::to_vec(&next)?);
-        match self
-            .adapter
-            .compare_and_write(AtomicWrite {
-                conditions: vec![condition],
-                batch,
-                durability: self.durability,
-            })
-            .await?
-        {
-            CompareAndWriteResult::Applied => {}
-            CompareAndWriteResult::Conflict { .. } => return Err(AllowedOriginsError::Conflict),
-        }
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -235,6 +223,20 @@ impl AllowedOriginsService {
             false,
             now_unix_seconds,
         );
+        match crate::audited::Audit::control(&self.audit, event)
+            .commit(
+                self.adapter.as_ref(),
+                AtomicWrite {
+                    conditions: vec![condition],
+                    batch,
+                    durability: self.durability,
+                },
+            )
+            .await?
+        {
+            CompareAndWriteResult::Applied => {}
+            CompareAndWriteResult::Conflict { .. } => return Err(AllowedOriginsError::Conflict),
+        }
         Ok(origins)
     }
 
@@ -291,20 +293,20 @@ impl AllowedOriginsService {
         let allowed =
             membership.is_some_and(|membership| !write || membership.role().can_mutate_projects());
         if !allowed {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 project.organization_id(),
                 tenant,
                 action,
                 true,
                 now_unix_seconds,
-            );
+            ));
             return Err(AllowedOriginsError::Forbidden);
         }
         Ok(project.organization_id().clone())
     }
 
-    fn audit(
+    fn event(
         &self,
         actor: &DeveloperPrincipal,
         organization: &OrganizationId,
@@ -312,8 +314,8 @@ impl AllowedOriginsService {
         action: ControlAuditAction,
         denied: bool,
         at_unix_seconds: u64,
-    ) {
-        self.audit.record(ControlAuditEvent {
+    ) -> ControlAuditEvent {
+        ControlAuditEvent {
             organization_id: organization.clone(),
             actor_id: actor.identity_id().clone(),
             action,
@@ -328,7 +330,7 @@ impl AllowedOriginsService {
                 ControlAuditOutcome::Allowed
             },
             at_unix_seconds,
-        });
+        }
     }
 }
 

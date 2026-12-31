@@ -538,6 +538,13 @@ impl fmt::Debug for FunctionAdminService {
 }
 
 impl FunctionAdminService {
+    fn audited(&self, event: ControlAuditEvent) -> Self {
+        Self {
+            adapter: crate::audited::Audit::control(&self.audit, event).on(&self.adapter),
+            ..self.clone()
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         adapter: Arc<dyn KvAdapter>,
@@ -587,8 +594,7 @@ impl FunctionAdminService {
         let key = function_key(&record)?;
         let mut batch = WriteBatch::new();
         batch.put(&key, serde_json::to_vec(&record)?);
-        self.create(key, batch).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             &input.tenant,
@@ -596,6 +602,7 @@ impl FunctionAdminService {
             record.name.as_str(),
             input.now_unix_seconds,
         );
+        self.audited(event).create(key, batch).await?;
         Ok(record)
     }
 
@@ -608,14 +615,14 @@ impl FunctionAdminService {
     ) -> Result<FunctionRecord, FunctionAdminError> {
         let organization = self.authorize(actor, tenant, false, now).await?;
         let record = self.function(tenant, name).await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::FunctionRead,
             name.as_str(),
             now,
-        );
+        ));
         Ok(record)
     }
 
@@ -642,14 +649,14 @@ impl FunctionAdminService {
         if records.iter().any(|record| record.tenant != *tenant) {
             return Err(FunctionAdminError::CorruptRecord);
         }
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::FunctionRead,
             "functions",
             now,
-        );
+        ));
         Ok(records)
     }
 
@@ -667,8 +674,7 @@ impl FunctionAdminService {
         let mut next = previous.clone();
         next.configuration = configuration;
         next.updated_at_unix_seconds = now;
-        self.replace_function(&previous, &next).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -676,6 +682,9 @@ impl FunctionAdminService {
             name.as_str(),
             now,
         );
+        self.audited(event)
+            .replace_function(&previous, &next)
+            .await?;
         Ok(next)
     }
 
@@ -690,29 +699,29 @@ impl FunctionAdminService {
         let built = match build_function_bundle(tenant.clone(), upload, now) {
             Ok(built) => built,
             Err(diagnostics) => {
-                self.audit(
+                self.audit.record(self.event(
                     actor,
                     &organization,
                     tenant,
                     ControlAuditAction::FunctionBundleUpload,
                     "bundle-rejected",
                     now,
-                );
+                ));
                 return Ok(FunctionBundleUploadOutcome {
                     artifact: None,
                     diagnostics,
                 });
             }
         };
-        let record = self.store_bundle(built).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::FunctionBundleUpload,
-            record.digest(),
+            built.record.digest(),
             now,
         );
+        let record = self.store_bundle(built, event).await?;
         Ok(FunctionBundleUploadOutcome {
             artifact: Some(record),
             diagnostics: Vec::new(),
@@ -790,7 +799,16 @@ impl FunctionAdminService {
         let mut handed_over = function.clone();
         handed_over.runtime_untouched = false;
         handed_over.highest_version = input.version;
-        self.replace_function(&function, &handed_over).await?;
+        let event = self.event(
+            actor,
+            &organization,
+            &input.tenant,
+            ControlAuditAction::FunctionDeploy,
+            input.function_name.as_str(),
+            input.now_unix_seconds,
+        );
+        let audited = self.audited(event);
+        audited.replace_function(&function, &handed_over).await?;
         let result = self.backend.deploy(&spec).await?;
         validate_deployment_result(&result)?;
         let record = FunctionVersionRecord {
@@ -814,15 +832,7 @@ impl FunctionAdminService {
         };
         let mut batch = WriteBatch::new();
         batch.put(&key, serde_json::to_vec(&record)?);
-        self.create(key, batch).await?;
-        self.audit(
-            actor,
-            &organization,
-            &input.tenant,
-            ControlAuditAction::FunctionDeploy,
-            record.function_name.as_str(),
-            input.now_unix_seconds,
-        );
+        audited.create(key, batch).await?;
         Ok(record)
     }
 
@@ -858,14 +868,14 @@ impl FunctionAdminService {
         {
             return Err(FunctionAdminError::CorruptRecord);
         }
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::FunctionRead,
             name.as_str(),
             now,
-        );
+        ));
         Ok(records)
     }
 
@@ -880,14 +890,14 @@ impl FunctionAdminService {
         let organization = self.authorize(actor, tenant, false, now).await?;
         self.function(tenant, name).await?;
         let record = self.version(tenant, name, version).await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::FunctionRead,
             name.as_str(),
             now,
-        );
+        ));
         Ok(record)
     }
 
@@ -916,8 +926,7 @@ impl FunctionAdminService {
             FunctionVersionState::Failed
         };
         next.diagnostic = result.diagnostic;
-        self.replace_version(&previous, &next).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -925,6 +934,9 @@ impl FunctionAdminService {
             name.as_str(),
             now,
         );
+        self.audited(event)
+            .replace_version(&previous, &next)
+            .await?;
         Ok(next)
     }
 
@@ -970,9 +982,7 @@ impl FunctionAdminService {
         let mut next = previous.clone();
         next.active_version = Some(version);
         next.updated_at_unix_seconds = now;
-        self.replace_function_for_version(&previous, &deployment, &next)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -984,6 +994,9 @@ impl FunctionAdminService {
             name.as_str(),
             now,
         );
+        self.audited(event)
+            .replace_function_for_version(&previous, &deployment, &next)
+            .await?;
         Ok(next)
     }
 
@@ -1014,14 +1027,14 @@ impl FunctionAdminService {
         let (_, bundle) = self.bundle(tenant, &deployment.bundle_digest).await?;
         let spec = self.deployment_spec(&function, &deployment, bundle).await?;
         let response = self.backend.test(&spec, request).await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::FunctionTest,
             name.as_str(),
             now,
-        );
+        ));
         Ok(response)
     }
 
@@ -1052,14 +1065,14 @@ impl FunctionAdminService {
             return Err(FunctionAdminError::InvalidBackendResponse);
         }
         self.redact_log_page(tenant, name, &mut page).await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization,
             tenant,
             ControlAuditAction::FunctionLogsRead,
             name.as_str(),
             now,
-        );
+        ));
         Ok(page)
     }
 
@@ -1077,19 +1090,7 @@ impl FunctionAdminService {
             return Err(FunctionAdminError::ActiveVersionCannotBeDeleted);
         }
         let record = self.version(tenant, name, version).await?;
-        let deleting = if record.state == FunctionVersionState::Deleting {
-            record
-        } else {
-            let mut deleting = record.clone();
-            deleting.state = FunctionVersionState::Deleting;
-            self.mark_version_deleting(&function, &record, &deleting)
-                .await?;
-            deleting
-        };
-        self.backend.delete_version(tenant, name, version).await?;
-        self.delete_record(version_key(&deleting)?, serde_json::to_vec(&deleting)?)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -1097,6 +1098,21 @@ impl FunctionAdminService {
             name.as_str(),
             now,
         );
+        let audited = self.audited(event);
+        let deleting = if record.state == FunctionVersionState::Deleting {
+            record
+        } else {
+            let mut deleting = record.clone();
+            deleting.state = FunctionVersionState::Deleting;
+            audited
+                .mark_version_deleting(&function, &record, &deleting)
+                .await?;
+            deleting
+        };
+        self.backend.delete_version(tenant, name, version).await?;
+        audited
+            .delete_record(version_key(&deleting)?, serde_json::to_vec(&deleting)?)
+            .await?;
         Ok(())
     }
 
@@ -1120,8 +1136,7 @@ impl FunctionAdminService {
         next.state = FunctionState::Deleted;
         next.active_version = None;
         next.updated_at_unix_seconds = now;
-        self.replace_function(&previous, &next).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             tenant,
@@ -1129,6 +1144,9 @@ impl FunctionAdminService {
             name.as_str(),
             now,
         );
+        self.audited(event)
+            .replace_function(&previous, &next)
+            .await?;
         Ok(next)
     }
 
@@ -1182,6 +1200,7 @@ impl FunctionAdminService {
     async fn store_bundle(
         &self,
         built: BuiltFunctionBundle,
+        event: ControlAuditEvent,
     ) -> Result<FunctionBundleRecord, FunctionAdminError> {
         let tenant = &built.record.tenant;
         let metadata_key = ControlKeyspace::function_bundle_key(
@@ -1194,11 +1213,14 @@ impl FunctionAdminService {
             .put_immutable(tenant, &object_address, Arc::from(built.bytes.clone()))
             .await?;
         if self.adapter.get(&metadata_key).await?.is_some() {
-            return self.existing_bundle(&built).await;
+            let record = self.existing_bundle(&built).await?;
+            self.audit.record(event);
+            return Ok(record);
         }
         let mut batch = WriteBatch::new();
         batch.put(&metadata_key, serde_json::to_vec(&built.record)?);
         match self
+            .audited(event.clone())
             .adapter
             .compare_and_write(AtomicWrite {
                 conditions: vec![KeyCondition::Missing { key: metadata_key }],
@@ -1208,7 +1230,11 @@ impl FunctionAdminService {
             .await?
         {
             CompareAndWriteResult::Applied => Ok(built.record),
-            CompareAndWriteResult::Conflict { .. } => self.existing_bundle(&built).await,
+            CompareAndWriteResult::Conflict { .. } => {
+                let record = self.existing_bundle(&built).await?;
+                self.audit.record(event);
+                Ok(record)
+            }
         }
     }
 
@@ -1560,20 +1586,20 @@ impl FunctionAdminService {
                     .as_ref()
                     .is_none_or(|member| !member.role().can_mutate_projects()))
         {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 project.organization_id(),
                 tenant,
                 ControlAuditAction::FunctionRead,
                 "authorization",
                 now,
-            );
+            ));
             return Err(FunctionAdminError::Forbidden);
         }
         Ok(project.organization_id().clone())
     }
 
-    fn audit(
+    fn event(
         &self,
         actor: &DeveloperPrincipal,
         organization: &OrganizationId,
@@ -1581,8 +1607,8 @@ impl FunctionAdminService {
         action: ControlAuditAction,
         target: &str,
         at: u64,
-    ) {
-        self.audit.record(ControlAuditEvent {
+    ) -> ControlAuditEvent {
+        ControlAuditEvent {
             organization_id: organization.clone(),
             actor_id: actor.identity_id().clone(),
             action,
@@ -1598,7 +1624,7 @@ impl FunctionAdminService {
                 ControlAuditOutcome::Allowed
             },
             at_unix_seconds: at,
-        });
+        }
     }
 }
 
@@ -1753,7 +1779,7 @@ mod tests {
 
     #[derive(Default)]
     struct Audit;
-    impl ControlAuditSink for Audit {
+    impl crate::audited::Observer<ControlAuditEvent> for Audit {
         fn record(&self, _: ControlAuditEvent) {}
     }
     type CapturedSecret = (String, u64, String);

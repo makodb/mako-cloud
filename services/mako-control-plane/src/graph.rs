@@ -1119,8 +1119,8 @@ impl ControlPlaneGraph {
     }
 
     /// The control-plane audit sink, for handlers whose service records none.
-    pub(crate) fn control_audit(&self) -> &dyn ControlAuditSink {
-        self.components.audit.as_ref()
+    pub(crate) fn control_audit(&self) -> Arc<dyn ControlAuditSink> {
+        self.components.audit.clone()
     }
 
     #[must_use]
@@ -2860,6 +2860,36 @@ mod tests {
             "an approved developer was silently joined to an existing tenant"
         );
 
+        // The first owner cannot demote themselves or leave. Exercise the
+        // rendered wire errors with a real, freshly approved developer.
+        let team_request = |method, path: &str, body: &[u8]| {
+            router.respond_for_test(HttpRequest::for_test(
+                method,
+                path,
+                vec![
+                    ("authorization".to_owned(), format!("Bearer {access}")),
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                ],
+                body,
+                Some("127.0.1.1:1006".parse().unwrap()),
+            ))
+        };
+        let created = team_request(HttpMethod::Post, "/v1/teams", br#"{"name":"Team"}"#);
+        assert_eq!(created.status_for_test(), 201);
+        let team = json_body(&created);
+        let id = team["id"].as_str().unwrap();
+        let member = format!("/v1/teams/{id}/members/{identity}");
+        for response in [
+            team_request(HttpMethod::Patch, &member, br#"{"role":"viewer"}"#),
+            team_request(HttpMethod::Delete, &member, b""),
+        ] {
+            assert_eq!(response.status_for_test(), 409);
+            assert_eq!(
+                json_body(&response)["error"]["message"],
+                "team must retain an owner"
+            );
+        }
+
         // --- Rejection is the other outcome, and discloses nothing. --------
 
         let rejected_identity = identity_for(&graph, "rejected@example.test");
@@ -3023,6 +3053,18 @@ mod tests {
     /// queued message is read straight out of the outbox and decrypted with the
     /// configured key, which is what the delivery worker would have done.
     fn verification_token(graph: &ControlPlaneGraph, email: &str) -> String {
+        mail_token(
+            graph,
+            email,
+            mako_control_plane::DeveloperMailKind::VerifyEmail,
+        )
+    }
+
+    fn mail_token(
+        graph: &ControlPlaneGraph,
+        email: &str,
+        kind: mako_control_plane::DeveloperMailKind,
+    ) -> String {
         let cipher = DeveloperMailCipher::new(DeveloperMailEncryptionKey::derive(
             MAIL_ENCRYPTION_SECRET.as_bytes(),
         ));
@@ -3035,18 +3077,15 @@ mod tests {
         let record = records
             .iter()
             .rev()
-            .find(|record| {
-                record.kind() == mako_control_plane::DeveloperMailKind::VerifyEmail
-                    && record.identity_id().as_str() == identity
-            })
-            .expect("a verification mail was queued");
+            .find(|record| record.kind() == kind && record.identity_id().as_str() == identity)
+            .expect("the requested mail was queued");
         let envelope = cipher.decrypt(record).expect("decrypt");
         envelope
             .text_body()
             .split("#token=")
             .nth(1)
             .and_then(|value| value.lines().next())
-            .expect("the verification mail carries a token")
+            .expect("the requested mail carries a token")
             .to_owned()
     }
 
@@ -3638,7 +3677,532 @@ mod tests {
             .expect("close provisioned control SQLite");
     }
 
+    fn seed_active_owner(graph: &ControlPlaneGraph) -> DeveloperIdentityId {
+        let id = DeveloperIdentityId::parse("dev_owner000").unwrap();
+        let identity = mako_control_plane::AuthenticationIdentityRecord::new_verified(
+            id.clone(),
+            NormalizedEmail::parse("owner@example.test").unwrap(),
+            "Owner",
+            "$argon2id$test-password-hash-that-is-long-enough",
+            1,
+        )
+        .unwrap();
+        let role =
+            mako_control_plane::DeveloperRoleRecord::new_active_for_local_bootstrap(id.clone(), 1)
+                .unwrap();
+        let store = &graph.components.developer_registration;
+        block_on(store.create_authentication_identity(&identity)).unwrap();
+        block_on(store.create_developer_role(&identity, &role)).unwrap();
+        id
+    }
+
+    fn reject_audit(config: &ServiceConfig, domain: &str) {
+        let db = rusqlite::Connection::open(&config.control_sqlite.as_ref().unwrap().database_path)
+            .unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON mako_kv
+             WHEN instr(NEW.key, CAST('{domain}' AS BLOB)) > 0
+             BEGIN SELECT RAISE(ABORT, 'audit fault'); END;"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn operator_signin_reports_unavailable_and_issues_no_session_on_audit_failure() {
+        let directory = local_tempdir("control-audit-signin");
+        let config = config_for(directory.path(), DeploymentEnvironment::Local);
+        let graph = Arc::new(ControlPlaneGraph::open(&config).unwrap());
+        seed_password_operator(&graph);
+        let router = crate::control_plane_router(Arc::clone(&graph)).unwrap();
+        reject_audit(&config, "mako:audit:id:v1");
+        let failure = dispatch(
+            &router,
+            request(
+                HttpMethod::Post,
+                "/v1/operator-auth/sessions",
+                Some("https://api.example.test"),
+                None,
+                br#"{"email":"operator@example.test","password":"correct horse battery staple"}"#,
+                "127.0.0.9:1000",
+            ),
+        )
+        .expect_err("audit fault must prevent sign-in");
+        assert_eq!(
+            failure.envelope().error.code,
+            mako_api::ErrorCode::Unavailable
+        );
+        assert!(!graph.components.audit.healthy());
+        let store = graph.operator_password_authentication().store();
+        assert_eq!(
+            block_on(store.health_snapshot(now_unix_seconds_for_test()))
+                .unwrap()
+                .active_sessions,
+            0
+        );
+        drop(router);
+        let graph = Arc::try_unwrap(graph).unwrap_or_else(|_| panic!("route owners dropped"));
+        block_on(graph.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn recovery_audit_failure_preserves_the_password_token_and_operator_session() {
+        use mako_control_plane::{DeveloperAuthTokenPurpose, DeveloperMailKind};
+
+        let directory = local_tempdir("control-audit-recovery");
+        let config = registration_config_for(directory.path());
+        let open = || {
+            Arc::new(
+                ControlPlaneGraph::open_with_dependencies(
+                    &config,
+                    (Ipv4Addr::LOCALHOST, 1).into(),
+                    Some(Arc::new(ReadyMailTransport)),
+                    None,
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+        let graph = open();
+        seed_password_operator(&graph);
+        let router = crate::control_plane_router(Arc::clone(&graph)).unwrap();
+        let _cookie = operator_cookie(&router, "127.0.0.4:9001");
+        let id = DeveloperIdentityId::parse("dev_operator01").unwrap();
+        let store = graph.developer_registration_store();
+        let before = block_on(store.get_authentication_identity(&id))
+            .unwrap()
+            .unwrap();
+        let post = |path: &str, body: &[u8]| {
+            request(
+                HttpMethod::Post,
+                path,
+                Some("https://api.example.test"),
+                None,
+                body,
+                "127.0.0.5:9002",
+            )
+        };
+        dispatch(
+            &router,
+            post(
+                "/v1/developer-auth/password-recovery-requests",
+                br#"{"email":"operator@example.test"}"#,
+            ),
+        )
+        .unwrap();
+        let token = mail_token(
+            &graph,
+            "operator@example.test",
+            DeveloperMailKind::PasswordRecovery,
+        );
+        let body =
+            format!(r#"{{"token":"{token}","password":"a long replacement test password"}}"#);
+        let complete = || post("/v1/developer-auth/password-recoveries", body.as_bytes());
+        let purpose = DeveloperAuthTokenPurpose::PasswordRecovery;
+        let pending = block_on(store.get_current_token(&id, purpose))
+            .unwrap()
+            .unwrap();
+        reject_audit(&config, "control/operator-control-center/v1/activity");
+        let failure = dispatch(&router, complete()).expect_err("audit fault must reject recovery");
+        assert_eq!(
+            failure.envelope().error.code,
+            mako_api::ErrorCode::Unavailable
+        );
+        assert!(!graph.components.audit.healthy());
+        assert_eq!(
+            block_on(store.get_current_token(&id, purpose)).unwrap(),
+            Some(pending)
+        );
+        assert_eq!(
+            block_on(store.get_authentication_identity(&id))
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        let sessions = |graph: &ControlPlaneGraph| {
+            block_on(
+                graph
+                    .operator_password_authentication()
+                    .store()
+                    .health_snapshot(now_unix_seconds_for_test()),
+            )
+            .unwrap()
+            .active_sessions
+        };
+        assert_eq!(sessions(&graph), 1);
+        drop(router);
+        let graph = Arc::try_unwrap(graph).unwrap_or_else(|_| panic!("route owners dropped"));
+        block_on(graph.shutdown()).unwrap();
+
+        // A retry after audit recovery must still be able to consume that token.
+        rusqlite::Connection::open(&config.control_sqlite.as_ref().unwrap().database_path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_audit")
+            .unwrap();
+        let graph = open();
+        let router = crate::control_plane_router(Arc::clone(&graph)).unwrap();
+        assert_eq!(
+            dispatch(&router, complete()).unwrap().status_for_test(),
+            200
+        );
+        let store = graph.developer_registration_store();
+        assert!(
+            block_on(store.get_current_token(&id, purpose))
+                .unwrap()
+                .is_none()
+        );
+        let after = block_on(store.get_authentication_identity(&id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.credential_epoch(), before.credential_epoch() + 1);
+        assert_eq!(sessions(&graph), 0);
+        assert!(graph.components.audit.healthy());
+        drop(router);
+        let graph = Arc::try_unwrap(graph).unwrap_or_else(|_| panic!("route owners dropped"));
+        block_on(graph.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn required_activity_failure_rolls_back_operator_exports_and_plan_changes() {
+        use mako_control_plane::{
+            GuardedMutation, MembershipRecord, OperatorControlCenterError, OperatorError,
+            OrganizationId, OrganizationRecord, OrganizationRole,
+        };
+        let directory = local_tempdir("control-audit-operator");
+        let config = config_for(directory.path(), DeploymentEnvironment::Local);
+        let graph = ControlPlaneGraph::open(&config).unwrap();
+        seed_operator_with(
+            &graph,
+            [
+                OperatorPermission::QuotaOverride,
+                OperatorPermission::ActivityExport,
+            ],
+        );
+        let now = now_unix_seconds_for_test();
+        let auth = graph.operator_password_authentication();
+        let grant = block_on(auth.sign_in(
+            "operator@example.test",
+            "correct horse battery staple",
+            "127.0.0.10",
+            now,
+        ))
+        .unwrap();
+        let session =
+            block_on(auth.authenticate(Some(grant.credential().expose_to_cookie()), now)).unwrap();
+        let operator = &session.principal;
+        let team = OrganizationId::parse("org_example01").unwrap();
+        let owner = seed_active_owner(&graph);
+        let original = OrganizationRecord::new(team.clone(), "Team", 1).unwrap();
+        block_on(graph.organization_store().create_organization(
+            &original,
+            &MembershipRecord::new(team.clone(), owner, OrganizationRole::Owner, 1),
+        ))
+        .unwrap();
+        reject_audit(&config, "control/operator-control-center/v1/activity");
+        let id = "exp_example00";
+        let guard = GuardedMutation {
+            operation_key: "audit-fault-export".into(),
+            reviewed_version: 0,
+            reason: "incident review".into(),
+            case_reference: None,
+            confirmation: id.into(),
+            action_binding: GuardedMutation::action_binding("activity_export", id, 0),
+            password_verified_at_unix_seconds: now,
+        };
+        assert!(matches!(
+            block_on(graph.operator_control_center().create_activity_export(
+                operator,
+                id.to_owned(),
+                &serde_json::json!({}),
+                &guard,
+                now
+            )),
+            Err(OperatorControlCenterError::Storage(_))
+        ));
+        let export_key = ControlKeyspace::operator_activity_export_key(id).unwrap();
+        assert!(block_on(graph.adapter.get(&export_key)).unwrap().is_none());
+        assert!(matches!(
+            block_on(graph.operator_service().change_organization_plan(
+                operator,
+                &team,
+                "pro",
+                "incident review",
+                now,
+            )),
+            Err(OperatorError::Storage(_))
+        ));
+        assert_eq!(
+            block_on(graph.organization_store().get_organization(&team))
+                .unwrap()
+                .unwrap(),
+            original
+        );
+        assert!(!graph.components.audit.healthy());
+        block_on(graph.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn personal_space_owner_can_be_disabled_suspended_and_restored() {
+        exercise_owner_lifecycle(false);
+    }
+
+    #[test]
+    fn personal_and_sole_team_owner_can_be_disabled_suspended_and_restored() {
+        exercise_owner_lifecycle(true);
+    }
+
+    fn exercise_owner_lifecycle(with_team: bool) {
+        use mako_control_plane::{
+            AuthenticationSecurityStatus as Security, OrganizationId, OrganizationRole,
+        };
+
+        const ORIGIN: &str = "https://api.example.test";
+        const REMOTE: &str = "127.0.1.5:1090";
+        let directory = local_tempdir("control-owner-security");
+        let graph = Arc::new(
+            ControlPlaneGraph::open_with_dependencies(
+                &registration_config_for(directory.path()),
+                (Ipv4Addr::LOCALHOST, 1).into(),
+                Some(Arc::new(ReadyMailTransport)),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        seed_operator_with(
+            &graph,
+            [
+                OperatorPermission::WaitlistReview,
+                OperatorPermission::SecurityManage,
+            ],
+        );
+        let router = crate::control_plane_router(Arc::clone(&graph)).unwrap();
+        let id = DeveloperIdentityId::parse("dev_operator01").unwrap();
+        let cookie = operator_cookie(&router, REMOTE);
+        let approve = request_with_idempotency(
+            HttpMethod::Post,
+            &format!(
+                "/v1/operator/developer-waitlist/{}/actions/approve",
+                id.as_str()
+            ),
+            ORIGIN,
+            &cookie,
+            br#"{"reason":"approved developer access"}"#,
+            "owner-security-approval",
+            REMOTE,
+        );
+        assert_eq!(
+            json_body(&dispatch(&router, approve).unwrap())["status"],
+            "active"
+        );
+
+        let operator = |cookie: &str| {
+            let get = |path: &str| {
+                router.respond_for_test(request(
+                    HttpMethod::Get,
+                    path,
+                    None,
+                    Some(cookie),
+                    b"",
+                    REMOTE,
+                ))
+            };
+            let profile = get("/v1/operator-auth/sessions/current");
+            let detail = get(&format!("/v1/operator/developer-waitlist/{}", id.as_str()));
+            assert_eq!(detail.status_for_test(), profile.status_for_test());
+            if profile.status_for_test() == 200 {
+                let detail = json_body(&detail);
+                assert_eq!(detail["developerIdentityId"], id.as_str());
+                assert_eq!(detail["status"], json_body(&profile)["developerStatus"]);
+            }
+            profile
+        };
+        let sign_in_developer = || {
+            let session = dispatch(
+                &router,
+                request(
+                    HttpMethod::Post,
+                    "/v1/developer-auth/sessions",
+                    Some(ORIGIN),
+                    None,
+                    br#"{"email":"operator@example.test","password":"correct horse battery staple"}"#,
+                    REMOTE,
+                ),
+            )
+            .unwrap();
+            let access = json_body(&session)["accessToken"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let refresh = session
+                .header_for_test("set-cookie")
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            (access, refresh)
+        };
+        let developer = |token: &str| {
+            router.respond_for_test(request_with_authorization(
+                HttpMethod::Get,
+                "/v1/teams",
+                token,
+                REMOTE,
+            ))
+        };
+        let assert_expired = |access: &str, refresh: &str| {
+            assert_eq!(developer(access).status_for_test(), 401);
+            assert_eq!(
+                router
+                    .respond_for_test(request(
+                        HttpMethod::Post,
+                        "/v1/developer-auth/sessions/refresh",
+                        Some(ORIGIN),
+                        Some(refresh),
+                        b"",
+                        REMOTE,
+                    ))
+                    .status_for_test(),
+                401
+            );
+        };
+
+        let (access, refresh) = sign_in_developer();
+        let now = now_unix_seconds_for_test();
+        let actor = block_on(
+            graph
+                .developer_authenticator()
+                .authenticate(Some(&format!("Bearer {access}")), now),
+        )
+        .unwrap();
+        let mut spaces = vec![OrganizationId::parse("org_personal0").unwrap()];
+        block_on(graph.organization_service().ensure_personal_organization(
+            &actor,
+            spaces[0].clone(),
+            now,
+        ))
+        .unwrap();
+        if with_team {
+            let team = OrganizationId::parse("org_ordinary0").unwrap();
+            block_on(graph.organization_service().create_organization(
+                &actor,
+                team.clone(),
+                "Team",
+                now,
+            ))
+            .unwrap();
+            spaces.push(team);
+        }
+        let assert_members = |access: &str| {
+            for space in &spaces {
+                let response = dispatch(
+                    &router,
+                    request_with_authorization(
+                        HttpMethod::Get,
+                        &format!("/v1/teams/{}/members", space.as_str()),
+                        access,
+                        REMOTE,
+                    ),
+                )
+                .unwrap();
+                let members = json_body(&response);
+                let items = members["items"].as_array().unwrap();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0]["developerIdentityId"], id.as_str());
+                assert_eq!(items[0]["role"], "owner");
+            }
+        };
+        assert_members(&access);
+        assert_eq!(operator(&cookie).status_for_test(), 200);
+
+        // The operator API exposes admission and session revocation. The
+        // registration store owns the lifecycle transitions themselves.
+        let store = graph.developer_registration_store();
+        let role = |status| {
+            let old = block_on(store.get_account(&id)).unwrap().unwrap();
+            let mut next = old.clone();
+            next.transition(status, now_unix_seconds_for_test())
+                .unwrap();
+            block_on(store.replace_account(&old, &next)).expect("owner role transition");
+        };
+        let security = |status| {
+            let old = block_on(store.get_authentication_identity(&id))
+                .unwrap()
+                .unwrap();
+            let mut next = old.clone();
+            next.transition_security(status, now_unix_seconds_for_test())
+                .unwrap();
+            block_on(store.replace_authentication_identity(&old, &next))
+                .expect("owner security transition");
+        };
+
+        role(DeveloperIdentityStatus::Disabled);
+        assert_expired(&access, &refresh);
+        assert_eq!(json_body(&operator(&cookie))["developerStatus"], "disabled");
+        // Lifting a suspension must not implicitly re-enable a disabled role.
+        security(Security::Suspended);
+        assert_eq!(operator(&cookie).status_for_test(), 401);
+        security(Security::Active);
+        assert_eq!(operator(&cookie).status_for_test(), 401);
+        let cookie = operator_cookie(&router, "127.0.1.7:1090");
+        assert_eq!(json_body(&operator(&cookie))["developerStatus"], "disabled");
+        role(DeveloperIdentityStatus::Active);
+        assert_expired(&access, &refresh);
+        let (access, refresh) = sign_in_developer();
+        assert_members(&access);
+        assert_eq!(json_body(&operator(&cookie))["developerStatus"], "active");
+
+        security(Security::Suspended);
+        assert_expired(&access, &refresh);
+        assert_eq!(operator(&cookie).status_for_test(), 401);
+        security(Security::Active);
+        assert_expired(&access, &refresh);
+        assert_eq!(operator(&cookie).status_for_test(), 401);
+        let cookie = operator_cookie(&router, "127.0.1.6:1090");
+        let (access, refresh) = sign_in_developer();
+        assert_members(&access);
+        role(DeveloperIdentityStatus::Disabled);
+        assert_expired(&access, &refresh);
+        assert_eq!(json_body(&operator(&cookie))["developerStatus"], "disabled");
+        for space in spaces {
+            let members = block_on(
+                graph
+                    .organization_store()
+                    .list_memberships(&space, std::num::NonZeroUsize::new(2).unwrap()),
+            )
+            .unwrap();
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].developer_identity_id(), &id);
+            assert_eq!(members[0].role(), OrganizationRole::Owner);
+        }
+
+        let revoke = request(
+            HttpMethod::Post,
+            &format!(
+                "/v1/operator/security/identities/{}/sessions/actions/revoke",
+                id.as_str()
+            ),
+            Some(ORIGIN),
+            Some(&cookie),
+            br#"{"reason":"operator security response"}"#,
+            REMOTE,
+        );
+        let revoked = json_body(&dispatch(&router, revoke).unwrap());
+        assert!(revoked["revokedSessions"].as_u64().unwrap() >= 1);
+        assert_eq!(operator(&cookie).status_for_test(), 401);
+        drop(router);
+        let graph = Arc::try_unwrap(graph).unwrap_or_else(|_| panic!("route owners dropped"));
+        block_on(graph.shutdown()).unwrap();
+    }
+
     fn seed_password_operator(graph: &ControlPlaneGraph) {
+        seed_operator_with(graph, [OperatorPermission::WaitlistReview]);
+    }
+
+    fn seed_operator_with(
+        graph: &ControlPlaneGraph,
+        permissions: impl IntoIterator<Item = OperatorPermission>,
+    ) {
         let now = now_unix_seconds_for_test();
         let passwords =
             PasswordService::new(PasswordPolicy::default(), Argon2idParameters::default());
@@ -3688,7 +4252,7 @@ mod tests {
             identity.clone(),
             store.authentication_key().stable_operator_id(&identity),
             1,
-            [OperatorPermission::WaitlistReview],
+            permissions,
             "protected HTTP integration entitlement",
             "request_http_seed",
             now - 7,

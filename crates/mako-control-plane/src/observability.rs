@@ -584,7 +584,7 @@ mod tests {
     #[derive(Default)]
     struct Audit(Mutex<Vec<ControlAuditEvent>>);
 
-    impl ControlAuditSink for Audit {
+    impl crate::audited::Observer<ControlAuditEvent> for Audit {
         fn record(&self, event: ControlAuditEvent) {
             self.0.lock().expect("audit").push(event);
         }

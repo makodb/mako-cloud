@@ -76,36 +76,56 @@ impl ExplorerAuthorizationStore {
         &self,
         record: &ExplorerGrantAuthorityRecord,
     ) -> Result<(), ExplorerAuthorizationError> {
+        self.record_issue_guarded(record, 0).await
+    }
+
+    /// The control copy may lag the authoritative data-plane epoch. Install
+    /// that epoch and the new grant together, retaining the original bound
+    /// and refusing to wind back a copy that has already moved ahead.
+    pub async fn record_issue_with_catch_up(
+        &self,
+        record: &ExplorerGrantAuthorityRecord,
+    ) -> Result<(), ExplorerAuthorizationError> {
+        self.record_issue_guarded(record, 4_096).await
+    }
+
+    async fn record_issue_guarded(
+        &self,
+        record: &ExplorerGrantAuthorityRecord,
+        maximum_advance: u64,
+    ) -> Result<(), ExplorerAuthorizationError> {
         if record.authorization_epoch == 0
             || record.expires_at_unix_seconds <= record.issued_at_unix_seconds
             || record.revoked_at_unix_seconds.is_some()
         {
             return Err(ExplorerAuthorizationError::InvalidRecord);
         }
-        let current = self.current_epoch(&record.developer_identity_id).await?;
-        if current != record.authorization_epoch {
-            return Err(ExplorerAuthorizationError::StaleEpoch);
-        }
         let grant_key = self.keyspace.explorer_grant_key(&record.nonce)?;
         let epoch_key = self
             .keyspace
             .explorer_developer_epoch_key(&record.developer_identity_id)?;
+        let previous = self.adapter.get(&epoch_key).await?;
+        let current = previous.as_deref().map_or(Ok(1), decode_epoch)?;
+        if current > record.authorization_epoch
+            || record.authorization_epoch - current > maximum_advance
+        {
+            return Err(ExplorerAuthorizationError::StaleEpoch);
+        }
         let mut batch = WriteBatch::with_capacity(2);
         batch.put(&grant_key, serde_json::to_vec(record)?);
-        let mut conditions = vec![KeyCondition::Missing {
-            key: grant_key.clone(),
-        }];
-        if self.adapter.get(&epoch_key).await?.is_none() {
-            conditions.push(KeyCondition::Missing {
-                key: epoch_key.clone(),
-            });
-            batch.put(&epoch_key, 1_u64.to_be_bytes());
-        } else {
-            conditions.push(KeyCondition::ValueEquals {
-                key: epoch_key,
-                value: current.to_be_bytes().to_vec(),
-            });
+        if previous.is_none() || current < record.authorization_epoch {
+            batch.put(&epoch_key, record.authorization_epoch.to_be_bytes());
         }
+        let conditions = vec![
+            KeyCondition::Missing { key: grant_key },
+            match previous {
+                None => KeyCondition::Missing { key: epoch_key },
+                Some(value) => KeyCondition::ValueEquals {
+                    key: epoch_key,
+                    value,
+                },
+            },
+        ];
         match self
             .adapter
             .compare_and_write(AtomicWrite {

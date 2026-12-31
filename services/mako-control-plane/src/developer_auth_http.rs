@@ -304,7 +304,7 @@ fn handle_recovery_completion(
     let body: RecoveryWire = parse_json(request)?;
     let outcome = block_on(
         graph
-            .developer_registration_service()
+            .operator_password_authentication()
             .complete_password_recovery(
                 &body.token,
                 &body.password,
@@ -314,21 +314,13 @@ fn handle_recovery_completion(
     )
     .map_err(|error| workflow_error(request, error))?;
     match outcome {
-        DeveloperRecoveryOutcome::Completed { identity_id } => {
-            block_on(
-                graph
-                    .operator_password_authentication()
-                    .revoke_identity_sessions(&identity_id, now(request)?),
-            )
-            .map_err(|_| unavailable(request, "operator session revocation is unavailable"))?;
-            public_json(
-                request,
-                200,
-                &StatusWire {
-                    status: "password_updated",
-                },
-            )
-        }
+        DeveloperRecoveryOutcome::Completed { .. } => public_json(
+            request,
+            200,
+            &StatusWire {
+                status: "password_updated",
+            },
+        ),
         DeveloperRecoveryOutcome::InvalidOrExpired => invalid_token(request),
     }
 }

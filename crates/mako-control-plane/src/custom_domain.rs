@@ -767,7 +767,18 @@ impl CustomDomainVerifier {
         now_unix_seconds: u64,
     ) -> Result<(CustomDomainRecord, CustomDomainCheckOutcome), CustomDomainError> {
         let (next, outcome) = self.check(record, now_unix_seconds);
-        let stored = if self.store.replace(record, &next).await? {
+        let (stored, _) = self.store_check(&self.store, record, next).await?;
+        Ok((stored, outcome))
+    }
+
+    async fn store_check(
+        &self,
+        store: &CustomDomainStore,
+        record: &CustomDomainRecord,
+        next: CustomDomainRecord,
+    ) -> Result<(CustomDomainRecord, bool), CustomDomainError> {
+        let applied = store.replace(record, &next).await?;
+        let stored = if applied {
             next
         } else {
             self.store
@@ -780,7 +791,7 @@ impl CustomDomainVerifier {
             // already what the developer sees.
             let _ = self.publish_tenant(&record.tenant()).await;
         }
-        Ok((stored, outcome))
+        Ok((stored, applied))
     }
 
     /// Publishes an environment's current verified list, remembering a
@@ -879,6 +890,13 @@ impl fmt::Debug for CustomDomainService {
 }
 
 impl CustomDomainService {
+    fn audited(&self, event: ControlAuditEvent) -> CustomDomainStore {
+        CustomDomainStore {
+            adapter: crate::audited::Audit::control(&self.audit, event).on(&self.store.adapter),
+            durability: self.store.durability,
+        }
+    }
+
     #[must_use]
     pub fn new(
         projects: ProjectStore,
@@ -973,12 +991,7 @@ impl CustomDomainService {
             hostname,
             now_unix_seconds,
         );
-        if !self.store.insert(&record).await? {
-            return Err(CustomDomainError::Conflict(
-                "hostname is already claimed by a project",
-            ));
-        }
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             project_id,
@@ -986,6 +999,11 @@ impl CustomDomainService {
             record.hostname(),
             now_unix_seconds,
         );
+        if !self.audited(event).insert(&record).await? {
+            return Err(CustomDomainError::Conflict(
+                "hostname is already claimed by a project",
+            ));
+        }
         Ok(record)
     }
 
@@ -1012,8 +1030,7 @@ impl CustomDomainService {
             .get(project_id, id)
             .await?
             .ok_or(CustomDomainError::DomainNotFound)?;
-        self.store.remove(&record).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization,
             project_id,
@@ -1021,6 +1038,7 @@ impl CustomDomainService {
             record.hostname(),
             now_unix_seconds,
         );
+        self.audited(event).remove(&record).await?;
         // Only a verified domain was being served; a failed publication is
         // retried by the worker.
         if record.state() == CustomDomainState::Verified {
@@ -1051,8 +1069,8 @@ impl CustomDomainService {
             .get(project_id, id)
             .await?
             .ok_or(CustomDomainError::DomainNotFound)?;
-        let (checked, outcome) = self.verifier.verify_now(&record, now_unix_seconds).await?;
-        self.audit(
+        let (next, outcome) = self.verifier.check(&record, now_unix_seconds);
+        let event = self.event(
             actor,
             &organization,
             project_id,
@@ -1060,6 +1078,14 @@ impl CustomDomainService {
             &format!("{}/{}", record.hostname(), outcome.as_str()),
             now_unix_seconds,
         );
+        let (checked, applied) = self
+            .verifier
+            .store_check(&self.audited(event.clone()), &record, next)
+            .await?;
+        if !applied {
+            // The verifier worker won the race. This request only observed it.
+            self.audit.record(event);
+        }
         Ok(checked)
     }
 
@@ -1121,7 +1147,7 @@ impl CustomDomainService {
         Ok(project.organization_id().clone())
     }
 
-    fn audit(
+    fn event(
         &self,
         actor: &DeveloperPrincipal,
         organization: &OrganizationId,
@@ -1129,15 +1155,15 @@ impl CustomDomainService {
         action: ControlAuditAction,
         target: &str,
         at_unix_seconds: u64,
-    ) {
-        self.audit.record(ControlAuditEvent {
+    ) -> ControlAuditEvent {
+        ControlAuditEvent {
             organization_id: organization.clone(),
             actor_id: actor.identity_id().clone(),
             action,
             target: audit_target(project_id, target),
             outcome: ControlAuditOutcome::Allowed,
             at_unix_seconds,
-        });
+        }
     }
 }
 

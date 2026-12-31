@@ -196,7 +196,7 @@ fn handle_create_collection(
 
         let activated = graph
             .collection_service()
-            .activate_collection(&tenant, record.collection_id(), now)
+            .activate_collection(&actor, &tenant, record.collection_id(), now)
             .await
             .map_err(|error| collection_error(request, error))?;
         json(request, 201, &collection_wire(&activated))

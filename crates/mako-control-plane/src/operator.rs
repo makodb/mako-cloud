@@ -620,8 +620,17 @@ pub struct OperatorAuditEvent {
     pub at_unix_seconds: u64,
 }
 
+#[async_trait::async_trait]
 pub trait OperatorAuditSink: Send + Sync {
     fn record(&self, event: OperatorAuditEvent);
+
+    /// Persistent sinks must commit all events in the mutation's atomic batch.
+    async fn commit(
+        &self,
+        adapter: &dyn KvAdapter,
+        write: AtomicWrite,
+        events: &[OperatorAuditEvent],
+    ) -> mako_storage::StorageResult<CompareAndWriteResult>;
 }
 
 #[derive(Clone)]
@@ -682,14 +691,14 @@ impl OperatorService {
             .projects
             .list_environments(project_id, environment_limit)
             .await?;
-        self.allowed(
+        self.audit.record(self.event(
             actor,
             OperatorAuditAction::TenantRead,
             project_id,
             project_id.as_str(),
             "operator tenant lookup",
             now_unix_seconds,
-        );
+        ));
         Ok(OperatorProjectView {
             project,
             environments,
@@ -765,18 +774,7 @@ impl OperatorService {
             );
             return Err(OperatorError::Conflict);
         }
-        let repaired = self
-            .provisioning
-            .operator_repair_guarded(
-                workflow_id,
-                actor.id().as_str(),
-                reason,
-                action,
-                operation_key,
-                now_unix_seconds,
-            )
-            .await?;
-        self.allowed(
+        let event = self.event(
             actor,
             OperatorAuditAction::ProvisioningRepair,
             project_id,
@@ -784,6 +782,25 @@ impl OperatorService {
             reason,
             now_unix_seconds,
         );
+        let adapter =
+            crate::audited::Audit::Operator(self.audit.clone(), event.clone()).on(&self.adapter);
+        let repaired = Provisioner::new(mako_provisioning::ProvisioningStore::new(
+            adapter,
+            self.durability,
+        )?)
+        .operator_repair_guarded(
+            workflow_id,
+            actor.id().as_str(),
+            reason,
+            action,
+            operation_key,
+            now_unix_seconds,
+        )
+        .await?;
+        if repaired == workflow {
+            // An operation-key replay has no new workflow write.
+            self.audit.record(event);
+        }
         Ok(repaired)
     }
 
@@ -831,8 +848,7 @@ impl OperatorService {
         };
         let key =
             ControlKeyspace::operator_quota_override_key(&record.project_id, record.id.as_str())?;
-        self.create(key, serde_json::to_vec(&record)?).await?;
-        self.allowed(
+        let event = self.event(
             actor,
             OperatorAuditAction::QuotaOverride,
             &record.project_id,
@@ -840,6 +856,8 @@ impl OperatorService {
             &record.reason,
             input.now_unix_seconds,
         );
+        self.create(event, key, serde_json::to_vec(&record)?)
+            .await?;
         Ok(record)
     }
 
@@ -889,8 +907,7 @@ impl OperatorService {
         record.change_plan(plan_id, now_unix_seconds)?;
         let mut batch = WriteBatch::new();
         batch.put(key, serde_json::to_vec(&record)?);
-        self.adapter.write(batch, self.durability).await?;
-        self.allowed(
+        let event = self.event(
             actor,
             OperatorAuditAction::PlanChange,
             &audit_scope,
@@ -898,6 +915,8 @@ impl OperatorService {
             reason,
             now_unix_seconds,
         );
+        self.apply(event, AtomicWrite::unconditional(batch, self.durability))
+            .await?;
         Ok(record)
     }
 
@@ -946,8 +965,7 @@ impl OperatorService {
         let key = ControlKeyspace::organization_plan_exceptions_key(organization_id)?;
         let mut batch = WriteBatch::new();
         batch.put(key, serde_json::to_vec(&exceptions)?);
-        self.adapter.write(batch, self.durability).await?;
-        self.allowed(
+        let event = self.event(
             actor,
             OperatorAuditAction::PlanException,
             &audit_scope,
@@ -955,6 +973,8 @@ impl OperatorService {
             reason,
             now_unix_seconds,
         );
+        self.apply(event, AtomicWrite::unconditional(batch, self.durability))
+            .await?;
         Ok(exceptions)
     }
 
@@ -1023,8 +1043,7 @@ impl OperatorService {
         let key = ControlKeyspace::organization_credit_key(organization_id, record.id.as_str())?;
         // Conditional create is the exactly-once: replaying the same credit id
         // conflicts instead of granting twice.
-        self.create(key, serde_json::to_vec(&record)?).await?;
-        self.allowed(
+        let event = self.event(
             actor,
             OperatorAuditAction::CreditGrant,
             &audit_scope,
@@ -1032,6 +1051,8 @@ impl OperatorService {
             reason,
             now_unix_seconds,
         );
+        self.create(event, key, serde_json::to_vec(&record)?)
+            .await?;
         Ok(record)
     }
 
@@ -1123,19 +1144,7 @@ impl OperatorService {
         let mut batch = WriteBatch::new();
         batch.put(&resource_key, next);
         batch.put(&key, serde_json::to_vec(&record)?);
-        self.apply(AtomicWrite {
-            conditions: vec![
-                KeyCondition::Missing { key },
-                KeyCondition::ValueEquals {
-                    key: resource_key,
-                    value: previous,
-                },
-            ],
-            batch,
-            durability: self.durability,
-        })
-        .await?;
-        self.allowed(
+        let event = self.event(
             actor,
             OperatorAuditAction::AbuseResponse,
             &record.project_id,
@@ -1143,6 +1152,21 @@ impl OperatorService {
             &record.reason,
             input.now_unix_seconds,
         );
+        self.apply(
+            event,
+            AtomicWrite {
+                conditions: vec![
+                    KeyCondition::Missing { key },
+                    KeyCondition::ValueEquals {
+                        key: resource_key,
+                        value: previous,
+                    },
+                ],
+                batch,
+                durability: self.durability,
+            },
+        )
+        .await?;
         Ok(record)
     }
 
@@ -1194,8 +1218,7 @@ impl OperatorService {
             }],
         };
         let key = support_key(&record)?;
-        self.create(key, serde_json::to_vec(&record)?).await?;
-        self.allowed(
+        let event = self.event(
             actor,
             OperatorAuditAction::SupportSessionCreate,
             &record.project_id,
@@ -1203,6 +1226,8 @@ impl OperatorService {
             &record.reason,
             input.now_unix_seconds,
         );
+        self.create(event, key, serde_json::to_vec(&record)?)
+            .await?;
         Ok(record)
     }
 
@@ -1284,13 +1309,7 @@ impl OperatorService {
             reason: reason.to_owned(),
             at_unix_seconds: now_unix_seconds,
         });
-        self.replace(
-            support_key(&previous)?,
-            serde_json::to_vec(&previous)?,
-            serde_json::to_vec(&next)?,
-        )
-        .await?;
-        self.allowed(
+        let event = self.event(
             actor,
             OperatorAuditAction::SupportSessionRevoke,
             project_id,
@@ -1298,6 +1317,13 @@ impl OperatorService {
             reason,
             now_unix_seconds,
         );
+        self.replace(
+            event,
+            support_key(&previous)?,
+            serde_json::to_vec(&previous)?,
+            serde_json::to_vec(&next)?,
+        )
+        .await?;
         Ok(next)
     }
 
@@ -1407,13 +1433,7 @@ impl OperatorService {
             reason: reason.to_owned(),
             at_unix_seconds: now_unix_seconds,
         });
-        self.replace(
-            key,
-            serde_json::to_vec(&previous)?,
-            serde_json::to_vec(&next)?,
-        )
-        .await?;
-        self.allowed(
+        let event = self.event(
             actor,
             OperatorAuditAction::QuotaOverride,
             project_id,
@@ -1421,6 +1441,13 @@ impl OperatorService {
             reason,
             now_unix_seconds,
         );
+        self.replace(
+            event,
+            key,
+            serde_json::to_vec(&previous)?,
+            serde_json::to_vec(&next)?,
+        )
+        .await?;
         Ok(next)
     }
 
@@ -1462,13 +1489,7 @@ impl OperatorService {
             reason: reason.to_owned(),
             at_unix_seconds: now_unix_seconds,
         });
-        self.replace(
-            key,
-            serde_json::to_vec(&previous)?,
-            serde_json::to_vec(&next)?,
-        )
-        .await?;
-        self.allowed(
+        let event = self.event(
             actor,
             OperatorAuditAction::QuotaOverride,
             project_id,
@@ -1476,6 +1497,13 @@ impl OperatorService {
             reason,
             now_unix_seconds,
         );
+        self.replace(
+            event,
+            key,
+            serde_json::to_vec(&previous)?,
+            serde_json::to_vec(&next)?,
+        )
+        .await?;
         Ok(next)
     }
 
@@ -1569,22 +1597,7 @@ impl OperatorService {
         let mut batch = WriteBatch::with_capacity(2);
         batch.put(&resource_key, resource_next);
         batch.put(&record_key, serde_json::to_vec(&next)?);
-        self.apply(AtomicWrite {
-            conditions: vec![
-                KeyCondition::ValueEquals {
-                    key: resource_key,
-                    value: resource_previous,
-                },
-                KeyCondition::ValueEquals {
-                    key: record_key,
-                    value: serde_json::to_vec(&previous)?,
-                },
-            ],
-            batch,
-            durability: self.durability,
-        })
-        .await?;
-        self.allowed(
+        let event = self.event(
             actor,
             OperatorAuditAction::AbuseResponse,
             project_id,
@@ -1592,6 +1605,24 @@ impl OperatorService {
             reason,
             now_unix_seconds,
         );
+        self.apply(
+            event,
+            AtomicWrite {
+                conditions: vec![
+                    KeyCondition::ValueEquals {
+                        key: resource_key,
+                        value: resource_previous,
+                    },
+                    KeyCondition::ValueEquals {
+                        key: record_key,
+                        value: serde_json::to_vec(&previous)?,
+                    },
+                ],
+                batch,
+                durability: self.durability,
+            },
+        )
+        .await?;
         Ok(next)
     }
 
@@ -1639,14 +1670,14 @@ impl OperatorService {
             )
             .await?;
         for record in &records {
-            self.allowed(
+            self.audit.record(self.event(
                 actor,
                 OperatorAuditAction::SupportSessionUse,
                 &record.project_id,
                 record.id.as_str(),
                 "active support-mode status",
                 now_unix_seconds,
-            );
+            ));
         }
         Ok(records)
     }
@@ -1758,7 +1789,7 @@ impl OperatorService {
         Ok(())
     }
 
-    fn allowed(
+    fn event(
         &self,
         actor: &OperatorPrincipal,
         action: OperatorAuditAction,
@@ -1766,8 +1797,8 @@ impl OperatorService {
         target: &str,
         reason: &str,
         now_unix_seconds: u64,
-    ) {
-        self.audit.record(OperatorAuditEvent {
+    ) -> OperatorAuditEvent {
+        OperatorAuditEvent {
             operator_id: actor.id().clone(),
             action,
             project_id: project_id.clone(),
@@ -1775,7 +1806,7 @@ impl OperatorService {
             reason: reason.to_owned(),
             outcome: OperatorAuditOutcome::Allowed,
             at_unix_seconds: now_unix_seconds,
-        });
+        }
     }
 
     fn denied(
@@ -1798,38 +1829,57 @@ impl OperatorService {
         });
     }
 
-    async fn create(&self, key: Vec<u8>, value: Vec<u8>) -> Result<(), OperatorError> {
+    async fn create(
+        &self,
+        event: OperatorAuditEvent,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(), OperatorError> {
         let mut batch = WriteBatch::new();
         batch.put(&key, value);
-        self.apply(AtomicWrite {
-            conditions: vec![KeyCondition::Missing { key }],
-            batch,
-            durability: self.durability,
-        })
+        self.apply(
+            event,
+            AtomicWrite {
+                conditions: vec![KeyCondition::Missing { key }],
+                batch,
+                durability: self.durability,
+            },
+        )
         .await
     }
 
     async fn replace(
         &self,
+        event: OperatorAuditEvent,
         key: Vec<u8>,
         previous: Vec<u8>,
         next: Vec<u8>,
     ) -> Result<(), OperatorError> {
         let mut batch = WriteBatch::new();
         batch.put(&key, next);
-        self.apply(AtomicWrite {
-            conditions: vec![KeyCondition::ValueEquals {
-                key,
-                value: previous,
-            }],
-            batch,
-            durability: self.durability,
-        })
+        self.apply(
+            event,
+            AtomicWrite {
+                conditions: vec![KeyCondition::ValueEquals {
+                    key,
+                    value: previous,
+                }],
+                batch,
+                durability: self.durability,
+            },
+        )
         .await
     }
 
-    async fn apply(&self, write: AtomicWrite) -> Result<(), OperatorError> {
-        match self.adapter.compare_and_write(write).await? {
+    async fn apply(
+        &self,
+        event: OperatorAuditEvent,
+        write: AtomicWrite,
+    ) -> Result<(), OperatorError> {
+        match crate::audited::Audit::Operator(self.audit.clone(), event)
+            .commit(self.adapter.as_ref(), write)
+            .await?
+        {
             CompareAndWriteResult::Applied => Ok(()),
             CompareAndWriteResult::Conflict { .. } => Err(OperatorError::Conflict),
         }
@@ -1990,7 +2040,7 @@ mod tests {
     #[derive(Default)]
     struct Audit(Mutex<Vec<OperatorAuditEvent>>);
 
-    impl OperatorAuditSink for Audit {
+    impl crate::audited::Observer<OperatorAuditEvent> for Audit {
         fn record(&self, event: OperatorAuditEvent) {
             self.0.lock().expect("audit").push(event);
         }

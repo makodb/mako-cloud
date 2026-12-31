@@ -294,6 +294,13 @@ impl fmt::Debug for CollectionAdminService {
 }
 
 impl CollectionAdminService {
+    fn audited(&self, event: ControlAuditEvent) -> Self {
+        Self {
+            adapter: crate::audited::Audit::control(&self.audit, event).on(&self.adapter),
+            ..self.clone()
+        }
+    }
+
     pub fn new(
         adapter: Arc<dyn KvAdapter>,
         durability: Durability,
@@ -347,8 +354,7 @@ impl CollectionAdminService {
         let key = scoped.collection_metadata_key()?;
         let mut batch = WriteBatch::new();
         batch.put(&key, metadata.encode()?);
-        self.create_record(key, batch).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization_id,
             ControlAuditAction::CollectionCreate,
@@ -356,6 +362,7 @@ impl CollectionAdminService {
             metadata.collection_id().as_str(),
             input.now_unix_seconds,
         );
+        self.audited(event).create_record(key, batch).await?;
         Ok(metadata)
     }
 
@@ -366,10 +373,20 @@ impl CollectionAdminService {
     /// record, so a retried creation converges instead of conflicting.
     pub async fn activate_collection(
         &self,
+        actor: &DeveloperPrincipal,
         tenant: &TenantScope,
         collection_id: &CollectionId,
         now_unix_seconds: u64,
     ) -> Result<CollectionMetadata, CollectionAdminError> {
+        let organization = self
+            .authorize(
+                actor,
+                tenant,
+                true,
+                ControlAuditAction::CollectionCreate,
+                now_unix_seconds,
+            )
+            .await?;
         let current = self.collection(tenant, collection_id).await?;
         match current.lifecycle() {
             CollectionLifecycle::Active => return Ok(current),
@@ -378,7 +395,6 @@ impl CollectionAdminService {
                 return Err(CollectionAdminError::Conflict);
             }
         }
-        let _ = now_unix_seconds;
         let active = CollectionMetadata::new(
             current.collection_id().clone(),
             current.metadata_version(),
@@ -388,7 +404,19 @@ impl CollectionAdminService {
             current.compatibility(),
             CollectionLifecycle::Active,
         )?;
-        self.replace_collection(tenant, &current, &active).await?;
+        // Reuse the creation event when finalizing after the install RPC.
+        // A retry can also finish a legacy Creating row without a guard.
+        let event = self.event(
+            actor,
+            &organization,
+            ControlAuditAction::CollectionCreate,
+            tenant,
+            collection_id.as_str(),
+            now_unix_seconds,
+        );
+        self.audited(event)
+            .replace_collection(tenant, &current, &active)
+            .await?;
         Ok(active)
     }
 
@@ -430,14 +458,14 @@ impl CollectionAdminService {
             )
             .await?;
         let metadata = self.collection(tenant, collection_id).await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization_id,
             ControlAuditAction::CollectionRead,
             tenant,
             collection_id.as_str(),
             now_unix_seconds,
-        );
+        ));
         Ok(metadata)
     }
 
@@ -473,14 +501,14 @@ impl CollectionAdminService {
             .into_iter()
             .map(|entry| CollectionMetadata::decode(&entry.value))
             .collect::<Result<Vec<_>, _>>()?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization_id,
             ControlAuditAction::CollectionRead,
             tenant,
             "collections",
             now_unix_seconds,
-        );
+        ));
         Ok(collections)
     }
 
@@ -531,9 +559,7 @@ impl CollectionAdminService {
             SchemaCompatibility::Compatible,
             CollectionLifecycle::Active,
         )?;
-        self.replace_collection(&input.tenant, &current, &published)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization_id,
             ControlAuditAction::CollectionSchemaPublish,
@@ -541,6 +567,9 @@ impl CollectionAdminService {
             published.collection_id().as_str(),
             input.now_unix_seconds,
         );
+        self.audited(event)
+            .replace_collection(&input.tenant, &current, &published)
+            .await?;
         Ok(SchemaPublicationOutcome::Published(published))
     }
 
@@ -616,8 +645,7 @@ impl CollectionAdminService {
         let key = migration_key(&record)?;
         let mut batch = WriteBatch::new();
         batch.put(&key, serde_json::to_vec(&record)?);
-        self.create_record(key, batch).await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization_id,
             ControlAuditAction::CollectionMigrationCreate,
@@ -625,6 +653,7 @@ impl CollectionAdminService {
             record.id().as_str(),
             input.now_unix_seconds,
         );
+        self.audited(event).create_record(key, batch).await?;
         Ok(record)
     }
 
@@ -665,14 +694,14 @@ impl CollectionAdminService {
         {
             return Err(CollectionAdminError::CorruptRecord);
         }
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization_id,
             ControlAuditAction::CollectionMigrationRead,
             tenant,
             migration_id.as_str(),
             now_unix_seconds,
-        );
+        ));
         Ok(record)
     }
 
@@ -700,13 +729,7 @@ impl CollectionAdminService {
         let mut updated = previous.clone();
         updated.transition(next, now_unix_seconds)?;
         let key = migration_key(&previous)?;
-        self.replace_record(
-            key,
-            serde_json::to_vec(&previous)?,
-            serde_json::to_vec(&updated)?,
-        )
-        .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization_id,
             ControlAuditAction::CollectionMigrationCreate,
@@ -714,6 +737,13 @@ impl CollectionAdminService {
             migration_id.as_str(),
             now_unix_seconds,
         );
+        self.audited(event)
+            .replace_record(
+                key,
+                serde_json::to_vec(&previous)?,
+                serde_json::to_vec(&updated)?,
+            )
+            .await?;
         Ok(updated)
     }
 
@@ -774,22 +804,7 @@ impl CollectionAdminService {
         completed.transition(SchemaMigrationState::Completed, now_unix_seconds)?;
         let current = self.collection(tenant, collection_id).await?;
         let (already_active, target) = migration_target_metadata(&previous, &current)?;
-        if !already_active {
-            if !check.passes() {
-                return Err(CollectionAdminError::MigrationDocumentsInvalid {
-                    documents_checked: check.documents_checked,
-                    failing: check.failing.clone(),
-                });
-            }
-            self.replace_collection(tenant, &current, &target).await?;
-        }
-        self.replace_record(
-            migration_key(&previous)?,
-            serde_json::to_vec(&previous)?,
-            serde_json::to_vec(&completed)?,
-        )
-        .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization_id,
             ControlAuditAction::CollectionSchemaPublish,
@@ -797,6 +812,38 @@ impl CollectionAdminService {
             collection_id.as_str(),
             now_unix_seconds,
         );
+        if !already_active && !check.passes() {
+            return Err(CollectionAdminError::MigrationDocumentsInvalid {
+                documents_checked: check.documents_checked,
+                failing: check.failing.clone(),
+            });
+        }
+        // A legacy completion may already have activated the target schema.
+        // Guard the current schema in either case and finish in one batch.
+        let scoped = self.scoped(tenant, collection_id.clone())?;
+        let schema_key = scoped.collection_metadata_key()?;
+        let key = migration_key(&previous)?;
+        let mut batch = WriteBatch::new();
+        if !already_active {
+            batch.put(&schema_key, target.encode()?);
+        }
+        batch.put(&key, serde_json::to_vec(&completed)?);
+        self.audited(event)
+            .apply(AtomicWrite {
+                conditions: vec![
+                    KeyCondition::ValueEquals {
+                        key: schema_key,
+                        value: current.encode()?,
+                    },
+                    KeyCondition::ValueEquals {
+                        key,
+                        value: serde_json::to_vec(&previous)?,
+                    },
+                ],
+                batch,
+                durability: self.durability,
+            })
+            .await?;
         let active = if already_active { current } else { target };
         Ok((completed, active))
     }
@@ -816,7 +863,17 @@ impl CollectionAdminService {
             )
             .await?;
         self.collection(&input.tenant, &input.collection_id).await?;
-        let scoped = self.scoped(&input.tenant, input.collection_id.clone())?;
+        let event = self.event(
+            actor,
+            &organization_id,
+            ControlAuditAction::CollectionIndexCreate,
+            &input.tenant,
+            input.name.as_str(),
+            input.now_unix_seconds,
+        );
+        let scoped = self
+            .audited(event)
+            .scoped(&input.tenant, input.collection_id.clone())?;
         let definition = IndexDefinition::new_building(
             input.collection_id,
             input.name.clone(),
@@ -830,14 +887,6 @@ impl CollectionAdminService {
         let progress = scoped
             .index_build_progress(&input.name, definition.version())
             .await?;
-        self.audit(
-            actor,
-            &organization_id,
-            ControlAuditAction::CollectionIndexCreate,
-            &input.tenant,
-            input.name.as_str(),
-            input.now_unix_seconds,
-        );
         Ok(IndexBuildStatus {
             definition,
             progress,
@@ -872,14 +921,14 @@ impl CollectionAdminService {
                 progress,
             });
         }
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization_id,
             ControlAuditAction::CollectionIndexRead,
             tenant,
             collection_id.as_str(),
             now_unix_seconds,
-        );
+        ));
         Ok(statuses)
     }
 
@@ -908,14 +957,14 @@ impl CollectionAdminService {
             .await?
             .ok_or(CollectionAdminError::NotFound)?;
         let progress = scoped.index_build_progress(name, version).await?;
-        self.audit(
+        self.audit.record(self.event(
             actor,
             &organization_id,
             ControlAuditAction::CollectionIndexRead,
             tenant,
             name.as_str(),
             now_unix_seconds,
-        );
+        ));
         Ok(IndexBuildStatus {
             definition,
             progress,
@@ -940,11 +989,7 @@ impl CollectionAdminService {
                 now_unix_seconds,
             )
             .await?;
-        let scoped = self.scoped(tenant, collection_id.clone())?;
-        scoped
-            .mark_index_deleting(name, version, self.durability)
-            .await?;
-        self.audit(
+        let event = self.event(
             actor,
             &organization_id,
             ControlAuditAction::CollectionIndexDelete,
@@ -952,6 +997,10 @@ impl CollectionAdminService {
             name.as_str(),
             now_unix_seconds,
         );
+        let scoped = self.audited(event).scoped(tenant, collection_id.clone())?;
+        scoped
+            .mark_index_deleting(name, version, self.durability)
+            .await?;
         Ok(())
     }
 
@@ -967,15 +1016,24 @@ impl CollectionAdminService {
         version: IndexVersion,
         now_unix_seconds: u64,
     ) -> Result<(), CollectionAdminError> {
-        self.authorize(
+        let organization = self
+            .authorize(
+                actor,
+                tenant,
+                true,
+                ControlAuditAction::CollectionIndexDelete,
+                now_unix_seconds,
+            )
+            .await?;
+        let event = self.event(
             actor,
-            tenant,
-            true,
+            &organization,
             ControlAuditAction::CollectionIndexDelete,
+            tenant,
+            name.as_str(),
             now_unix_seconds,
-        )
-        .await?;
-        let scoped = self.scoped(tenant, collection_id.clone())?;
+        );
+        let scoped = self.audited(event).scoped(tenant, collection_id.clone())?;
         scoped.forget_index(name, version, self.durability).await?;
         Ok(())
     }
@@ -1117,25 +1175,25 @@ impl CollectionAdminService {
             .get_membership(project.organization_id(), actor.identity_id())
             .await?;
         let Some(membership) = membership else {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 project.organization_id(),
                 action,
                 tenant,
                 "authorization",
                 now_unix_seconds,
-            );
+            ));
             return Err(CollectionAdminError::Forbidden);
         };
         if mutation && !membership.role().can_mutate_projects() {
-            self.audit(
+            self.audit.record(self.event(
                 actor,
                 project.organization_id(),
                 action,
                 tenant,
                 "authorization",
                 now_unix_seconds,
-            );
+            ));
             return Err(CollectionAdminError::Forbidden);
         }
         Ok(project.organization_id().clone())
@@ -1146,18 +1204,12 @@ impl CollectionAdminService {
         key: Vec<u8>,
         batch: WriteBatch,
     ) -> Result<(), CollectionAdminError> {
-        match self
-            .adapter
-            .compare_and_write(AtomicWrite {
-                conditions: vec![KeyCondition::Missing { key }],
-                batch,
-                durability: self.durability,
-            })
-            .await?
-        {
-            CompareAndWriteResult::Applied => Ok(()),
-            CompareAndWriteResult::Conflict { .. } => Err(CollectionAdminError::Conflict),
-        }
+        self.apply(AtomicWrite {
+            conditions: vec![KeyCondition::Missing { key }],
+            batch,
+            durability: self.durability,
+        })
+        .await
     }
 
     async fn replace_record(
@@ -1168,24 +1220,25 @@ impl CollectionAdminService {
     ) -> Result<(), CollectionAdminError> {
         let mut batch = WriteBatch::new();
         batch.put(&key, next);
-        match self
-            .adapter
-            .compare_and_write(AtomicWrite {
-                conditions: vec![KeyCondition::ValueEquals {
-                    key,
-                    value: previous,
-                }],
-                batch,
-                durability: self.durability,
-            })
-            .await?
-        {
+        self.apply(AtomicWrite {
+            conditions: vec![KeyCondition::ValueEquals {
+                key,
+                value: previous,
+            }],
+            batch,
+            durability: self.durability,
+        })
+        .await
+    }
+
+    async fn apply(&self, write: AtomicWrite) -> Result<(), CollectionAdminError> {
+        match self.adapter.compare_and_write(write).await? {
             CompareAndWriteResult::Applied => Ok(()),
             CompareAndWriteResult::Conflict { .. } => Err(CollectionAdminError::Conflict),
         }
     }
 
-    fn audit(
+    fn event(
         &self,
         actor: &DeveloperPrincipal,
         organization_id: &OrganizationId,
@@ -1193,8 +1246,8 @@ impl CollectionAdminService {
         tenant: &TenantScope,
         target: &str,
         outcome_at: u64,
-    ) {
-        self.audit.record(ControlAuditEvent {
+    ) -> ControlAuditEvent {
+        ControlAuditEvent {
             organization_id: organization_id.clone(),
             actor_id: actor.identity_id().clone(),
             action,
@@ -1210,7 +1263,7 @@ impl CollectionAdminService {
                 ControlAuditOutcome::Allowed
             },
             at_unix_seconds: outcome_at,
-        });
+        }
     }
 }
 
@@ -1698,7 +1751,7 @@ mod tests {
     #[derive(Default)]
     struct AuditLog(Mutex<Vec<ControlAuditEvent>>);
 
-    impl ControlAuditSink for AuditLog {
+    impl crate::audited::Observer<ControlAuditEvent> for AuditLog {
         fn record(&self, event: ControlAuditEvent) {
             self.0.lock().expect("audit lock").push(event);
         }
@@ -2165,14 +2218,14 @@ mod tests {
             assert_eq!(servable.schema_version(), created.schema_version());
 
             let activated = service
-                .activate_collection(&tenant, &collection_id, 4)
+                .activate_collection(&actor, &tenant, &collection_id, 4)
                 .await
                 .expect("activate");
             assert_eq!(activated.lifecycle(), CollectionLifecycle::Active);
 
             // A retried creation converges rather than conflicting.
             let replayed = service
-                .activate_collection(&tenant, &collection_id, 5)
+                .activate_collection(&actor, &tenant, &collection_id, 5)
                 .await
                 .expect("activate again");
             assert_eq!(replayed.lifecycle(), CollectionLifecycle::Active);
@@ -2183,9 +2236,11 @@ mod tests {
     #[test]
     fn activating_an_unknown_collection_reports_not_found() {
         futures::executor::block_on(async {
-            let (service, _actor, tenant) = fixture().await;
+            let (service, actor, tenant) = fixture().await;
             let missing = CollectionId::parse("absent").expect("collection");
-            let result = service.activate_collection(&tenant, &missing, 2).await;
+            let result = service
+                .activate_collection(&actor, &tenant, &missing, 2)
+                .await;
             assert!(matches!(result, Err(CollectionAdminError::NotFound)));
         });
     }
