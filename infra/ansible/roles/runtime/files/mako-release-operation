@@ -3,6 +3,7 @@ set -euo pipefail
 umask 027
 
 services=(mako-data-plane mako-control-plane mako-edge-gateway mako-telemetry-query)
+declare -A storage_nofile=()
 configured_services=(mako-data-plane mako-control-plane mako-edge-gateway)
 timers=(mako-checkpoint-backup@data-plane.timer mako-checkpoint-backup@control-plane.timer)
 rocks_components=(data-plane edge-gateway telemetry-query)
@@ -51,8 +52,40 @@ database_id() {
   printf 'mako-%s-%s' "$1" "$region"
 }
 
+# Cache each unit's setting and check it as the owner before any stop.
+require_storage_limits() {
+  local service limit actual
+  for service in "${services[@]}"; do
+    if ! limit=$(/usr/bin/systemctl show --property=LimitNOFILESoft --value "$service.service") ||
+      [[ ! $limit =~ ^[1-9][0-9]*$ ]]; then
+      echo "cannot determine the open-file limit (LimitNOFILESoft) for $service.service" >&2
+      return 1
+    fi
+    storage_nofile[$service]=$limit
+    actual=$(run_storage "$service" /usr/bin/bash -c 'ulimit -Sn') || return 1
+    if [[ $actual != "$limit" ]]; then
+      echo "open-file limit for $service is $actual after switching user, expected $limit" >&2
+      return 1
+    fi
+  done
+}
+
+# runuser resets RLIMIT_NOFILE. setpriv keeps the checked limit while
+# switching to the unit's user, primary group and supplementary groups.
+run_storage() (
+  local service=$1 limit=${storage_nofile[$1]}
+  shift
+  umask 0077
+  ulimit -Sn "$limit" || {
+    echo "cannot set open-file limit to $limit for $service.service (hard limit $(ulimit -Hn))" >&2
+    exit 1
+  }
+  exec /usr/bin/setpriv --reuid "$service" --regid "$service" --init-groups --reset-env -- "$@"
+)
+
 inspect() {
   local release_json caddy_active caddy_enabled service_json storage_json control_state control_nonempty
+  require_storage_limits
   release_json=$(release_state)
   caddy_active=$(/usr/bin/systemctl is-active caddy.service 2>/dev/null || true)
   caddy_enabled=$(/usr/bin/systemctl is-enabled caddy.service 2>/dev/null || true)
@@ -77,7 +110,7 @@ inspect() {
     control_nonempty=false
     if [[ -f "$control_database" && ! -L "$control_database" ]]; then
       control_nonempty=true
-      if /opt/mako/current/bin/mako-control-storage-ops inspect-sqlite \
+      if run_storage mako-control-plane "$release_root/current/bin/mako-control-storage-ops" inspect-sqlite \
         "--database=$control_database" \
         "--identity=$control_identity" >/dev/null 2>&1; then
         control_state=active
@@ -116,7 +149,7 @@ require_safe_storage() {
       echo "refusing release operation with an empty or incomplete storage path: $path" >&2
       exit 1
     }
-    /usr/sbin/runuser --user "mako-$component" -- "$target_binary" provision \
+    run_storage "mako-$component" "$target_binary" provision \
       "--database-path=$path" \
       "--service=mako-$component" \
       "--database-id=$(database_id "$component")" \
@@ -127,7 +160,7 @@ require_safe_storage() {
     echo "refusing release operation with an empty or incomplete control SQLite path" >&2
     exit 1
   }
-  /usr/sbin/runuser --user mako-control-plane -- "$target_control_binary" inspect-sqlite \
+  run_storage mako-control-plane "$target_control_binary" inspect-sqlite \
     "--database=$control_database" \
     "--identity=$control_identity" >/dev/null
 }
@@ -139,7 +172,7 @@ transition_storage() {
     if [[ "$operation" == fence && $(/usr/bin/jq -r .state "$path/mako-volume.json") == fenced ]]; then
       continue
     fi
-    /usr/sbin/runuser --user "mako-$component" -- "$binary" "$operation" \
+    run_storage "mako-$component" "$binary" "$operation" \
       "--database-path=$path" \
       "--service=mako-$component" \
       "--database-id=$(database_id "$component")" \
@@ -379,6 +412,7 @@ switch_release() {
     echo "operation requires --confirm=$expected" >&2
     exit 2
   }
+  require_storage_limits
   current=$(selected_release)
   [[ -n "$current" && "$current" != "$target" ]] || {
     echo "target release must differ from the selected release" >&2
@@ -439,12 +473,15 @@ switch_release() {
 
   require_backups_disabled
   /usr/bin/systemctl stop "${services[@]/%/.service}"
+  # SQLite reopens the lock for writing. A missing lock created by the
+  # root shell's redirection would prevent the service from starting.
+  [[ -e "$control_lock" ]] || run_storage mako-control-plane /usr/bin/touch -- "$control_lock"
   exec 8>>"$control_lock"
   /usr/bin/flock --exclusive --wait 10 8 || {
     echo "control SQLite authority could not be fenced after service stop" >&2
     exit 1
   }
-  /usr/sbin/runuser --user mako-control-plane -- "$current_control_binary" inspect-sqlite \
+  run_storage mako-control-plane "$current_control_binary" inspect-sqlite \
     "--database=$control_database" \
     "--identity=$control_identity" >/dev/null
   transition_storage "$current_binary" fence FENCE

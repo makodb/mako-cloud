@@ -68,8 +68,8 @@ root=$1
 rocks_components=(data-plane)
 storage_path() { printf %s "$root"; }
 database_id() { printf %s fixture; }
-would_run() { exit 99; }
-${preflight.replaceAll("/usr/sbin/runuser", "would_run")}
+run_storage() { exit 99; }
+${preflight}
 require_safe_storage unused unused`,
       "test",
       root,

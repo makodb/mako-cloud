@@ -275,6 +275,8 @@ function validateUnits({ serviceUnit, healthUnit }) {
   for (const required of [
     "User={{ item.name }}",
     "Group={{ item.name }}",
+    "UMask=0077",
+    "LimitNOFILE=1048576",
     "NoNewPrivileges=yes",
     "CapabilityBoundingSet=",
     "AmbientCapabilities=",
@@ -305,12 +307,22 @@ function validateUnits({ serviceUnit, healthUnit }) {
 function validateMixedStorageReleaseOperation(source, runtimeTasks) {
   for (const required of [
     "rocks_components=(data-plane edge-gateway telemetry-query)",
+    'systemctl show --property=LimitNOFILESoft --value "$service.service"',
+    'ulimit -Sn "$limit"',
     "control_database=/srv/mako-data/sqlite/control-plane/live/control.sqlite3",
     '"$target_control_binary" inspect-sqlite',
     "control SQLite authority could not be fenced after service stop",
     "/usr/bin/flock --unlock 8",
   ])
     assert(source.includes(required), `release operation omits mixed-storage guard: ${required}`);
+  const switchBody = source.slice(source.indexOf("switch_release() {"));
+  const check = switchBody.indexOf("\n  require_storage_limits\n");
+  assert(
+    check >= 0 &&
+      check < switchBody.indexOf("\n  stop_backup_timers\n") &&
+      check < switchBody.indexOf("/usr/bin/systemctl stop"),
+    "release operation must check service open-file limits before stopping timers or services",
+  );
   assert(
     !source.includes("components=(data-plane control-plane edge-gateway telemetry-query)"),
     "release operation still treats control SQLite as a RocksDB volume",

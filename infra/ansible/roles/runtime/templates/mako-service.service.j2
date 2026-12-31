@@ -7,7 +7,7 @@ After=network-online.target local-fs.target
 Wants=mako-telemetry-query.service
 After=mako-telemetry-query.service
 {% endif %}
-RequiresMountsFor=/opt/mako/current /etc/mako/services{{ (' ' ~ item.database_path) if item.database_path is defined else '' }}{% if item.control_paths is defined %} {{ item.control_paths | join(' ') }}{% endif %}
+RequiresMountsFor=/opt/mako/current /etc/mako/services{{ (' ' ~ item.database_path) if item.database_path is defined else '' }}{{ (' ' ~ (item.control_paths | join(' '))) if item.control_paths is defined else '' }}
 ConditionPathIsDirectory=/opt/mako/current
 ConditionPathExists=/opt/mako/current/bin/{{ item.name }}
 {% if item.service_config | default(true) %}
