@@ -8,7 +8,7 @@
 ## 2. Membership and verification
 
 - [x] 2.1 Replace replica copying with in-place membership changes, status and recovery coverage.
-- [x] 2.2 Exercise repeated overwrites for a minute on one and three servers and check retained rows and log.
+- [x] 2.2 Exercise a fixed number of overwrites on one and three servers and check retained rows and log.
 - [x] 2.3 Document settings, replica commands and format restrictions, synchronize specs and traceability, and run workspace gates.
 - [x] 2.4 Check refusal, uncertain membership, learner gaps and a two-voter group removing its leader.
 - [x] 2.5 Run every default SQLite differential trace in its own case within the native runner's deadline.

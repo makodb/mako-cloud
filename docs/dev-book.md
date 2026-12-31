@@ -1503,7 +1503,7 @@ Review the measurements for `production-rocksdb-qualification.json` and
 and all eleven paths. Run `npm run validate:performance`,
 `npm run validate:production-release` and `npm run validate:release-gates`
 after recording current evidence, including the security and capacity checks
-in [Release gates](#release-gates). The one-minute growth tests run during
+in [Release gates](#release-gates). The fixed-workload growth tests run during
 development. They cannot establish release eligibility.
 
 #### Historical native RocksDB qualification
@@ -1945,9 +1945,12 @@ require durable claims and idempotency.
 The process test in `crates/mako-storage/tests/embedded_replication.rs` covers
 in-place growth, offline promotion refusal, contact expiry after quorum loss,
 restart, replacement, stale membership requests and removal of the leader
-of a two-voter group. The data-plane graph tests overwrite a fixed
-set of canonical documents for one minute on one and three servers. They check
-retained row estimates, table and memory bytes, checkpoint advancement, log
-size and the latest values. The [earlier development record](evidence/embedded-raft/README.md)
+of a two-voter group. The data-plane graph tests write four canonical documents
+in each of 16 rounds on one and three servers. They sample each replica after
+every batch and compare peak row versions and peak combined table and memory
+bytes across two eight-round intervals. They bound the second-half mean
+and the low point in each four-round window within it. The tests also bound
+retained log bytes, check that checkpoints advance and read back the latest
+values. The [earlier development record](evidence/embedded-raft/README.md)
 describes its own engine revision. Release qualification and weekly soak and
 performance gates remain separate.

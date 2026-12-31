@@ -20,7 +20,11 @@ use std::{
 
 const CHECKPOINT: u64 = 512 * 1024;
 const DOCUMENTS: u64 = 4;
-const DURATION: Duration = Duration::from_secs(60);
+const ROUNDS: u64 = 16;
+const HISTORY_WINDOW: Duration = Duration::from_secs(1);
+const ROUTING_TIMEOUT: Duration = Duration::from_secs(60);
+// Allow for slow disk syncs without changing the number of overwrites.
+const WORKLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[test]
 fn overwrites_bound_rows_and_log_on_one_server() {
@@ -44,8 +48,9 @@ fn collection(graph: &DataPlaneGraph) -> ScopedCollectionEngine {
 
 fn document(index: u64, round: u64) -> CanonicalDocument {
     // A distinct payload for each version prevents compression from hiding
-    // a growing set of obsolete rows.
-    let mut bytes = [0; 24 * 1024];
+    // a growing set of obsolete rows. Four encoded values total about
+    // 726 KiB, enough to cross the checkpoint threshold in every round.
+    let mut bytes = vec![0; 136 * 1024];
     blake3::Hasher::new()
         .update(&index.to_le_bytes())
         .update(&round.to_le_bytes())
@@ -72,24 +77,35 @@ struct Sample {
     checkpoint: u64,
 }
 
-fn sample(graph: &DataPlaneGraph, rounds: u64, written: u64) -> Sample {
+fn sample(graph: &DataPlaneGraph, rounds: u64, written: u64, started: Instant) -> Sample {
     let storage = graph.storage.adapter();
-    let rows = storage.health_signals().unwrap();
-    let log = storage.replica_status().unwrap().unwrap();
-    assert!(log.healthy, "{log:?}");
-    assert_eq!(log.checkpoint_bytes, CHECKPOINT);
-    assert_eq!(log.checkpoint_error, None);
-    assert!(
-        log.retained_log_bytes <= log.hard_log_limit_bytes,
-        "{log:?}"
-    );
-    Sample {
-        rounds,
-        written,
-        versions: rows.estimated_row_versions,
-        row_bytes: rows.live_row_sst_bytes + rows.row_memtable_bytes,
-        log_bytes: log.retained_log_bytes,
-        checkpoint: log.checkpoint_index,
+    loop {
+        let rows = storage.health_signals().unwrap();
+        let log = storage.replica_status().unwrap().unwrap();
+        assert!(log.healthy, "{log:?}");
+        assert_eq!(log.checkpoint_bytes, CHECKPOINT);
+        assert_eq!(log.checkpoint_error, None);
+        assert!(
+            log.retained_log_bytes <= log.hard_log_limit_bytes,
+            "{log:?}"
+        );
+        assert!(
+            started.elapsed() < WORKLOAD_TIMEOUT,
+            "round {rounds}: {log:?}"
+        );
+        // Wait only for operations in flight, never for a particular size.
+        if log.checkpointing || rows.running_flushes > 0 || rows.running_compactions > 0 {
+            thread::sleep(Duration::from_millis(30));
+            continue;
+        }
+        return Sample {
+            rounds,
+            written,
+            versions: rows.estimated_row_versions,
+            row_bytes: rows.live_row_sst_bytes + rows.row_memtable_bytes,
+            log_bytes: log.retained_log_bytes,
+            checkpoint: log.checkpoint_index,
+        };
     }
 }
 
@@ -99,7 +115,7 @@ fn leader(graphs: &[DataPlaneGraph]) -> &DataPlaneGraph {
         if let Some(graph) = graphs.iter().find(|g| g.accepts_requests()) {
             return graph;
         }
-        assert!(election.elapsed() < DURATION, "no recovered leader");
+        assert!(election.elapsed() < ROUTING_TIMEOUT, "no recovered leader");
         thread::sleep(Duration::from_millis(40));
     }
 }
@@ -107,7 +123,10 @@ fn leader(graphs: &[DataPlaneGraph]) -> &DataPlaneGraph {
 fn exercise(servers: usize) {
     let root = tempfile::tempdir().unwrap();
     let cleanup = ConfigLoader::from_environment([
-        ("MAKO_ROCKSDB_HISTORY_WINDOW_SECONDS", "1"),
+        (
+            "MAKO_ROCKSDB_HISTORY_WINDOW_SECONDS",
+            HISTORY_WINDOW.as_secs().to_string().as_str(),
+        ),
         ("MAKO_ROCKSDB_MAX_SNAPSHOT_AGE_SECONDS", "5"),
         ("MAKO_ROCKSDB_CHECKPOINT_BYTES", &CHECKPOINT.to_string()),
     ])
@@ -130,32 +149,37 @@ fn exercise(servers: usize) {
         .collect();
     assert_eq!(peers.len(), if servers == 1 { 0 } else { servers });
     drop(sockets);
-    let graphs: Vec<_> = (1..=servers)
-        .map(|id| {
-            let mut config = config_for(
-                &root.path().join(id.to_string()),
-                DeploymentEnvironment::Local,
-            );
-            config.rocksdb.cleanup = cleanup;
-            config.rocksdb.replication = (servers > 1).then(|| ReplicationSettings {
-                admin_socket: None,
-                group_id,
-                replica_id: id as u16,
-                initial_voters: (1..=servers as u16).collect(),
-                peers: peers.clone(),
-            });
-            DataPlaneGraph::open(&config).unwrap()
-        })
-        .collect();
+    let open = |id: usize| {
+        let mut config = config_for(
+            &root.path().join(id.to_string()),
+            DeploymentEnvironment::Local,
+        );
+        config.rocksdb.cleanup = cleanup;
+        config.rocksdb.replication = (servers > 1).then(|| ReplicationSettings {
+            admin_socket: None,
+            group_id,
+            replica_id: id as u16,
+            initial_voters: (1..=servers as u16).collect(),
+            peers: peers.clone(),
+        });
+        DataPlaneGraph::open(&config).unwrap()
+    };
+    // Start the voters together so that one slow open cannot hold up its peers.
+    let graphs: Vec<_> = thread::scope(|scope| {
+        let opening: Vec<_> = (1..=servers)
+            .map(|id| scope.spawn(move || open(id)))
+            .collect();
+        opening
+            .into_iter()
+            .map(|task| task.join().unwrap())
+            .collect()
+    });
 
     let documents = collection(leader(&graphs));
     let mut samples: Vec<Vec<Sample>> = (0..servers).map(|_| vec![]).collect();
     let mut written = 0;
-    let mut rounds = 0;
-    let mut next = Duration::from_secs(5);
     let started = Instant::now();
-    loop {
-        rounds += 1;
+    for rounds in 1..=ROUNDS {
         let mut batch = WriteBatch::new();
         for index in 0..DOCUMENTS {
             let row = document(index, rounds);
@@ -180,28 +204,26 @@ fn exercise(servers: usize) {
                         && (error.operation == "replica_authority"
                             || error.kind == StorageErrorKind::Conflict) =>
                 {
-                    assert!(routed.elapsed() < DURATION, "{error}");
+                    assert!(routed.elapsed() < ROUTING_TIMEOUT, "{error}");
                     eprintln!("rerouting batch {rounds} after {error}");
                 }
                 Err(error) => panic!("overwrite failed: {error}"),
             }
         }
-        let elapsed = started.elapsed();
-        if elapsed >= next || elapsed >= DURATION {
-            for (i, graph) in graphs.iter().enumerate() {
-                let observation = sample(graph, rounds, written);
-                eprintln!(
-                    "growth servers={servers} server={} elapsed={elapsed:.2?} {observation:?}",
-                    i + 1
-                );
-                samples[i].push(observation);
-            }
-            next += Duration::from_secs(5);
+        // Give the collector a full history window without an active writer.
+        thread::sleep(HISTORY_WINDOW);
+        for (i, graph) in graphs.iter().enumerate() {
+            let observation = sample(graph, rounds, written, started);
+            eprintln!(
+                "growth servers={servers} server={} elapsed={:.2?} {observation:?}",
+                i + 1,
+                started.elapsed()
+            );
+            assert!(observation.versions >= DOCUMENTS, "{observation:?}");
+            assert!(observation.row_bytes > 0, "{observation:?}");
+            assert!(observation.log_bytes <= 2 * CHECKPOINT, "{observation:?}");
+            samples[i].push(observation);
         }
-        if elapsed >= DURATION {
-            break;
-        }
-        thread::sleep(Duration::from_millis(40));
     }
 
     drop(documents);
@@ -217,7 +239,7 @@ fn exercise(servers: usize) {
         DOCUMENTS
     );
     for index in 0..DOCUMENTS {
-        let expected = document(index, rounds);
+        let expected = document(index, ROUNDS);
         let actual = block_on(documents.get_document(expected.primary_key())).unwrap();
         assert_eq!(actual.as_ref(), Some(&expected));
     }
@@ -226,29 +248,50 @@ fn exercise(servers: usize) {
         block_on(graph.shutdown()).unwrap();
     }
     for measurements in samples {
-        assert!(measurements.len() >= 10, "{measurements:?}");
-        let (early, late) = measurements.split_at(measurements.len() / 2);
-        let mid = early.last().unwrap();
-        let end = late.last().unwrap();
-        let added = end.written - mid.written;
-        let versions = (end.rounds - mid.rounds) * DOCUMENTS;
-        assert!(added >= 4 * CHECKPOINT, "{measurements:?}");
+        assert_bounded(&measurements);
+    }
+}
+
+fn assert_bounded(measurements: &[Sample]) {
+    assert_eq!(measurements.len() as u64, ROUNDS);
+    let (early, late) = measurements.split_at(measurements.len() / 2);
+    let mid = early.last().unwrap();
+    let end = late.last().unwrap();
+    let added = end.written - mid.written;
+    let versions = (end.rounds - mid.rounds) * DOCUMENTS;
+    assert!(added >= 4 * CHECKPOINT, "{measurements:?}");
+    assert!(
+        mid.checkpoint > 0 && end.checkpoint > mid.checkpoint,
+        "{measurements:?}"
+    );
+    // Compare peaks over equal work. Even the largest transient must
+    // stay below the amount added in the second half.
+    let peak_versions = |half: &[Sample]| half.iter().map(|m| m.versions).max().unwrap();
+    let peak_bytes = |half: &[Sample]| half.iter().map(|m| m.row_bytes).max().unwrap();
+    assert!(
+        peak_versions(late) < versions.min(2 * peak_versions(early)),
+        "{measurements:?}"
+    );
+    assert!(
+        peak_bytes(late) < added.min(2 * peak_bytes(early)),
+        "{measurements:?}"
+    );
+    // Two overlapping level-zero files can trigger compaction. In every
+    // four writes (two such pairs), the low point must be below half
+    // the additional data, with both bounds met by the same sample.
+    for window in late.windows(4) {
+        let low = window.iter().min_by_key(|m| m.row_bytes).unwrap();
+        assert!(low.versions * 2 < versions, "{measurements:?}");
+        assert!(low.row_bytes * 2 < added, "{measurements:?}");
+    }
+    // Count every sample, including peaks, in the same bound on the mean.
+    for (retained, growth) in [
+        (late.iter().map(|m| m.versions).sum::<u64>(), versions),
+        (late.iter().map(|m| m.row_bytes).sum::<u64>(), added),
+    ] {
         assert!(
-            mid.checkpoint > 0 && end.checkpoint > mid.checkpoint,
+            2 * retained < growth * late.len() as u64,
             "{measurements:?}"
         );
-        // The entire retained working set stays smaller than half the
-        // additional data written in just the second half of the run.
-        for m in late {
-            assert!(
-                m.versions >= DOCUMENTS && m.versions * 2 < versions,
-                "{measurements:?}"
-            );
-            assert!(
-                m.row_bytes > 0 && m.row_bytes * 2 < added,
-                "{measurements:?}"
-            );
-            assert!(m.log_bytes <= 2 * CHECKPOINT, "{measurements:?}");
-        }
     }
 }
