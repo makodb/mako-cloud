@@ -1949,11 +1949,14 @@ require durable claims and idempotency.
 The process test in `crates/mako-storage/tests/embedded_replication.rs` covers
 in-place growth, offline promotion refusal, contact expiry after quorum loss,
 restart, replacement, stale membership requests and removal of the leader
-of a two-voter group. The data-plane graph tests write four canonical documents
-in each of 16 rounds on one and three servers. They sample each replica after
-every batch and compare peak row versions and peak combined table and memory
-bytes across two eight-round intervals. They bound the second-half mean
-and the low point in each four-round window within it. The tests also bound
+of a two-voter group. The data-plane graph tests overwrite four canonical
+documents for 20 rounds on one and three servers. The one-second history
+window, the leader and replica cleanup intervals, the last version at the
+cutoff and one file awaiting compaction give a budget of five rounds at
+one batch per second. The tests sample every replica after every batch and
+compare peak row versions and combined table and memory bytes across two
+ten-round intervals. They bound the second-half mean and the low point in
+each four-round window within it. The tests also bound
 retained log bytes, check that checkpoints advance and read back the latest
 values. The [earlier development record](evidence/embedded-raft/README.md)
 describes its own engine revision. Release qualification and weekly soak and

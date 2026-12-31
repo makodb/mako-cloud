@@ -20,9 +20,21 @@ use std::{
 
 const CHECKPOINT: u64 = 512 * 1024;
 const DOCUMENTS: u64 = 4;
-const ROUNDS: u64 = 16;
 const MAX_UNKNOWN_COMMITS: u64 = 3;
 const HISTORY_WINDOW: Duration = Duration::from_secs(1);
+const ROUND_PAUSE: Duration = HISTORY_WINDOW;
+// The leader polls to advance the cutoff and each replica polls to install it.
+// Budget both ticks plus the window at our maximum write rate. This includes
+// the current batch in memory. A merge also keeps one version per key at or
+// before the cutoff, then up to one more L0 file can await the next merge.
+const CUTOFF_INTERVAL: Duration = Duration::from_secs(1);
+const L0_TRIGGER: u64 = 2;
+const RECENT_ROUNDS: u64 =
+    (HISTORY_WINDOW.as_secs() + 2 * CUTOFF_INTERVAL.as_secs()).div_ceil(ROUND_PAUSE.as_secs());
+const PEAK_ROUNDS: u64 = 1 + RECENT_ROUNDS + (L0_TRIGGER - 1);
+// Each half must write twice the peak so its low points and mean can be
+// tested against half the new data even when a follower lags by a tick.
+const ROUNDS: u64 = 4 * PEAK_ROUNDS;
 const ROUTING_TIMEOUT: Duration = Duration::from_secs(60);
 // Allow for slow disk syncs without changing the number of overwrites.
 const WORKLOAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -272,6 +284,7 @@ fn exercise(servers: usize) {
     let mut unknowns = 0;
     let started = Instant::now();
     for rounds in 1..=ROUNDS {
+        let before = written;
         let mut batch = WriteBatch::new();
         for index in 0..DOCUMENTS {
             let row = document(index, rounds);
@@ -287,7 +300,7 @@ fn exercise(servers: usize) {
         });
         assert!(Instant::now() < deadline, "round {rounds} timed out");
         // Give the collector a full history window without an active writer.
-        thread::sleep(HISTORY_WINDOW);
+        thread::sleep(ROUND_PAUSE);
         for (i, graph) in graphs.iter().enumerate() {
             let observation = sample(graph, rounds, written, started);
             eprintln!(
@@ -295,9 +308,21 @@ fn exercise(servers: usize) {
                 i + 1,
                 started.elapsed()
             );
-            assert!(observation.versions >= DOCUMENTS, "{observation:?}");
-            assert!(observation.row_bytes > 0, "{observation:?}");
-            assert!(observation.log_bytes <= 2 * CHECKPOINT, "{observation:?}");
+            assert!(
+                (DOCUMENTS..=PEAK_ROUNDS * DOCUMENTS).contains(&observation.versions),
+                "expected one to {PEAK_ROUNDS} rounds of row versions: {observation:?}"
+            );
+            // Allow less than one extra encoded batch for memtable allocation
+            // and SST overhead. Encoded batches never shrink in this workload.
+            assert!(
+                observation.row_bytes > 0
+                    && observation.row_bytes < (PEAK_ROUNDS + 1) * (written - before),
+                "retained row bytes exceed the storage budget: {observation:?}"
+            );
+            assert!(
+                observation.log_bytes <= 2 * CHECKPOINT,
+                "retained log exceeds two checkpoint intervals: {observation:?}"
+            );
             samples[i].push(observation);
         }
     }
@@ -356,7 +381,7 @@ fn assert_bounded(measurements: &[Sample]) {
     // Two overlapping level-zero files can trigger compaction. In every
     // four writes (two such pairs), the low point must be below half
     // the additional data, with both bounds met by the same sample.
-    for window in late.windows(4) {
+    for window in late.windows(2 * L0_TRIGGER as usize) {
         let low = window.iter().min_by_key(|m| m.row_bytes).unwrap();
         assert!(low.versions * 2 < versions, "{measurements:?}");
         assert!(low.row_bytes * 2 < added, "{measurements:?}");
