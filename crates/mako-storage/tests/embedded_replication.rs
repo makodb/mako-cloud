@@ -67,11 +67,14 @@ fn linked_replica_child() {
             }
             "write" => {
                 let mut batch = WriteBatch::new();
+                let value = r["value"].as_str().unwrap().as_bytes();
                 for key in ["left", "right"] {
-                    batch.put(
-                        ks.document_key("rows", key).unwrap(),
-                        r["value"].as_str().unwrap().as_bytes(),
-                    );
+                    batch.put(ks.document_key("rows", key).unwrap(), value);
+                }
+                // Only the standalone founder writes this row. Overwriting
+                // left and right after promotion cannot repair a missing copy.
+                if !db.is_replicated() {
+                    batch.put(ks.document_key("rows", "founder").unwrap(), value);
                 }
                 batch.put(
                     ks.sequencer_key(SequencerKeyKind::Lease),
@@ -88,8 +91,14 @@ fn linked_replica_child() {
                 let left = block_on(db.get(&ks.document_key("rows", "left").unwrap()));
                 let right = block_on(db.get(&ks.document_key("rows", "right").unwrap()));
                 let high = block_on(db.get(&ks.sequencer_key(SequencerKeyKind::HighWater)));
-                json!({"ok":left.is_ok() && right.is_ok() && high.is_ok(), "left":left.ok().flatten(),
-                    "right":right.ok().flatten(),"high":high.ok().flatten()})
+                let founder = block_on(db.get(&ks.document_key("rows", "founder").unwrap()));
+                match (left, right, high, founder) {
+                    (Ok(left), Ok(right), Ok(high), Ok(founder)) => {
+                        json!({"ok":true, "left":left, "right":right, "high":high, "founder":founder})
+                    }
+                    (Err(_), Err(_), Err(_), Err(_)) => json!({"ok":false}),
+                    results => panic!("only some replica reads succeeded: {results:?}"),
+                }
             }
             _ => panic!("unknown command"),
         };
@@ -176,6 +185,14 @@ impl Application {
         writeln!(self.input, "{request}").unwrap();
         self.input.flush().unwrap();
         self.receive()
+    }
+    fn check_rows(&mut self, expected: &[u8]) -> Value {
+        let read = self.request(json!({"command":"read"}));
+        assert_eq!(read["ok"], true, "{read}");
+        assert_eq!(read["left"], json!(expected), "{read}");
+        assert_eq!(read["right"], read["left"], "{read}");
+        assert_eq!(read["founder"], json!(b"original"), "{read}");
+        read
     }
 }
 impl Drop for Application {
@@ -508,33 +525,38 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
             apps[i].take().unwrap().stop();
             apps[i] = Some(Application::start(root, i + 1, Some(&settings[i])));
         }
-        member(
+        let promoted = member(
             apps[current].as_ref().unwrap(),
             "promote",
             peers[i].id,
             None,
         );
+        // installed_snapshot_index only records installs in this process. The
+        // first image can arrive on either side of the restart. Check its durable
+        // checkpoint and application of the log through the leader's promotion.
+        let committed = promoted["committed_index"].as_u64().unwrap();
         let until = Instant::now() + TIMEOUT;
         loop {
             let status = admin(apps[i].as_ref().unwrap());
             assert_eq!(status["group_id"], group);
-            if status["installed_snapshot_index"].is_number()
-                && status["voters"].as_array().unwrap().contains(&json!(i + 1))
+            assert_eq!(status["replica_id"], i + 1);
+            if status["healthy"] == true
+                && status["awaiting_snapshot"] == false
+                && status["checkpoint_index"].as_u64().unwrap() > 0
+                && status["applied_index"].as_u64().unwrap() >= committed
+                && status["membership_index"] == promoted["membership_index"]
+                && status["voters"] == promoted["voters"]
             {
                 break;
             }
             assert!(
                 Instant::now() < until,
-                "learner never installed the group snapshot: {status}"
+                "new voter did not apply through leader commit {committed}: {status}"
             );
         }
     }
     let first = leader(&mut apps);
-    let read = apps[first]
-        .as_mut()
-        .unwrap()
-        .request(json!({"command":"read"}));
-    assert_eq!(read["left"], json!(b"original".to_vec()), "{read}");
+    let read = apps[first].as_mut().unwrap().check_rows(b"original");
     assert_eq!(
         read["high"],
         json!(1u64.to_be_bytes().to_vec()),
@@ -553,12 +575,7 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
         Some(&settings[first]),
     );
     let next = leader_after_loss(&mut apps);
-    let read = apps[next]
-        .as_mut()
-        .unwrap()
-        .request(json!({"command":"read"}));
-    assert_eq!(read["left"], json!(b"acknowledged".to_vec()));
-    assert_eq!(read["right"], read["left"]);
+    apps[next].as_mut().unwrap().check_rows(b"acknowledged");
     let other = (0..3).find(|&i| i != first && i != next).unwrap();
     drop(apps[other].take());
     let until = Instant::now() + TIMEOUT;
@@ -630,12 +647,10 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
     drop(apps[current].take());
     drop(apps[removed].take());
     let final_leader = leader_after_loss(&mut apps);
-    let read = apps[final_leader]
+    apps[final_leader]
         .as_mut()
         .unwrap()
-        .request(json!({"command":"read"}));
-    assert_eq!(read["left"], json!(b"replacement".to_vec()));
-    assert_eq!(read["right"], read["left"]);
+        .check_rows(b"replacement");
 
     // Remove the absent voter, then the leader itself. Both voters must
     // stay up until the survivor has learned the committed removal.
@@ -677,15 +692,11 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
         );
         thread::sleep(Duration::from_millis(40));
     }
-    let read = remaining.request(json!({"command":"read"}));
-    assert_eq!(read["left"], json!(b"replacement".to_vec()));
-    assert_eq!(read["right"], read["left"]);
+    remaining.check_rows(b"replacement");
     assert_eq!(
         remaining.request(json!({"command":"write","value":"alone"}))["ok"],
         true
     );
-    let read = remaining.request(json!({"command":"read"}));
-    assert_eq!(read["left"], json!(b"alone".to_vec()));
-    assert_eq!(read["right"], read["left"]);
+    remaining.check_rows(b"alone");
     drop(apps);
 }
