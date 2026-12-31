@@ -2878,6 +2878,39 @@ mod tests {
         assert_eq!(created.status_for_test(), 201);
         let team = json_body(&created);
         let id = team["id"].as_str().unwrap();
+        // Read the same team as the same developer through both credentials.
+        // Retry the pair only if the real HTTP clock crossed a second boundary.
+        let now = now_unix_seconds_for_test();
+        let token = block_on(
+            graph.automation_token_service().issue(
+                mako_control_plane::AutomationTokenId::parse("atm_teamread").unwrap(),
+                "team reader",
+                mako_control_plane::AutomationScope::new(
+                    mako_control_plane::OrganizationId::parse(id).unwrap(),
+                    None,
+                    None,
+                    [mako_control_plane::AutomationPermission::OrganizationRead],
+                )
+                .unwrap(),
+                DeveloperIdentityId::parse(&identity).unwrap(),
+                now,
+                now + 3600,
+            ),
+        )
+        .unwrap();
+        let path = format!("/v1/teams/{id}");
+        assert!(graph.readiness().is_ready());
+        assert!((0..5).any(|_| {
+            let second = now_unix_seconds_for_test();
+            for bearer in [access, token.secret.expose_once()] {
+                let read =
+                    request_with_authorization(HttpMethod::Get, &path, bearer, "127.0.1.1:1006");
+                assert_eq!(json_body(&dispatch(&router, read).unwrap())["id"], id);
+            }
+            now_unix_seconds_for_test() == second
+        }));
+        assert!(graph.readiness().is_ready());
+
         let member = format!("/v1/teams/{id}/members/{identity}");
         for response in [
             team_request(HttpMethod::Patch, &member, br#"{"role":"viewer"}"#),

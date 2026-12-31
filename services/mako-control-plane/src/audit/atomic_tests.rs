@@ -396,6 +396,108 @@ fn control(action: ControlAuditAction) -> ControlAuditEvent {
     }
 }
 
+fn assert_distinct_with_retries(count: i64, record: impl Fn(&PersistentControlAudit)) {
+    let storage = Database::new();
+    let sink = storage.sink();
+    record(&sink);
+    assert!(sink.healthy());
+    for domain in [DETAIL, GUARD, ACTIVITY] {
+        assert_eq!(storage.count(domain), count, "{domain}");
+    }
+    let rows = storage.rows();
+    record(&sink);
+    assert!(sink.healthy());
+    assert_eq!(storage.rows(), rows);
+}
+
+#[test]
+fn same_second_control_reads_distinguish_the_session_and_each_acting_token() {
+    assert_distinct_with_retries(3, |sink| {
+        let read = || ControlAuditSink::record(sink, control(ControlAuditAction::OrganizationRead));
+        read();
+        acting_as_token("atm_ci000001", read);
+        acting_as_token("atm_ci000002", read);
+    });
+}
+
+#[test]
+fn same_second_control_denial_and_success_are_distinct() {
+    for action in [
+        ControlAuditAction::OrganizationDeleteRequest,
+        ControlAuditAction::ApplicationUserDelete,
+    ] {
+        assert_distinct_with_retries(2, |sink| {
+            let event = control(action);
+            let mut denied = event.clone();
+            denied.outcome = ControlAuditOutcome::Denied;
+            ControlAuditSink::record(sink, denied);
+            ControlAuditSink::record(sink, event);
+        });
+    }
+}
+
+#[test]
+fn same_second_operator_denial_and_success_are_distinct() {
+    use OperatorAuditOutcome::{Allowed, Denied};
+    assert_distinct_with_retries(3, |sink| {
+        for (outcome, reason) in [
+            (Denied, "private reason"),
+            (Allowed, "private reason"),
+            (Allowed, "another private reason"),
+        ] {
+            OperatorAuditSink::record(
+                sink,
+                OperatorAuditEvent {
+                    operator_id: OperatorId::parse("opr_audit000").unwrap(),
+                    action: OperatorAuditAction::TenantRead,
+                    project_id: ProjectId::parse("prj_audit000").unwrap(),
+                    target: "tenant".into(),
+                    reason: reason.into(),
+                    outcome,
+                    at_unix_seconds: 10,
+                },
+            );
+        }
+    });
+}
+
+#[test]
+fn same_second_authentication_outcomes_are_distinct() {
+    use OperatorAuthenticationAuditOutcome::{Allowed, Denied, Throttled};
+    assert_distinct_with_retries(3, |sink| {
+        for outcome in [Denied, Throttled, Allowed] {
+            OperatorAuthenticationAuditSink::record(
+                sink,
+                OperatorAuthenticationAuditEvent {
+                    operator_id: Some(OperatorId::parse("opr_audit000").unwrap()),
+                    action: OperatorAuthenticationAuditAction::SignIn,
+                    classification: "password",
+                    outcome,
+                    at_unix_seconds: 10,
+                },
+            );
+        }
+    });
+}
+
+#[test]
+fn same_second_anonymous_authentication_is_distinct_from_a_named_operator() {
+    assert_distinct_with_retries(2, |sink| {
+        for operator_id in [None, Some(OperatorId::parse("opr_anonymousauth").unwrap())] {
+            OperatorAuthenticationAuditSink::record(
+                sink,
+                OperatorAuthenticationAuditEvent {
+                    operator_id,
+                    action: OperatorAuthenticationAuditAction::SignIn,
+                    classification: "password",
+                    outcome: OperatorAuthenticationAuditOutcome::Denied,
+                    at_unix_seconds: 10,
+                },
+            );
+        }
+    });
+}
+
 fn assert_action_atomic(
     action: &str,
     commit: impl Fn(&PersistentControlAudit, &SqliteAdapter) -> StorageResult<CompareAndWriteResult>,
@@ -617,10 +719,16 @@ fn domain_conflicts_keep_their_index_and_idempotent_events_reuse_original_bytes(
         CompareAndWriteResult::Applied
     );
     assert_eq!(storage.rows(), rows);
-    // This ID already belongs to a different actor context. Never let a
-    // mutation through by treating every audit conflict as an exact retry.
+    // The token now gets its own ID. Seed that ID with different actor
+    // details to exercise a real guard conflict through the same commit path.
+    let token = "atm_example00";
+    let mut collision =
+        acting_as_token(token, || PersistentControlAudit::control(&original)).unwrap();
+    collision.event.details = event_details(&original.target, None);
+    assert!(sink.append(&collision.tenant, collision.category, collision.event));
+    let rows = storage.rows();
     retry.batch.put(b"business", b"must not land");
-    let result = acting_as_token("tok_example00", || commit(retry, original));
+    let result = acting_as_token(token, || commit(retry, original));
     assert_eq!(result.unwrap_err().kind, StorageErrorKind::Unavailable);
     assert!(!sink.healthy());
     assert_eq!(storage.rows(), rows);

@@ -306,11 +306,18 @@ impl PersistentControlAudit {
     }
 
     fn control(event: &ControlAuditEvent) -> Result<PendingAudit, AuditStoreError> {
+        let via = acting_token();
+        let (outcome, outcome_label) = match event.outcome {
+            ControlAuditOutcome::Allowed => (AuditOutcome::Allowed, "allowed"),
+            ControlAuditOutcome::Denied => (AuditOutcome::Denied, "denied"),
+        };
         let digest = event_digest(&[
             event.organization_id.as_str(),
             event.actor_id.as_str(),
             event.action.as_str(),
             &event.target,
+            outcome_label,
+            via.as_deref().unwrap_or_default(),
             &event.at_unix_seconds.to_string(),
         ]);
         let tenant = tenant_from_control_target(&event.target)
@@ -325,27 +332,21 @@ impl PersistentControlAudit {
             "control_resource",
             &digest,
             event.action.as_str(),
-            match event.outcome {
-                ControlAuditOutcome::Allowed => AuditOutcome::Allowed,
-                ControlAuditOutcome::Denied => AuditOutcome::Denied,
-            },
+            outcome,
             event.at_unix_seconds,
         )
         .ok_or(AuditStoreError::InvalidEvent)?;
         // The stored resource is a digest; the target itself (the member,
         // invitation, or token acted on) is kept alongside when it is a plain
         // identifier, so the team's activity can say what was changed.
-        audit.details = event_details(&event.target, acting_token().as_deref());
+        audit.details = event_details(&event.target, via.as_deref());
         let activity = Self::activity(
             &audit.event_id,
             event.actor_id.as_str(),
             event.action.as_str(),
             &event.target,
             Some(tenant.project_id().clone()),
-            match event.outcome {
-                ControlAuditOutcome::Allowed => "allowed",
-                ControlAuditOutcome::Denied => "denied",
-            },
+            outcome_label,
             event.at_unix_seconds,
         );
         Ok(PendingAudit {
@@ -357,11 +358,17 @@ impl PersistentControlAudit {
     }
 
     fn operator(event: &OperatorAuditEvent) -> Result<PendingAudit, AuditStoreError> {
+        let (outcome, outcome_label) = match event.outcome {
+            OperatorAuditOutcome::Allowed => (AuditOutcome::Allowed, "allowed"),
+            OperatorAuditOutcome::Denied => (AuditOutcome::Denied, "denied"),
+        };
         let digest = event_digest(&[
             event.operator_id.as_str(),
             event.action.as_str(),
             event.project_id.as_str(),
             &event.target,
+            &event.reason,
+            outcome_label,
             &event.at_unix_seconds.to_string(),
         ]);
         let tenant = project_audit_tenant(event.project_id.clone(), "operatoraudit")
@@ -376,10 +383,7 @@ impl PersistentControlAudit {
             "operator_resource",
             &digest,
             event.action.as_str(),
-            match event.outcome {
-                OperatorAuditOutcome::Allowed => AuditOutcome::Allowed,
-                OperatorAuditOutcome::Denied => AuditOutcome::Denied,
-            },
+            outcome,
             event.at_unix_seconds,
         )
         .ok_or(AuditStoreError::InvalidEvent)?;
@@ -389,10 +393,7 @@ impl PersistentControlAudit {
             event.action.as_str(),
             &event.target,
             Some(event.project_id.clone()),
-            match event.outcome {
-                OperatorAuditOutcome::Allowed => "allowed",
-                OperatorAuditOutcome::Denied => "denied",
-            },
+            outcome_label,
             event.at_unix_seconds,
         );
         Ok(PendingAudit {
@@ -409,7 +410,7 @@ impl PersistentControlAudit {
         let operator_id = event
             .operator_id
             .as_ref()
-            .map_or("opr_anonymousauth", mako_control_plane::OperatorId::as_str);
+            .map(mako_control_plane::OperatorId::as_str);
         let action = match event.action {
             OperatorAuthenticationAuditAction::SignIn => "operator_password_signin",
             OperatorAuthenticationAuditAction::SignOut => "operator_password_signout",
@@ -420,12 +421,20 @@ impl PersistentControlAudit {
             OperatorAuthenticationAuditAction::EntitlementChange => "operator_entitlement_change",
             OperatorAuthenticationAuditAction::DeveloperRoleRepair => "developer_role_repair",
         };
+        let (outcome, outcome_label) = match event.outcome {
+            OperatorAuthenticationAuditOutcome::Allowed => (AuditOutcome::Allowed, "allowed"),
+            OperatorAuthenticationAuditOutcome::Denied => (AuditOutcome::Denied, "denied"),
+            OperatorAuthenticationAuditOutcome::Throttled => (AuditOutcome::Denied, "throttled"),
+        };
         let digest = event_digest(&[
-            operator_id,
+            operator_id.unwrap_or_default(),
             action,
             event.classification,
+            outcome_label,
             &event.at_unix_seconds.to_string(),
         ]);
+        // The display fallback is itself a valid operator ID.
+        let operator_id = operator_id.unwrap_or("opr_anonymousauth");
         let tenant =
             synthetic_tenant(operator_id, "operatorauth").ok_or(AuditStoreError::InvalidEvent)?;
         let audit = build_event(
@@ -438,11 +447,7 @@ impl PersistentControlAudit {
             "operator_authentication",
             &digest,
             action,
-            match event.outcome {
-                OperatorAuthenticationAuditOutcome::Allowed => AuditOutcome::Allowed,
-                OperatorAuthenticationAuditOutcome::Denied
-                | OperatorAuthenticationAuditOutcome::Throttled => AuditOutcome::Denied,
-            },
+            outcome,
             event.at_unix_seconds,
         )
         .ok_or(AuditStoreError::InvalidEvent)?;
@@ -452,11 +457,7 @@ impl PersistentControlAudit {
             action,
             event.classification,
             None,
-            match event.outcome {
-                OperatorAuthenticationAuditOutcome::Allowed => "allowed",
-                OperatorAuthenticationAuditOutcome::Denied => "denied",
-                OperatorAuthenticationAuditOutcome::Throttled => "throttled",
-            },
+            outcome_label,
             event.at_unix_seconds,
         );
         Ok(PendingAudit {
