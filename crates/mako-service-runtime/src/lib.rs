@@ -979,12 +979,7 @@ impl HttpResponse {
     }
 
     pub fn with_header(mut self, name: &str, value: &str) -> Result<Self, InvalidResponseHeader> {
-        if reserved_response_header(name) {
-            return Err(InvalidResponseHeader);
-        }
-        let header = Header::from_bytes(name.as_bytes(), value.as_bytes())
-            .map_err(|_| InvalidResponseHeader)?;
-        self.headers.push(header);
+        self.headers.push(application_response_header(name, value)?);
         Ok(self)
     }
 
@@ -1042,8 +1037,8 @@ impl fmt::Display for InvalidResponseHeader {
 
 impl Error for InvalidResponseHeader {}
 
-fn reserved_response_header(name: &str) -> bool {
-    matches!(
+fn application_response_header(name: &str, value: &str) -> Result<Header, InvalidResponseHeader> {
+    if matches!(
         name.to_ascii_lowercase().as_str(),
         "cache-control"
             | "connection"
@@ -1056,7 +1051,10 @@ fn reserved_response_header(name: &str) -> bool {
             | "x-content-type-options"
             | "x-frame-options"
             | REQUEST_ID_HEADER
-    )
+    ) {
+        return Err(InvalidResponseHeader);
+    }
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).map_err(|_| InvalidResponseHeader)
 }
 
 /// Stable public failure plus its HTTP status.
@@ -1112,7 +1110,7 @@ impl HttpApiError {
                 .expect("the stable API error envelope always serializes"),
         );
         for (name, value) in self.headers {
-            if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
+            if let Ok(header) = application_response_header(&name, &value) {
                 response.headers.push(header);
             }
         }
@@ -1264,6 +1262,15 @@ fn process_request(
             );
         }
     };
+    // Apply the same limits to probes without copying their headers into a map.
+    if !headers_within_limits(request.headers()) {
+        return send_response(
+            request,
+            request_headers_too_large(&request_id).into_response(),
+            &request_id,
+            stopping,
+        );
+    }
     let method = HttpMethod::from_tiny(request.method());
     if let Some(readiness_route) = classify_readiness(method, &path) {
         let response = match readiness_route {
@@ -1310,19 +1317,7 @@ fn process_request(
         );
     }
 
-    // Headers are bounded before anything is decided from them: routing
-    // does not need them, but the middleware does.
-    let headers = match collect_headers(request.headers()) {
-        Ok(headers) => headers,
-        Err(()) => {
-            return send_response(
-                request,
-                request_headers_too_large(&request_id).into_response(),
-                &request_id,
-                stopping,
-            );
-        }
-    };
+    let headers = collect_headers(request.headers());
     // The middleware sees the head of every request with a supported method
     // before it is routed, and every response produced for it afterwards.
     let intercepted = router
@@ -1611,18 +1606,19 @@ fn response_headers(
     Ok(headers)
 }
 
-fn collect_headers(headers: &[Header]) -> Result<BTreeMap<String, Vec<String>>, ()> {
+fn headers_within_limits(headers: &[Header]) -> bool {
     if headers.len() > MAX_HEADER_COUNT {
-        return Err(());
+        return false;
     }
     let total = headers.iter().try_fold(0_usize, |total, header| {
         total
             .checked_add(header.field.as_str().len())?
             .checked_add(header.value.len())
     });
-    if total.is_none_or(|total| total > MAX_HEADER_BYTES) {
-        return Err(());
-    }
+    total.is_some_and(|total| total <= MAX_HEADER_BYTES)
+}
+
+fn collect_headers(headers: &[Header]) -> BTreeMap<String, Vec<String>> {
     let mut result = BTreeMap::<String, Vec<String>>::new();
     for header in headers {
         result
@@ -1630,7 +1626,7 @@ fn collect_headers(headers: &[Header]) -> Result<BTreeMap<String, Vec<String>>, 
             .or_default()
             .push(header.value.as_str().to_owned());
     }
-    Ok(result)
+    result
 }
 
 fn read_bounded_body(
@@ -1895,6 +1891,153 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    // Go through the same parser and dispatcher as a service. tiny_http answers
+    // malformed requests itself, without ever yielding a Request to the server.
+    fn transport_exchange(request_line: &str, headers: &str, body: &str) -> String {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        let timeout = Duration::from_secs(5);
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        write!(
+            stream,
+            "{request_line}\r\nHost: localhost\r\n{headers}\r\n\r\n{body}"
+        )
+        .unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+
+        thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                let mut response = String::new();
+                let read = stream.read_to_string(&mut response);
+                server.unblock();
+                read.unwrap();
+                response
+            });
+            if let Some(request) = server.recv_timeout(timeout).unwrap() {
+                let mut router = HttpRouter::new();
+                router
+                    .add_route(HttpMethod::Post, "/echo", |request| {
+                        Ok(HttpResponse::bytes(200, "text/plain", request.body()))
+                    })
+                    .unwrap();
+                let mut config = HttpTransportConfig::new(address, "test", "ready");
+                config.max_request_body_bytes = 4;
+                let readiness: Arc<dyn ReadinessProbe> =
+                    Arc::new(StaticReadinessProbe("ready".into()));
+                process_request(
+                    request,
+                    &config,
+                    &router,
+                    &readiness,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .unwrap();
+            }
+            client.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn ambiguous_body_framing_is_rejected_before_dispatch() {
+        for (version, headers) in [
+            ("1.0", "Transfer-Encoding: chunked"),
+            ("1.1", "Transfer-Encoding: identity"),
+            ("1.1", "Transfer-Encoding: chunked, identity"),
+            (
+                "1.1",
+                "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity",
+            ),
+            ("1.1", "Transfer-Encoding: chunked\r\nContent-Length: 0"),
+            ("1.1", "Content-Length: 0\r\nContent-Length: 1"),
+            ("1.1", "Content-Length: 0, 0"),
+            ("1.1", "Content-Length: +1"),
+        ] {
+            let response = transport_exchange(&format!("POST /echo HTTP/{version}"), headers, "");
+            assert!(
+                response.starts_with(&format!("HTTP/{version} 400 ")),
+                "{headers:?}: {response:?}"
+            );
+            // A 400 generated by the application would carry a request ID.
+            assert!(!response.to_ascii_lowercase().contains(REQUEST_ID_HEADER));
+        }
+    }
+
+    #[test]
+    fn fixed_and_chunked_bodies_obey_the_same_limit() {
+        for (headers, body) in [
+            ("Content-Length: 4", "test"),
+            ("Content-Length: 4\r\nContent-Length: 4", "test"),
+            ("Transfer-Encoding: chunked", "4\r\ntest\r\n0\r\n\r\n"),
+            (
+                "Transfer-Encoding: Chunked",
+                "2\r\nte\r\n2\r\nst\r\n0\r\n\r\n",
+            ),
+        ] {
+            let response = transport_exchange("POST /echo HTTP/1.1", headers, body);
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            assert!(response.ends_with("\r\n\r\ntest"));
+        }
+        for (headers, body) in [
+            ("Content-Length: 5", "tests"),
+            ("Transfer-Encoding: chunked", "5\r\ntests\r\n0\r\n\r\n"),
+        ] {
+            let response = transport_exchange("POST /echo HTTP/1.1", headers, body);
+            assert!(response.starts_with("HTTP/1.1 413 "));
+        }
+    }
+
+    #[test]
+    fn control_characters_are_rejected_in_request_and_response_headers() {
+        let header = |name: &str, value: &str| HttpResponse::empty(200).with_header(name, value);
+        for value in ["a\rb", "a\nb", "a\0b", "a\u{7f}b"] {
+            let response =
+                transport_exchange("POST /echo HTTP/1.1", &format!("X-Test: {value}"), "");
+            assert!(
+                response.starts_with("HTTP/1.1 400 "),
+                "{value:?}: {response:?}"
+            );
+            assert!(header("X-Test", value).is_err());
+            assert!(header(value, "valid").is_err());
+        }
+        assert!(header("X-Test", "a\r\nb").is_err());
+        assert!(header("X-Test", "a\tb").is_ok());
+        // Buffered and streaming responses both build Content-Type here.
+        assert!(matches!(
+            response_headers(Vec::new(), "text/plain\r\n", "req_header_test"),
+            Err(ServiceRuntimeError::HeaderConstructionFailed)
+        ));
+        let error = internal_error("req_header_test")
+            .with_header("X-Test", "a\r\nb")
+            .into_response();
+        assert!(error.headers.is_empty());
+    }
+
+    #[test]
+    fn request_header_limits_apply_to_application_and_readiness_routes() {
+        // Host contributes one field and 13 bytes. Count parsed names and values.
+        for (at_limit, over_limit) in [
+            (["X: a"; 127].join("\r\n"), ["X: a"; 128].join("\r\n")),
+            (
+                format!("X: {}", "a".repeat(32_768 - 14)),
+                format!("X: {}", "a".repeat(32_768 - 13)),
+            ),
+        ] {
+            for target in [
+                "POST /echo HTTP/1.1",
+                "GET /healthz HTTP/1.1",
+                "GET /readyz HTTP/1.1",
+            ] {
+                let request = |headers: &str| transport_exchange(target, headers, "");
+                assert!(request(&at_limit).starts_with("HTTP/1.1 200 "), "{target}");
+                assert!(
+                    request(&over_limit).starts_with("HTTP/1.1 431 "),
+                    "{target}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn follower_stays_live_but_does_not_dispatch_requests() {
@@ -2317,6 +2460,16 @@ mod tests {
     fn prevents_handlers_from_overriding_security_headers() {
         assert!(
             HttpResponse::empty(204)
+                .with_header("Content-Length", "1")
+                .is_err()
+        );
+        assert!(
+            HttpResponse::empty(204)
+                .with_header("Transfer-Encoding", "chunked")
+                .is_err()
+        );
+        assert!(
+            HttpResponse::empty(204)
                 .with_header("cache-control", "public")
                 .is_err()
         );
@@ -2325,6 +2478,14 @@ mod tests {
                 .with_header("Location", "/v1/resources/one")
                 .is_ok()
         );
+        let error = internal_error("req_header_test")
+            .with_header("Content-Length", "1")
+            .with_header("Transfer-Encoding", "chunked")
+            .with_header("Retry-After", "1")
+            .into_response();
+        assert_eq!(error.headers.len(), 1);
+        assert!(error.headers[0].field.equiv("Retry-After"));
+        assert_eq!(error.headers[0].value.as_str(), "1");
     }
 
     #[test]

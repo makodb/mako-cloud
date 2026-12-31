@@ -81,6 +81,8 @@ impl ProductionSmtpTransport {
                 .any(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')))
             || config.port == 0
             || !(1..=120).contains(&config.timeout.as_secs())
+            // Mailbox parsing trims surrounding whitespace, including line breaks.
+            || config.sender.contains(['\r', '\n'])
         {
             return Err(SmtpConfigurationError);
         }
@@ -278,6 +280,43 @@ mod tests {
             password: "a mailpit password value".to_owned(),
         });
         ProductionSmtpTransport::new(config).expect("plaintext transport with credentials");
+    }
+
+    #[test]
+    fn mail_addresses_names_and_headers_must_be_single_line() {
+        let transport = ProductionSmtpTransport::new(valid_config()).expect("SMTP transport");
+        let recipient = mako_identity::NormalizedEmail::parse("person@example.test").unwrap();
+        let envelope = DeveloperMailEnvelope::new(recipient.clone(), "Subject", "Line 1\nLine 2")
+            .expect("line breaks are allowed in the body");
+        transport.message("dmo_delivery001", &envelope).unwrap();
+
+        for newline in ["\r", "\n", "\r\n"] {
+            for sender in [
+                format!("no{newline}reply@example.test"),
+                format!("Mako{newline} Cloud <no-reply@example.test>"),
+                format!("no-reply@example.test{newline}"),
+            ] {
+                let config = ProductionSmtpConfig {
+                    sender,
+                    ..valid_config()
+                };
+                assert!(ProductionSmtpTransport::new(config).is_err());
+            }
+            assert!(
+                mako_identity::NormalizedEmail::parse(format!("per{newline}son@example.test"))
+                    .is_err()
+            );
+            assert!(
+                DeveloperMailEnvelope::new(recipient.clone(), format!("A{newline}B"), "body")
+                    .is_err()
+            );
+            assert_eq!(
+                transport
+                    .message(&format!("dmo_{newline}delivery001"), &envelope)
+                    .unwrap_err(),
+                permanent("invalid_delivery_id")
+            );
+        }
     }
 
     #[test]

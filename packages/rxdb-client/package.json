@@ -57,12 +57,12 @@
     "dexie": "4.4.2"
   },
   "peerDependencies": {
-    "rxdb": ">=17.0.0 <18.0.0",
+    "rxdb": ">=17.8.0 <18.0.0",
     "rxjs": ">=7.8.0 <8.0.0"
   },
   "devDependencies": {
     "@mako-cloud/api-types": "*",
-    "rxdb": "17.4.0",
+    "rxdb": "17.8.0",
     "rxjs": "7.8.2"
   },
   "engines": {

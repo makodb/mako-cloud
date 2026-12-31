@@ -1222,7 +1222,7 @@ The adapter is not yet published to npm. Install its built `v0.2.0` release from
 npm install https://codeload.github.com/makodb/mako-rxdb/tar.gz/refs/tags/v0.2.0 rxdb@17 rxjs@7
 ```
 
-`rxdb` (`>=17.0.0 <18.0.0`) and `rxjs` (`>=7.8.0 <8.0.0`) are peer dependencies. Node 20.19 or newer, or any modern browser; the package is ESM only and ships browser and Node builds behind one entry point. The archive includes the compiled package and depends on nothing else from this repository ([package README](../packages/rxdb-client/README.md)). Keep importing from `@mako-cloud/rxdb`; only the installation source differs. Commit your package lockfile to preserve the resolved archive and integrity hash.
+Install the SDK's peer dependencies, `rxdb` (`>=17.8.0 <18.0.0`) and `rxjs` (`>=7.8.0 <8.0.0`). The SDK supports modern browsers and Node 20.19 or newer. Use Node 24 to satisfy the engine requirements of RxDB 17.8.0 and its dependencies. The package is ESM only and ships browser and Node builds behind one entry point. The archive includes the compiled package and depends on nothing else from this repository ([package README](../packages/rxdb-client/README.md)). Keep importing from `@mako-cloud/rxdb`; only the installation source differs. Commit your package lockfile to preserve the resolved archive and integrity hash.
 
 Create one normalized configuration per replicated collection:
 
@@ -2396,7 +2396,7 @@ A failure caused by a dependency (the data plane, storage, or the object store) 
 
 ### API & Connect and sync diagnostics
 
-The Connect page (`mako-cloud workspace connect`) shows the public endpoint, active public credential id, active collection/schema versions, the supported RxDB range (`>=17.0.0 <18.0.0`), and template version 1. Public credential values are one-time material and cannot be recovered later. The connection check (`mako-cloud workspace check`) accepts public metadata only and returns separate DNS, TLS, route, readiness, key-recognition, schema, client-version, and replication-route steps; it never signs in an application user or invokes pull/push.
+The Connect page (`mako-cloud workspace connect`) shows the public endpoint, active public credential id, active collection/schema versions, the RxDB range accepted by the sync protocol (`>=17.0.0 <18.0.0`), and template version 1. Install RxDB 17.8.0 or later within that range for the SDK. Public credential values are one-time material and cannot be recovered later. The connection check (`mako-cloud workspace check`) accepts public metadata only and returns separate DNS, TLS, route, readiness, key-recognition, schema, client-version, and replication-route steps. It never signs in an application user or invokes pull/push.
 
 Sync diagnostics (`mako-cloud sync summary`) contain bounded aggregates for pull/push, live streams, lag, conflicts, policy denials, throttling, checkpoint expiry, stream gaps, resync, schema mismatch, and coarse client-compatibility classes. They never return raw user, device, session, IP, token, or document ids.
 

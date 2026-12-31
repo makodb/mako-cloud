@@ -37,11 +37,12 @@ package lockfile to preserve the resolved archive and integrity hash.
 
 | Peer   | Supported range     |
 | ------ | ------------------- |
-| `rxdb` | `>=17.0.0 <18.0.0`  |
+| `rxdb` | `>=17.8.0 <18.0.0`  |
 | `rxjs` | `>=7.8.0 <8.0.0`    |
 
-Node 20.19 or newer, or any modern browser. The package is ESM only and ships browser and Node
-builds behind one entry point; an unsupported RxDB major is refused before replication starts.
+The SDK supports modern browsers and Node 20.19 or newer. Use Node 24 to satisfy the engine
+requirements of RxDB 17.8.0 and its dependencies. The package is ESM only and ships browser
+and Node builds behind one entry point. It refuses an unsupported RxDB major before replication starts.
 
 ## Quick start
 

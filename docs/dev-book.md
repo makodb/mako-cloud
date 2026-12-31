@@ -206,6 +206,10 @@ Adding an endpoint means: domain logic in the crate, a route module in the servi
 
 There is no tokio, hyper, or axum. `mako-service-runtime` is built on `tiny_http` and OS threads with explicit caps: in-flight requests (default 128), request body (1 MiB default), request target (8 KiB), header count (128) and bytes (32 KiB), and a shutdown grace (20 s default) during which admission stops, bounded work drains, and the engine closes. `SIGINT`/`SIGTERM` start that drain. A handler panic is caught and answered with a safe `internal` envelope. The transport owns `/readyz` (a `ReadinessProbe` evaluated per request), the request-id header (`x-mako-request-id`), and the CORS middleware that answers listed origins on application routes.
 
+`tiny_http` returns `400` before dispatch for ambiguous body framing or a bare CR or LF in a header. A request with `Transfer-Encoding` must use HTTP/1.1, end its coding list with `chunked`, and omit `Content-Length`. After parsing, the runtime counts header fields and sums their name and value lengths. Exceeding either limit returns `431`, including on `/healthz` and `/readyz`. Fixed-length and chunked request bodies share the route's byte limit (`413`).
+
+The transport owns `Content-Length` and `Transfer-Encoding` on responses. `HttpResponse::with_header` rejects transport-owned fields and invalid headers, including values containing controls other than horizontal tab. `HttpApiError` omits those headers when it builds the error response.
+
 The few async domain APIs are bridged with `futures::executor::block_on` — **one `block_on` per handler**. A helper that itself calls `block_on` inside a handler that is already inside one panics, and the panic surfaces as an opaque `500`; keep helpers `async` and let the handler be the single bridge. Do not introduce an async runtime or web framework to solve a local problem — extend the transport instead.
 
 ### Internal RPC
