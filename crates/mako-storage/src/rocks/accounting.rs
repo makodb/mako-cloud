@@ -635,14 +635,17 @@ mod tests {
     fn clean_restart_resumes_and_old_writer_invalidates_derived_totals() {
         let dir = TempDir::new().unwrap();
         let range = tenant(b"one");
+        // Only the session close may follow the clean fence, even on a slow disk.
+        let mut config = RocksDbConfig::new(dir.path());
+        config.cleanup.as_mut().unwrap().history_window_seconds = None;
         {
-            let adapter = open(dir.path());
+            let adapter = RocksDbAdapter::open(config.clone()).unwrap();
             put(&adapter, &range, b"b", b"before");
             put(&adapter, &range, b"z", b"after");
             partial(&adapter, &range);
         }
         {
-            let adapter = open(dir.path());
+            let adapter = RocksDbAdapter::open(config.clone()).unwrap();
             assert!(
                 adapter.accounting.ranges.read().unwrap()[&range.start_inclusive]
                     .cursor
@@ -651,21 +654,64 @@ mod tests {
             assert_eq!(finish(&adapter, &range), exact(&adapter, &range));
         }
         {
-            let adapter = open(dir.path());
+            let adapter = RocksDbAdapter::open(config.clone()).unwrap();
             assert!(adapter.accounting.ranges.read().unwrap()[&range.start_inclusive].ready);
             assert_eq!(sample(&adapter, &range), Some(exact(&adapter, &range)));
         }
         // Simulate rollback to an older adapter that knows nothing of counters.
         {
-            let db: OptimisticTransactionDB =
-                OptimisticTransactionDB::open_default(dir.path()).unwrap();
+            let mut options = Options::default();
+            options.set_history_window(mako_rocksdb::HistoryWindow::KeepAll);
+            let db = OptimisticTransactionDB::open(&options, dir.path()).unwrap();
             db.put(key(&range, b"new"), b"older-binary-write").unwrap();
         }
         {
-            let adapter = open(dir.path());
+            let adapter = RocksDbAdapter::open(config).unwrap();
             assert!(!adapter.accounting.ranges.read().unwrap()[&range.start_inclusive].ready);
             assert_eq!(finish(&adapter, &range), exact(&adapter, &range));
         }
+    }
+
+    #[test]
+    fn history_cleanup_after_clean_fence_rebuilds_derived_totals() {
+        let dir = TempDir::new().unwrap();
+        let range = tenant(b"one");
+        let adapter = open(dir.path());
+        let db = adapter.db.clone();
+        // An active transaction holds back the first cutoff until the marker is saved.
+        let hold = db.transaction();
+        assert_eq!(hold.get(b"hold-cleanup").unwrap(), None);
+        put(&adapter, &range, b"b", b"before");
+        put(&adapter, &range, b"z", b"after");
+        partial(&adapter, &range);
+        // Leave a nonzero counter behind the cursor as well as a partial base.
+        put(&adapter, &range, b"b", b"longer replacement");
+        let expected = exact(&adapter, &range);
+
+        // Drop accounting but keep the engine session alive for one real cutoff.
+        let path = adapter.accounting.fence_path.clone();
+        drop(adapter);
+        assert!(CleanFence::matches(&db, &path));
+        let applied = db.replica_status().unwrap().applied_index;
+        let cutoff = db.history_status().unwrap().cutoff;
+        hold.rollback().unwrap();
+        drop(hold);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while db.replica_status().unwrap().applied_index == applied {
+            assert!(Instant::now() < deadline, "history cleanup did not advance");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(db.replica_status().unwrap().applied_index, applied + 1);
+        assert!(db.history_status().unwrap().cutoff > cutoff);
+        drop(db);
+
+        let adapter = open(dir.path());
+        let record = adapter.accounting.ranges.read().unwrap()[&range.start_inclusive].clone();
+        assert!(record.cursor.is_none());
+        assert_eq!(record.base, 0);
+        assert!(!record.ready);
+        assert_eq!(finish(&adapter, &range), expected);
+        assert_eq!(exact(&adapter, &range), expected);
     }
 
     #[test]
