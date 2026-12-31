@@ -10,7 +10,7 @@ use mako_documents::{
     CanonicalDocument, CommitPosition, DocumentId, RevisionToken, SchemaVersion,
     ScopedCollectionEngine,
 };
-use mako_storage::{StorageErrorKind, WriteBatch};
+use mako_storage::{KvAdapter, StorageErrorKind, WriteBatch, WriteOperation};
 use rand_core::{OsRng, RngCore};
 use std::{
     net::TcpListener,
@@ -21,6 +21,7 @@ use std::{
 const CHECKPOINT: u64 = 512 * 1024;
 const DOCUMENTS: u64 = 4;
 const ROUNDS: u64 = 16;
+const MAX_UNKNOWN_COMMITS: u64 = 3;
 const HISTORY_WINDOW: Duration = Duration::from_secs(1);
 const ROUTING_TIMEOUT: Duration = Duration::from_secs(60);
 // Allow for slow disk syncs without changing the number of overwrites.
@@ -109,14 +110,104 @@ fn sample(graph: &DataPlaneGraph, rounds: u64, written: u64, started: Instant) -
     }
 }
 
-fn leader(graphs: &[DataPlaneGraph]) -> &DataPlaneGraph {
-    let election = Instant::now();
+fn leader(graphs: &[DataPlaneGraph], deadline: Instant) -> &DataPlaneGraph {
     loop {
+        assert!(Instant::now() < deadline, "no recovered leader in time");
         if let Some(graph) = graphs.iter().find(|g| g.accepts_requests()) {
             return graph;
         }
-        assert!(election.elapsed() < ROUTING_TIMEOUT, "no recovered leader");
         thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn batch_matches(current: &dyn KvAdapter, batch: &WriteBatch) -> bool {
+    let mut matches = true;
+    for operation in batch.operations() {
+        let WriteOperation::Put { key, value } = operation else {
+            panic!("growth batches must contain only overwrites");
+        };
+        // Read every document even if an earlier one differed.
+        matches &= block_on(current.get(key)).unwrap().as_ref() == Some(value);
+    }
+    matches
+}
+
+fn overwrite<'a>(
+    round: u64,
+    batch: &WriteBatch,
+    durability: Durability,
+    unknowns: &mut u64,
+    leader: impl Fn() -> &'a dyn KvAdapter,
+) {
+    let mut rewriting = false;
+    loop {
+        match block_on(leader().write(batch.clone(), durability)) {
+            Ok(()) => {
+                if rewriting {
+                    assert!(
+                        batch_matches(leader(), batch),
+                        "round {round} after rewrite"
+                    );
+                }
+                return;
+            }
+            Err(error) if error.kind == StorageErrorKind::UnknownCommit => {
+                *unknowns += 1;
+                assert!(
+                    *unknowns <= MAX_UNKNOWN_COMMITS,
+                    "round {round}: too many unknown commits ({unknowns}): {error}"
+                );
+                // This test has one writer and only replaces fixed values.
+                // Recheck on the serving leader before repeating those puts.
+                if batch_matches(leader(), batch) {
+                    return;
+                }
+                rewriting = true;
+            }
+            Err(error)
+                if error.retryable
+                    && (error.operation == "replica_authority"
+                        || error.kind == StorageErrorKind::Conflict) =>
+            {
+                eprintln!("rerouting batch {round} after {error}");
+            }
+            Err(error) => panic!("overwrite failed: {error}"),
+        }
+    }
+}
+
+#[test]
+fn unknown_commit_rewrites_only_if_the_round_is_missing() {
+    use mako_storage::{FailurePoint, MemoryAdapter, SnapshotId, StorageError};
+
+    // Only the fourth value differs, so checking a prefix cannot suffice.
+    let mut seed = WriteBatch::new();
+    let mut batch = WriteBatch::new();
+    for index in 0..DOCUMENTS {
+        seed.put(index.to_le_bytes(), [u8::from(index + 1 < DOCUMENTS)]);
+        batch.put(index.to_le_bytes(), [1]);
+    }
+    for point in [FailurePoint::BeforeCommit, FailurePoint::AfterCommit] {
+        let storage = MemoryAdapter::new();
+        block_on(storage.write(seed.clone(), Durability::Memory)).unwrap();
+        let lost_reply = StorageError::new(
+            StorageErrorKind::UnknownCommit,
+            "transaction_commit",
+            false,
+            "lost reply",
+        );
+        storage.fail_next(point, lost_reply).unwrap();
+        let mut unknowns = 0;
+        overwrite(1, &batch, Durability::Memory, &mut unknowns, || &storage);
+        assert_eq!(unknowns, 1);
+        for index in 0..DOCUMENTS {
+            assert_eq!(
+                block_on(storage.get(&index.to_le_bytes())).unwrap(),
+                Some(vec![1])
+            );
+        }
+        // The memory adapter advances its version once per applied batch.
+        assert_eq!(block_on(storage.snapshot()).unwrap().id(), SnapshotId(2));
     }
 }
 
@@ -175,9 +266,10 @@ fn exercise(servers: usize) {
             .collect()
     });
 
-    let documents = collection(leader(&graphs));
+    let documents = collection(leader(&graphs, Instant::now() + ROUTING_TIMEOUT));
     let mut samples: Vec<Vec<Sample>> = (0..servers).map(|_| vec![]).collect();
     let mut written = 0;
+    let mut unknowns = 0;
     let started = Instant::now();
     for rounds in 1..=ROUNDS {
         let mut batch = WriteBatch::new();
@@ -188,28 +280,12 @@ fn exercise(servers: usize) {
             written += value.len() as u64;
             batch.put(key, value);
         }
-        // Recheck routing on a pre-transaction refusal or a definite abort
-        // during a change of leader. Never replay an uncertain write.
-        let routed = Instant::now();
-        loop {
-            let current = leader(&graphs);
-            match block_on(
-                current
-                    .storage_adapter()
-                    .write(batch.clone(), Durability::Sync),
-            ) {
-                Ok(()) => break,
-                Err(error)
-                    if error.retryable
-                        && (error.operation == "replica_authority"
-                            || error.kind == StorageErrorKind::Conflict) =>
-                {
-                    assert!(routed.elapsed() < ROUTING_TIMEOUT, "{error}");
-                    eprintln!("rerouting batch {rounds} after {error}");
-                }
-                Err(error) => panic!("overwrite failed: {error}"),
-            }
-        }
+        // All routing, including readback and any rewrite, shares one deadline.
+        let deadline = (Instant::now() + ROUTING_TIMEOUT).min(started + WORKLOAD_TIMEOUT);
+        overwrite(rounds, &batch, Durability::Sync, &mut unknowns, || {
+            leader(&graphs, deadline).storage_adapter().as_ref()
+        });
+        assert!(Instant::now() < deadline, "round {rounds} timed out");
         // Give the collector a full history window without an active writer.
         thread::sleep(HISTORY_WINDOW);
         for (i, graph) in graphs.iter().enumerate() {
@@ -226,8 +302,9 @@ fn exercise(servers: usize) {
         }
     }
 
+    eprintln!("growth servers={servers} resolved_unknown_commits={unknowns}");
     drop(documents);
-    let current = leader(&graphs);
+    let current = leader(&graphs, Instant::now() + ROUTING_TIMEOUT);
     let documents = collection(current);
     assert_eq!(
         block_on(
