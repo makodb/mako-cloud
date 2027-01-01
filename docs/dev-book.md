@@ -579,14 +579,16 @@ Configuration accepts references, never inline secret values: `env:VARIABLE_NAME
 | `MAKO_ROCKSDB_PATH` | The database directory. Relative paths resolve from the working directory only outside production; production requires a normalized absolute path outside known ephemeral filesystems |
 | `MAKO_ROCKSDB_HISTORY_WINDOW_SECONDS` | `storage.history_window_seconds`, default `600`. Nonnegative seconds up to `18446744073709` or the string `keep_all` |
 | `MAKO_ROCKSDB_MAX_SNAPSHOT_AGE_SECONDS` | `storage.max_snapshot_age_seconds`, default `600`. Positive seconds for a running read |
-| `MAKO_ROCKSDB_CHECKPOINT_BYTES` | `storage.checkpoint_bytes`, default `268435456` (256 MiB). Positive applied log bytes per automatic checkpoint |
+| `MAKO_ROCKSDB_CHECKPOINT_BYTES` | `storage.checkpoint_bytes`. Positive applied log bytes per automatic checkpoint. Defaults to `2147483648` (2 GiB) locally and `268435456` (256 MiB) with Raft, even with one voter |
 | `MAKO_RAFT_CONFIG_FILE` | Absolute path to a private replica configuration file. See [Embedded Raft replicas](#embedded-raft-replicas) |
 | `MAKO_ROCKSDB_MAX_BATCH_OPERATIONS`, `MAKO_ROCKSDB_MAX_SCAN_ITEMS` | Positive, bounded |
 | `MAKO_ROCKSDB_LOCK_TIMEOUT_SECONDS`, `MAKO_ROCKSDB_TRANSACTION_EXPIRATION_SECONDS` | Positive, bounded |
 | `MAKO_ROCKSDB_BACKUP_DESTINATION`, `MAKO_ROCKSDB_BACKUP_RETENTION_COUNT` | Separate from the database path |
-| `MAKO_ROCKSDB_DISK_WARNING_FREE_BYTES`, `MAKO_ROCKSDB_DISK_CRITICAL_FREE_BYTES` | Warning must exceed critical; production minimum for critical is 64 MiB. Startup is unready below critical |
+| `MAKO_ROCKSDB_DISK_WARNING_FREE_BYTES`, `MAKO_ROCKSDB_DISK_CRITICAL_FREE_BYTES` | Warning must exceed critical. The production data plane requires at least 64 MiB for critical. Startup refuses to open below critical |
 
 Data plane and edge read these cleanup fields from the `storage` object. Environment values override the file. Telemetry reads the same three environment variables. Existing configurations can omit all three. Each Mako service prints its settings at startup. A configuration error names the invalid field and omits its value.
+
+The service applies the effective checkpoint threshold at every open. A local store with a saved 256 MiB threshold switches to 2 GiB on its first start without an override. An explicit value in an older configuration, including a copied `.env`, still wins. Remove it to follow the topology default. Offline activation leaves the saved threshold unchanged.
 
 The shared pool retains ten minutes of history per database. All projects in that pool share one setting. A dedicated operator can choose a different window and allow a long query more than 600 seconds. Storage advances the cutoff as the window moves, subject to active readers and unfinished writes. Zero seconds still protects live readers. Compaction reclaims old versions, so disk usage can lag the cutoff. Increasing the window cannot recover discarded versions. Checkpoints trim the journal independently. These settings leave mutation timeouts and application change-feed retention unchanged.
 
@@ -1076,11 +1078,19 @@ Use `--dry-run` first. `--accept-matching-marker` makes deployment initializatio
 
 #### Capacity expansion
 
+If the data plane, edge gateway and telemetry share a disk, **plan for 12 GiB of local log space above the free-space reserve**. Each local store starts a checkpoint at 2 GiB of applied log (6 GiB total). Writes can continue during a checkpoint until the retained log reaches the admission limit of 4 GiB per store (12 GiB total). For a Raft replica the corresponding defaults are 256 MiB and 512 MiB. These limits count logical log bytes. Allow extra space for rows, history, WAL files, checkpoint images and compaction.
+
+In the public beta, budget 28 GiB for the three journals and the 16 GiB warning reserve together. Alerts fire after five minutes below 16 GiB free or two minutes below 8 GiB. The 8 GiB gap between those alerts cannot cover 12 GiB of journal growth.
+
+Startup checks current free space against the critical threshold. The data plane and edge gateway default to 512 MiB warning and 256 MiB critical, also used by offline activation. Both are smaller than one local checkpoint interval. Telemetry requires explicit free-space thresholds.
+
 Alert on the configured warning reserve and stop discretionary writes before the critical reserve. Check pending compaction bytes, delayed write rate, and free space together, and measure each btrfs subvolume separately (`du -x` stops at subvolume boundaries): the backup staging and publish roots are on the same disk as the databases, and a leak there starves the data plane exactly as data growth would. Expand the existing retained claim through the CSI provider; do not replace its path. Confirm the filesystem sees the expansion, the critical alert clears, compaction pressure drains, and readiness passes. Do not delete SST or WAL files manually.
 
 #### Graceful shutdown and same-volume restart
 
 Remove the owner from routing and wait for in-flight mutations. Let the service finish accepted requests and shut down gracefully before terminating the process. If the old process may still run, fence it at the orchestrator and node level before attaching the volume. Reattach the same claim to exactly one replacement. Readiness waits for RocksDB recovery, ownership and format checks, semantic checks, sequencer gap recovery and verification of the published high water. The release operation allows each service 60 seconds to become ready.
+
+On restart the local engine streams the retained journal. Its recent-log cache defaults to 256 MiB across the process. A longer journal increases the amount to read even when the cache stays small. Test readiness on the target disk after a process kill near the checkpoint threshold, including a cold start.
 
 The first start accepts the earlier exact lease ends unchanged. It checks the terminal markers in order, aborts any abandoned in-flight positions and keeps later commits. A complete published prefix needs no repair writes. As before, the sequencer finds each environment by seeking past the preceding tenant and scans its terminal markers in bounded pages. After a gap it walks the remaining positions. For each hole it checks that both terminal markers are absent and adds an abort to a bounded batch. One forced high-water update per affected environment covers all repair batches. Allow for up to 63 unused positions per active environment, plus any lost or in-flight positions. No additional scan of documents or table files is needed. Include engine open time and any accounting reconciliation when checking the readiness budget.
 

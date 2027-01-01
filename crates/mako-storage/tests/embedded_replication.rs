@@ -23,7 +23,9 @@ fn keyspace() -> TenantKeyspace {
 }
 fn config(path: &Path, replication: Option<ReplicationSettings>) -> ProductionRocksDbConfig {
     ProductionRocksDbConfig {
-        cleanup: Some(Default::default()),
+        cleanup: Some(mako_config::CleanupSettings::defaults_for(
+            replication.is_some(),
+        )),
         database_path: path.into(),
         identity: identity(),
         replication,
@@ -71,6 +73,7 @@ fn linked_replica_child() {
             "status" => {
                 let s = db.replica_status().unwrap().unwrap();
                 json!({"group_id":s.group_id, "replica_id":s.replica_id, "leader_id":s.leader_id,
+                    "checkpoint_bytes":s.checkpoint_bytes,
                     "contact_age_ms":s.contact_age_ms, "awaiting_snapshot":s.awaiting_snapshot,
                     "healthy":s.healthy, "stalled":s.stalled, "serving":db.accepts_requests(),
                     "health":format!("{:?}",block_on(db.health()).unwrap().status)})
@@ -469,9 +472,9 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
         local.request(json!({"command":"write","value":"original"}))["ok"],
         true
     );
-    let group = local.request(json!({"command":"status"}))["group_id"]
-        .as_u64()
-        .unwrap();
+    let local_status = local.request(json!({"command":"status"}));
+    assert_eq!(local_status["checkpoint_bytes"], 2_u64 << 30);
+    let group = local_status["group_id"].as_u64().unwrap();
     assert_ne!(group, 0);
     local.stop();
     check_missing_image(&root.join("db-1"), None);
@@ -541,6 +544,7 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
             peers[i].id,
             None,
         );
+        assert_eq!(promoted["checkpoint_bytes"], 256_u64 << 20);
         // installed_snapshot_index only records installs in this process. The
         // first image can arrive on either side of the restart. Check its durable
         // checkpoint and application of the log through the leader's promotion.
@@ -557,6 +561,7 @@ fn cloud_replicas_grow_in_place_recover_application_state_and_replace_a_voter() 
                 && status["membership_index"] == promoted["membership_index"]
                 && status["voters"] == promoted["voters"]
             {
+                assert_eq!(status["checkpoint_bytes"], 256_u64 << 20);
                 break;
             }
             assert!(

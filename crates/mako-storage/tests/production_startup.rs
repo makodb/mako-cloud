@@ -95,6 +95,31 @@ fn provisioned_volume_requires_wal_and_supports_forced_writes() {
 }
 
 #[test]
+fn local_reopen_applies_the_new_default_over_a_saved_checkpoint_limit() {
+    block_on(async {
+        let (_directory, path) = empty_volume();
+        let owner = identity("mako-data-plane");
+        provision_production_volume(&path, owner.clone()).unwrap();
+        let defaults = config(&path, owner);
+        let mut previous = defaults.clone();
+        previous.cleanup.as_mut().unwrap().checkpoint_bytes =
+            std::num::NonZeroU64::new(256 << 20).unwrap();
+        for (settings, expected) in [
+            (previous.clone(), 256_u64 << 20),
+            (defaults, 2 << 30),
+            (previous, 256 << 20),
+        ] {
+            let storage = ProductionRocksDb::open(settings).await.unwrap();
+            assert!(storage.readiness().is_ready());
+            let status = storage.adapter().replica_status().unwrap().unwrap();
+            assert_eq!(status.checkpoint_bytes, expected);
+            assert_eq!(status.hard_log_limit_bytes, 2 * expected);
+            storage.graceful_shutdown().await.unwrap();
+        }
+    });
+}
+
+#[test]
 fn configured_disk_exhaustion_fails_before_database_open() {
     block_on(async {
         let (_directory, path) = empty_volume();

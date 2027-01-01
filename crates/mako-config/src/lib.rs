@@ -1411,7 +1411,7 @@ impl RawConfig {
             ));
         }
         let rocksdb = ProductionRocksDbSettings {
-            cleanup: self.cleanup.resolve(loader)?,
+            cleanup: self.cleanup.resolve(loader, self.replication.is_some())?,
             replication: self.replication.clone(),
             path: rocksdb_path,
             maximum_batch_operations,
@@ -2990,7 +2990,7 @@ mod tests {
             let config = loader.load(service).unwrap();
             assert_eq!(config.rocksdb.cleanup, loader.rocksdb_cleanup().unwrap());
             assert!(config.startup_diagnostic().to_string().contains(
-                "history_window_seconds=600 max_snapshot_age_seconds=600 checkpoint_bytes=268435456"
+                "history_window_seconds=600 max_snapshot_age_seconds=600 checkpoint_bytes=2147483648"
             ));
         }
         let sqlite = loader.load(ServiceKind::ControlPlane).unwrap();
@@ -3028,6 +3028,65 @@ mod tests {
         assert!(config.startup_diagnostic().to_string().contains(
             "history_window_seconds=keep_all max_snapshot_age_seconds=1800 checkpoint_bytes=1048576"
         ));
+    }
+
+    #[test]
+    fn checkpoint_defaults_follow_replication_and_explicit_limits_take_precedence() {
+        // The founder must select the Raft limit even before adding a peer.
+        let replica = serde_json::json!({
+            "group_id": 17, "replica_id": 1, "initial_voters": [1],
+            "peers": [{
+                "id": 1, "raft_address": "127.0.0.1:8001",
+                "transaction_address": "127.0.0.1:8002"
+            }]
+        });
+        let check = |loader: &ConfigLoader, limit: u64| {
+            for service in [ServiceKind::DataPlane, ServiceKind::EdgeGateway] {
+                let config = loader.load(service).unwrap();
+                assert_eq!(config.rocksdb.cleanup.checkpoint_bytes.get(), limit);
+                let summary = config.startup_diagnostic().to_string();
+                assert!(summary.contains(&format!("checkpoint_bytes={limit}")));
+            }
+        };
+
+        let key = "MAKO_ROCKSDB_CHECKPOINT_BYTES";
+        for (storage, expected) in [
+            (serde_json::json!({}), 2 << 30),
+            (serde_json::json!({"replication": replica}), 256 << 20),
+            (serde_json::json!({"checkpoint_bytes": 65536}), 65536),
+            (
+                serde_json::json!({"replication": replica, "checkpoint_bytes": 65536}),
+                65536,
+            ),
+        ] {
+            let json = serde_json::json!({"storage": storage});
+            let path = temporary_file("checkpoint", json.to_string().as_bytes());
+            let file = ("MAKO_CONFIG_FILE", path.to_str().unwrap());
+            check(&ConfigLoader::from_environment([file]), expected);
+            let overridden = ConfigLoader::from_environment([file, (key, "268435456")]);
+            check(&overridden, 256 << 20);
+            fs::remove_file(path).unwrap();
+        }
+
+        let raft_path = temporary_file("raft", replica.to_string().as_bytes());
+        let raft = ("MAKO_RAFT_CONFIG_FILE", raft_path.to_str().unwrap());
+        for (loader, expected) in [
+            (ConfigLoader::from_environment([raft]), 256 << 20),
+            (
+                ConfigLoader::from_environment([raft, (key, "2147483648")]),
+                2 << 30,
+            ),
+        ] {
+            check(&loader, expected);
+            let telemetry = loader.rocksdb_cleanup().unwrap();
+            assert_eq!(telemetry.checkpoint_bytes.get(), expected);
+            assert!(
+                telemetry
+                    .to_string()
+                    .contains(&format!("checkpoint_bytes={expected}"))
+            );
+        }
+        fs::remove_file(raft_path).unwrap();
     }
 
     #[test]

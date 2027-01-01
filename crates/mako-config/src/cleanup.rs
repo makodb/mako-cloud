@@ -16,10 +16,20 @@ pub struct CleanupSettings {
 
 impl Default for CleanupSettings {
     fn default() -> Self {
+        Self::defaults_for(false)
+    }
+}
+
+impl CleanupSettings {
+    /// Select the Raft threshold as soon as replication is configured,
+    /// even when the founder is still the only voter.
+    #[must_use]
+    pub fn defaults_for(replicated: bool) -> Self {
         Self {
             history_window_seconds: Some(600),
             max_snapshot_age_seconds: NonZeroU64::new(600).unwrap(),
-            checkpoint_bytes: NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+            checkpoint_bytes: NonZeroU64::new(if replicated { 256 << 20 } else { 2 << 30 })
+                .unwrap(),
         }
     }
 }
@@ -67,8 +77,9 @@ impl CleanupOverrides {
     pub(super) fn resolve(
         self,
         loader: &ConfigLoader,
+        replicated: bool,
     ) -> Result<CleanupSettings, ConfigDiagnostic> {
-        let mut settings = CleanupSettings::default();
+        let mut settings = CleanupSettings::defaults_for(replicated);
         let value = |name: &str, field: &str, file| {
             loader
                 .utf8(name)
@@ -113,8 +124,10 @@ impl CleanupOverrides {
 }
 
 impl ConfigLoader {
-    /// Telemetry uses the same environment and defaults without the HTTP service overlay.
+    /// Telemetry has no service overlay. Its only replication source is the
+    /// Raft file, which the service reads and validates before opening.
     pub fn rocksdb_cleanup(&self) -> Result<CleanupSettings, ConfigDiagnostic> {
-        CleanupOverrides::default().resolve(self)
+        CleanupOverrides::default()
+            .resolve(self, self.environment.contains_key("MAKO_RAFT_CONFIG_FILE"))
     }
 }

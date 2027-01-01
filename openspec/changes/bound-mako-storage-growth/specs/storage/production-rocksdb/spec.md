@@ -44,12 +44,15 @@ access or a guarantee of zero-downtime storage-node replacement.
 ### Requirement: Cleanup limits apply per Mako database
 Services SHALL validate and report the history window, maximum snapshot age
 and applied log bytes per automatic checkpoint. Each database defaults to
-600 seconds of history, a 600 second maximum age and 256 MiB of log. The
-history window MAY be zero. Age and checkpoint size MUST be positive.
+600 seconds of history and a 600 second maximum snapshot age. At service
+open the checkpoint threshold SHALL default to 2 GiB for a local store and
+256 MiB for a configured Raft group, including one with a single voter.
+An explicit checkpoint size SHALL override either default. The history
+window MAY be zero. Age and checkpoint size MUST be positive.
 
 #### Scenario: Existing settings omit cleanup limits
 - **WHEN** a Mako service starts without cleanup overrides
-- **THEN** it reports the defaults and applies them to its database
+- **THEN** it reports and applies the defaults for its topology, including on the first local open of a database with a saved 256 MiB threshold
 
 #### Scenario: Invalid cleanup limit is supplied
 - **WHEN** an operator supplies a malformed or out-of-range limit
