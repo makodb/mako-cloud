@@ -66,7 +66,7 @@ impl RocksDbConfig {
             replication: None,
             path: path.into(),
             create_if_missing: true,
-            minimum_durability: Durability::Sync,
+            minimum_durability: Durability::Wal,
             maximum_batch_operations: NonZeroUsize::new(DEFAULT_MAXIMUM_BATCH_OPERATIONS)
                 .expect("non-zero constant"),
             maximum_scan_items: NonZeroUsize::new(DEFAULT_MAXIMUM_SCAN_ITEMS)
@@ -163,8 +163,13 @@ impl std::fmt::Debug for RocksDbAdapter {
 }
 
 impl RocksDbAdapter {
-    pub fn open(config: RocksDbConfig) -> StorageResult<Self> {
+    pub fn open(mut config: RocksDbConfig) -> StorageResult<Self> {
         config.validate()?;
+        config.minimum_durability = if config.replication.is_some() {
+            Durability::Sync
+        } else {
+            config.minimum_durability.max(Durability::Wal)
+        };
         let mut options = Options::default();
         options.create_if_missing(config.create_if_missing);
         options.set_max_transactions(64);
@@ -999,10 +1004,9 @@ fn build_rocks_batch(batch: &WriteBatch) -> EngineBatch {
     rocks_batch
 }
 
-fn write_options(_durability: Durability) -> WriteOptions {
-    // The engine upgrades every request to its synchronous durable decision log.
+fn write_options(durability: Durability) -> WriteOptions {
     let mut options = WriteOptions::default();
-    options.set_sync(true);
+    options.set_sync(durability == Durability::Sync);
     options
 }
 
@@ -1848,6 +1852,34 @@ mod tests {
                 Some(winner.clone())
             );
         }
+    }
+
+    #[test]
+    fn local_writes_use_the_wal_floor_and_respect_requested_barriers() {
+        let directory = TempDir::new().unwrap();
+        let mut config = RocksDbConfig::new(directory.path().join("data"));
+        assert_eq!(config.minimum_durability, Durability::Wal);
+        config.minimum_durability = Durability::Memory;
+        let adapter = RocksDbAdapter::open(config.clone()).unwrap();
+        assert_eq!(
+            adapter.effective_durability(Durability::Memory),
+            Durability::Wal
+        );
+        assert_eq!(
+            adapter.effective_durability(Durability::Wal),
+            Durability::Wal
+        );
+        assert_eq!(
+            adapter.effective_durability(Durability::Sync),
+            Durability::Sync
+        );
+        drop(adapter);
+        config.minimum_durability = Durability::Sync;
+        let forced = RocksDbAdapter::open(config).unwrap();
+        assert_eq!(
+            forced.effective_durability(Durability::Wal),
+            Durability::Sync
+        );
     }
 
     #[test]

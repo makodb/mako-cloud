@@ -105,6 +105,8 @@ Data is JSON **documents** in **collections**. A collection has a versioned **JS
 
 The supported client is `@mako-cloud/rxdb`. Your application reads from an on-device RxDB database, writes locally while offline, and replication carries changes both ways: **pull** and **push** for batches, a server-sent-event **live stream** for changes as they happen. When a policy or a user's claims change, the platform advances an **authorization epoch**; the client notices, clears what it should no longer hold, and starts a fresh replication generation.
 
+**If a server fails.** A service restart keeps accepted writes. If the whole machine crashes or loses power, a single server can lose the newest changes it already accepted, including edits and deletions. There is no fixed limit on how much can be lost. Recent sessions, logs and usage records can disappear too. Your device can still show a lost edit. Sync picks up later changes, and your next edit may bring up a conflict or require you to sign in again.
+
 ### Identifiers
 
 Identifiers are prefixed strings: `org_` teams (including your personal space), `dev_` developer identities, `inv_` team invitations, `atm_` automation tokens, `prj_` projects, `env_` environments, `mig_` schema migrations, `usr_` application users, `ses_` application sessions, `sch_` schedules, `run_` schedule runs, `whk_` webhook endpoints, `whd_` deliveries, `dom_` domains, `opr_` operators, `aml_` mail intents. Credential ids are the name you give them (`mako-cloud keys service create --id key_households`), collection ids are lowercase slugs, and document ids are whatever your primary key holds. Treat them as opaque; only their uniqueness is promised.

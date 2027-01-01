@@ -13,7 +13,7 @@ use crate::{
     AtomicWrite, CompareAndWriteResult, Durability, KeyCondition, KeyRange, KvAdapter,
     RocksDbAdapter, RocksDbConfig, ScanDirection, ScanRequest, SequencerKeyKind, StorageError,
     StorageErrorKind, StorageReadiness, StorageResult, TenantKeyspace, WriteBatch,
-    check_storage_readiness,
+    check_mako_readiness,
     key_codec::{TenantIdentity, decode_tenant_span, tenant_namespace_range},
 };
 
@@ -100,6 +100,7 @@ pub struct ProductionStorageHealth {
     pub total_bytes: u64,
     pub below_warning_threshold: bool,
     pub below_critical_threshold: bool,
+    /// Whether every write is forced, including ordinary application traffic.
     pub synchronous_durability: bool,
     pub wal_verification: bool,
     pub paranoid_checks: bool,
@@ -227,7 +228,6 @@ impl ProductionRocksDb {
         rocks_config.cleanup = config.cleanup;
         rocks_config.replication = config.replication.clone();
         rocks_config.create_if_missing = create;
-        rocks_config.minimum_durability = Durability::Sync;
         rocks_config.maximum_batch_operations = config.maximum_batch_operations;
         rocks_config.maximum_scan_items = config.maximum_scan_items;
         rocks_config.transaction_lock_timeout = config.transaction_lock_timeout;
@@ -243,7 +243,7 @@ impl ProductionRocksDb {
         } else {
             recover_all_sequencers(&adapter).await?
         };
-        let readiness = check_storage_readiness(&adapter, Durability::Sync).await;
+        let readiness = check_mako_readiness(&adapter).await;
         if !readiness.is_ready() && !replicated {
             return Err(StorageError::new(
                 StorageErrorKind::Unavailable,
@@ -264,7 +264,7 @@ impl ProductionRocksDb {
             total_bytes,
             below_warning_threshold: available_bytes < config.disk_warning_free_bytes,
             below_critical_threshold: false,
-            synchronous_durability: true,
+            synchronous_durability: replicated,
             wal_verification: true,
             paranoid_checks: true,
             sequencer_recovery_complete: !replicated,
@@ -322,6 +322,20 @@ impl ProductionRocksDb {
     }
 }
 
+impl RocksDbAdapter {
+    /// The local development service has no production volume marker. It
+    /// still needs the same exclusive recovery before publishing its graph.
+    pub async fn open_recovered(config: RocksDbConfig) -> StorageResult<Self> {
+        let adapter = Self::open(config)?;
+        if !adapter.is_replicated() {
+            recover_all_sequencers(&adapter).await?;
+        }
+        Ok(adapter)
+    }
+}
+
+// Called only before local admission or through a leader's private recovery
+// view, after resolving pending engine decisions. Never run on a live writer.
 pub(crate) async fn recover_all_sequencers(
     adapter: &RocksDbAdapter,
 ) -> StorageResult<SequencerRecoveryReport> {
@@ -400,6 +414,9 @@ async fn recover_tenant_sequencer(
     let lease_key = keyspace.sequencer_key(SequencerKeyKind::Lease);
     let high_water_key = keyspace.sequencer_key(SequencerKeyKind::HighWater);
     let Some(lease) = adapter.get(&lease_key).await? else {
+        if adapter.get(&high_water_key).await?.is_some() {
+            return Err(corrupt_recovery("sequencer high water has no lease"));
+        }
         return Ok(0);
     };
     let next_unallocated = decode_u64(&lease, "sequencer lease")?;
@@ -420,9 +437,15 @@ async fn recover_tenant_sequencer(
                 "acknowledged high water exceeds allocated positions",
             ));
         }
-        let advanced =
+        let prefix =
             terminal_prefix(adapter, keyspace, highest_allocated, current, page_limit).await?;
-        if advanced == current {
+        if prefix < highest_allocated {
+            // All old leases are dead. A missing entry above the verified
+            // prefix may have been visible before a power cut. Preserve every
+            // surviving commit, even those beyond a hole.
+            abort_abandoned(adapter, keyspace, prefix + 1, next_unallocated, page_limit).await?;
+        }
+        if highest_allocated == current {
             return Ok(current);
         }
         let condition = match &stored {
@@ -435,7 +458,9 @@ async fn recover_tenant_sequencer(
             },
         };
         let mut batch = WriteBatch::new();
-        batch.put(&high_water_key, advanced.to_be_bytes());
+        // One barrier also covers all repair batches. Another cut before
+        // this point just leaves a shorter suffix to repair on the next open.
+        batch.put(&high_water_key, highest_allocated.to_be_bytes());
         if adapter
             .compare_and_write(AtomicWrite {
                 conditions: vec![condition],
@@ -445,9 +470,58 @@ async fn recover_tenant_sequencer(
             .await?
             == CompareAndWriteResult::Applied
         {
-            return Ok(advanced);
+            return Ok(highest_allocated);
         }
     }
+}
+
+async fn abort_abandoned(
+    adapter: &dyn KvAdapter,
+    keyspace: &TenantKeyspace,
+    start: u64,
+    end: u64,
+    page_limit: NonZeroUsize,
+) -> StorageResult<()> {
+    let mut committed = TerminalCursor::new(keyspace, SequencerKeyKind::Committed, start, end);
+    let mut aborted = TerminalCursor::new(keyspace, SequencerKeyKind::Aborted, start, end);
+    let limit = adapter
+        .capabilities()
+        .maximum_batch_operations
+        .min(page_limit)
+        .get();
+    let mut batch = WriteBatch::new();
+    let mut conditions = Vec::new();
+    for position in start..end {
+        let commit = committed.take(adapter, page_limit, position).await?;
+        let abort = aborted.take(adapter, page_limit, position).await?;
+        if commit && abort {
+            return Err(corrupt_recovery(
+                "sequencer position has conflicting terminal states",
+            ));
+        }
+        if !commit && !abort {
+            conditions.push(KeyCondition::Missing {
+                key: committed.key(position),
+            });
+            let key = aborted.key(position);
+            batch.put(&key, b"v1");
+            conditions.push(KeyCondition::Missing { key });
+        }
+        if batch.is_empty() || (batch.len() < limit && position + 1 < end) {
+            continue;
+        }
+        let repair = AtomicWrite {
+            conditions: std::mem::take(&mut conditions),
+            batch: std::mem::take(&mut batch),
+            durability: Durability::Wal,
+        };
+        if adapter.compare_and_write(repair).await? != CompareAndWriteResult::Applied {
+            return Err(corrupt_recovery(
+                "sequencer changed during exclusive recovery",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn terminal_prefix(
@@ -461,13 +535,13 @@ async fn terminal_prefix(
         .checked_add(1)
         .ok_or_else(|| corrupt_recovery("sequencer lease overflows"))?;
     let mut committed =
-        TerminalCursor::new(keyspace, SequencerKeyKind::Committed, next_unallocated);
-    let mut aborted = TerminalCursor::new(keyspace, SequencerKeyKind::Aborted, next_unallocated);
+        TerminalCursor::new(keyspace, SequencerKeyKind::Committed, 1, next_unallocated);
+    let mut aborted = TerminalCursor::new(keyspace, SequencerKeyKind::Aborted, 1, next_unallocated);
     let mut advanced = 0;
     while advanced < highest_allocated {
         let position = advanced + 1;
-        let commit = committed.peek(adapter, page_limit).await? == Some(position);
-        let abort = aborted.peek(adapter, page_limit).await? == Some(position);
+        let commit = committed.take(adapter, page_limit, position).await?;
+        let abort = aborted.take(adapter, page_limit, position).await?;
         match (commit, abort) {
             (true, true) => {
                 return Err(corrupt_recovery(
@@ -480,12 +554,7 @@ async fn terminal_prefix(
                 ));
             }
             (false, false) => break,
-            (true, false) => {
-                committed.positions.pop_front();
-            }
-            (false, true) => {
-                aborted.positions.pop_front();
-            }
+            (true, false) | (false, true) => {}
         }
         advanced = position;
     }
@@ -501,10 +570,10 @@ struct TerminalCursor {
     positions: VecDeque<u64>,
 }
 impl TerminalCursor {
-    fn new(space: &TenantKeyspace, kind: SequencerKeyKind, end: u64) -> Self {
+    fn new(space: &TenantKeyspace, kind: SequencerKeyKind, start: u64, end: u64) -> Self {
         Self {
             prefix: space.sequencer_key(kind),
-            next: 1,
+            next: start,
             end,
             positions: VecDeque::new(),
         }
@@ -514,11 +583,12 @@ impl TerminalCursor {
         key.extend_from_slice(&position.to_be_bytes());
         key
     }
-    async fn peek(
+    async fn take(
         &mut self,
         adapter: &dyn KvAdapter,
         limit: NonZeroUsize,
-    ) -> StorageResult<Option<u64>> {
+        position: u64,
+    ) -> StorageResult<bool> {
         if self.positions.is_empty() && self.next < self.end {
             let rows = adapter
                 .scan(ScanRequest::new(
@@ -543,7 +613,12 @@ impl TerminalCursor {
                 self.next = position + 1;
             }
         }
-        Ok(self.positions.front().copied())
+        if self.positions.front() == Some(&position) {
+            self.positions.pop_front();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
 

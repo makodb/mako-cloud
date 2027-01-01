@@ -188,7 +188,7 @@ fn qualify_recovery(arguments: &BTreeMap<String, String>) -> Result<(), String> 
             .map_err(safe_storage_error)?;
         Ok::<(), String>(())
     })?;
-    println!("recovery qualified: tenants=1 acknowledged_high_water=1 durability=sync");
+    println!("recovery qualified: tenants=1 acknowledged_high_water=1 durability=wal probe=sync");
     Ok(())
 }
 

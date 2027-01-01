@@ -62,8 +62,8 @@ impl ServiceKind {
 }
 
 /// Fully bounded RocksDB settings. Production validation makes paths absolute
-/// and non-ephemeral; durability is intentionally not configurable and is
-/// always upgraded to synchronous by the storage crate.
+/// and non-ephemeral. Services require at least OS journal acknowledgement
+/// locally and forced writes on replicas. Durability is not configurable.
 #[derive(Clone, Debug)]
 pub struct ProductionRocksDbSettings {
     pub cleanup: CleanupSettings,

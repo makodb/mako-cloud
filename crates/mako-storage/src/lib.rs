@@ -43,7 +43,10 @@ pub use production::{
     activate_fenced_volume, fence_production_volume, provision_production_volume,
     read_volume_marker,
 };
-pub use readiness::{ReadinessFailure, ReadinessStatus, StorageReadiness, check_storage_readiness};
+pub use readiness::{
+    ReadinessFailure, ReadinessStatus, StorageReadiness, check_mako_readiness,
+    check_storage_readiness,
+};
 pub use rocks::{
     ROCKSDB_CORRUPTION_DIAGNOSTIC, RocksDbAdapter, RocksDbConfig, RocksDbHealthSignals,
     replica_admin_request,

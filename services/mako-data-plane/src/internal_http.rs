@@ -275,6 +275,8 @@ fn handle_identity_admin(
             now,
         )
         .await?;
+        // This forced response covers the preceding WAL writes in this
+        // database, including each row of an import, before SQLite sees success.
         match journal.store(&verified, &body, now).await {
             Ok(ResponseJournalStoreOutcome::Stored) => Ok(json_bytes(body)),
             Ok(ResponseJournalStoreOutcome::Replayed(original)) => Ok(json_bytes(original)),
@@ -1126,7 +1128,7 @@ async fn build_index(
     }
     for _ in 0..INDEX_BUILD_MAX_PAGES {
         let progress = match scoped
-            .backfill_index(name, version, page, Durability::Sync)
+            .backfill_index(name, version, page, Durability::Wal)
             .await
         {
             Ok(progress) => progress,
@@ -1139,7 +1141,7 @@ async fn build_index(
     let mut caught_up = u64::MAX;
     for _ in 0..INDEX_BUILD_MAX_PAGES {
         match scoped
-            .catch_up_index(name, version, page, Durability::Sync)
+            .catch_up_index(name, version, page, Durability::Wal)
             .await
         {
             // Catch-up reports the position it reached; activation is what
@@ -1553,7 +1555,7 @@ async fn execute_import_batch(
         .map_err(|_| auth_http::unavailable(request, "data-job schema is unavailable"))?;
     let sequencer = graph
         .document_engine()
-        .scope_sequencer(tenant, tenant, Durability::Sync)
+        .scope_sequencer(tenant, tenant, Durability::Wal)
         .map_err(|_| auth_http::unavailable(request, "data-job sequencer is unavailable"))?;
     let mut output = DataJobImportBatchOutput {
         processed: 0,
@@ -1620,7 +1622,7 @@ async fn execute_import_batch(
                 auth_http::unavailable(request, "data-job sequencer is unavailable")
             })?,
             document: validated,
-            durability: Durability::Sync,
+            durability: Durability::Wal,
         };
         let result = match expected {
             Some(revision) => scoped.update_document(revision, mutation).await,

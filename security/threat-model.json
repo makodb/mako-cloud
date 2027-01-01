@@ -32,13 +32,21 @@
         "capability handshake",
         "tenant key prefixes",
         "bounded scans",
-        "transaction conformance"
+        "transaction conformance",
+        "verified WAL restart and synchronous barrier support",
+        "exclusive sequencer recovery before admission"
       ]
     },
     {
       "id": "TB-04",
       "name": "Services to email, object storage, and telemetry dependencies",
-      "entry_controls": ["scoped credentials", "allowlisted endpoints", "redaction", "timeouts"]
+      "entry_controls": [
+        "scoped credentials",
+        "allowlisted endpoints",
+        "redaction",
+        "timeouts",
+        "force object metadata before deleting old bytes"
+      ]
     },
     {
       "id": "TB-05",
@@ -76,6 +84,7 @@
       "entry_controls": [
         "versioning",
         "idempotent provisioning",
+        "forced installation and RPC journal before SQLite completion",
         "authorized promotion",
         "rollback"
       ]
@@ -284,6 +293,7 @@
       "prevent": [
         "short-lived access tokens",
         "rotating refresh families",
+        "force refresh rotation and revocation before acknowledgement",
         "project and audience binding"
       ],
       "detect": ["refresh reuse detection", "impossible-travel and device-change signals"],
@@ -366,6 +376,7 @@
       "prevent": [
         "capability proof",
         "mandatory conformance suite",
+        "distinguish process restart from loss of an unforced journal suffix",
         "refuse readiness on missing semantics"
       ],
       "detect": ["snapshot and transaction probes", "consistency canaries"],
@@ -382,6 +393,7 @@
       "prevent": [
         "monotonic versions",
         "atomic activation",
+        "force replay claims and authorization epochs",
         "idempotency keys",
         "authorized rollback records"
       ],
@@ -402,7 +414,11 @@
         "structured allowlisted fields",
         "payload redaction"
       ],
-      "detect": ["continuity verification", "sink delivery monitoring"],
+      "detect": [
+        "continuity verification",
+        "sink delivery monitoring",
+        "check for lost local audit records after a machine failure"
+      ],
       "respond": ["preserve evidence", "switch to protected fallback sink", "open incident"],
       "verify": ["SEC-AUDIT-INTEGRITY-001", "SEC-AUDIT-REDACTION-001"]
     },
@@ -454,6 +470,7 @@
       "prevent": [
         "revisioned tombstones",
         "retention-aware checkpoints",
+        "force sequence reservations before use and abort abandoned positions on restart",
         "authorization-generation invalidation"
       ],
       "detect": ["stale checkpoint and policy-generation metrics", "conflict telemetry"],
@@ -471,10 +488,16 @@
       "assets": ["SD-03", "SD-05", "SD-06"],
       "boundaries": ["TB-01", "TB-08"],
       "privileged_identities": ["PI-01", "PI-03", "PI-05"],
-      "prevent": ["scoped idempotency keys", "atomic outcome storage", "replay-safe workflows"],
+      "prevent": [
+        "scoped idempotency keys",
+        "atomic outcome storage",
+        "replay-safe workflows",
+        "force outcomes relied on by other stores"
+      ],
       "detect": ["duplicate-key metrics", "workflow invariant checks"],
       "respond": [
         "return stored outcome",
+        "reconcile external effects if machine failure lost the receipt",
         "compensate incomplete side effect",
         "quarantine corrupt workflow"
       ],
@@ -490,6 +513,7 @@
       "prevent": [
         "redirect allowlist",
         "single-use expirations",
+        "force single-use token consumption",
         "per-recipient quotas",
         "generic responses"
       ],
@@ -579,6 +603,7 @@
         "verified backup evidence",
         "reviewed target and impact preview",
         "durable state machine",
+        "verify surviving commits independently of recovered sequencer high water",
         "independent creation and promotion gates",
         "successful post-restore verification"
       ],

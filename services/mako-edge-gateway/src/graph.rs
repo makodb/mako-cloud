@@ -42,7 +42,7 @@ use mako_internal_rpc::{
 use mako_service_runtime::{ReadinessProbe, ReadinessSnapshot};
 use mako_storage::{
     Durability, KvAdapter, ProductionRocksDb, ProductionRocksDbConfig, ProductionVolumeIdentity,
-    RocksDbAdapter, RocksDbConfig, StorageError, StorageReadiness, check_storage_readiness,
+    RocksDbAdapter, RocksDbConfig, StorageError, StorageReadiness, check_mako_readiness,
 };
 use mako_telemetry_client::TelemetryEmitter;
 use rand_core::{OsRng, RngCore};
@@ -81,7 +81,6 @@ impl StorageOwner {
         let mut rocks = RocksDbConfig::new(&config.rocksdb.path);
         rocks.cleanup = Some(config.rocksdb.cleanup);
         rocks.replication = config.rocksdb.replication.clone();
-        rocks.minimum_durability = Durability::Sync;
         rocks.maximum_batch_operations = config.rocksdb.maximum_batch_operations;
         rocks.maximum_scan_items = config.rocksdb.maximum_scan_items;
         RocksDbAdapter::open(rocks).map(Self::Local)
@@ -659,7 +658,7 @@ impl EdgeGatewayGraph {
         let deployment_key = DeploymentKey::derive(secret.expose_secret())?;
         let storage = StorageOwner::open(config)?;
         let adapter: Arc<dyn KvAdapter> = Arc::new(storage.adapter());
-        if !block_on(check_storage_readiness(adapter.as_ref(), Durability::Sync)).is_ready()
+        if !block_on(check_mako_readiness(adapter.as_ref())).is_ready()
             && config.rocksdb.replication.is_none()
         {
             return Err(EdgeGatewayGraphError::StorageNotReady);
@@ -677,7 +676,7 @@ impl EdgeGatewayGraph {
         let engine = Arc::new(GatewayQuotaEngine::new(
             Arc::clone(&adapter),
             GatewayQuotaEngineConfig {
-                durability: Durability::Sync,
+                durability: Durability::Wal,
                 maximum_conflict_retries: NonZeroUsize::new(128).expect("nonzero"),
                 maximum_charges_per_request: NonZeroUsize::new(8).expect("nonzero"),
             },
@@ -699,7 +698,7 @@ impl EdgeGatewayGraph {
         let audit_store = AuditStore::new(
             Arc::clone(&adapter),
             AuditStoreConfig {
-                durability: Durability::Sync,
+                durability: Durability::Wal,
                 retention_milliseconds: AUDIT_RETENTION_MILLISECONDS,
                 maximum_page_records: NonZeroUsize::new(100).expect("nonzero"),
                 maximum_export_records: NonZeroUsize::new(10_000).expect("nonzero"),
@@ -770,10 +769,7 @@ impl ReadinessProbe for EdgeGatewayGraph {
         self.adapter.accepts_requests()
     }
     fn snapshot(&self) -> ReadinessSnapshot {
-        let storage = block_on(check_storage_readiness(
-            self.adapter.as_ref(),
-            Durability::Sync,
-        ));
+        let storage = block_on(check_mako_readiness(self.adapter.as_ref()));
         let data = self.data_client.dependency_ready().unwrap_or(false);
         let control = self.control_client.dependency_ready().unwrap_or(false);
         let runtime = self.runtime.dependency_ready();
@@ -910,7 +906,7 @@ mod tests {
         let directory = local_tempdir("edge-gateway-corruption-readiness");
         let adapter = RocksDbAdapter::open(RocksDbConfig::new(directory.path().join("rocksdb")))
             .expect("open RocksDB");
-        let mut storage = block_on(check_storage_readiness(&adapter, Durability::Sync));
+        let mut storage = block_on(check_mako_readiness(&adapter));
         assert_eq!(
             readiness_snapshot(&storage, true, true, true, true),
             ReadinessSnapshot::ready("storage_identity_control_runtime_audit_ready")

@@ -212,7 +212,7 @@ impl EncryptedResponseJournal {
                 .compare_and_write(AtomicWrite {
                     conditions: vec![KeyCondition::ValueEquals { key, value: bytes }],
                     batch,
-                    durability: Durability::Sync,
+                    durability: Durability::Wal,
                 })
                 .await?,
             CompareAndWriteResult::Applied

@@ -98,7 +98,7 @@ certificate, backup, email, object-storage, and function-runtime dependencies.
 - **THEN** the connection is denied even when it presents a valid username
 
 ### Requirement: Deployment preserves the local RocksDB production contract
-Each RocksDB-owned Mako service SHALL have one exclusively owned persistent local RocksDB path with synchronous durability, fail-closed readiness, capacity reserves, and no memory or empty-database fallback. The control plane SHALL instead have one exclusively owned SQLite database path with its required durability, migration identity, readiness, capacity reserves, and no browser, memory, empty-database, or RocksDB fallback. Every stateful path MUST be separate and survive ordinary service and VM restarts. The deployment MUST NOT claim multi-region durability, automatic storage failover, or uninterrupted availability during VM or disk loss.
+Each RocksDB-owned Mako service SHALL have one exclusively owned persistent local RocksDB path with OS journal acknowledgement for ordinary local writes, forced structural and security writes, synchronous replication where enabled, fail-closed readiness, capacity reserves, and no memory or empty-database fallback. The control plane SHALL instead have one exclusively owned SQLite database path with full synchronous durability, migration identity, readiness, capacity reserves, and no browser, memory, empty-database, or RocksDB fallback. Every stateful path MUST be separate and survive ordinary service and VM restarts. A power failure or kernel crash MAY lose an unbounded tail of unforced transactions on a single server. The deployment MUST NOT claim multi-region durability, automatic storage failover, or uninterrupted availability during VM or disk loss.
 
 #### Scenario: VM restarts normally
 - **WHEN** the beta VM reboots with its persistent disks intact
@@ -286,7 +286,7 @@ may expose their plaintext.
 - **THEN** affected administration and invocation routes return a stable unavailable response and do not use duplicated or stale authority state
 
 ### Requirement: Intact-volume recovery and rollback are qualified
-The beta environment SHALL provide no physical database backup or restore. Operators SHALL qualify intact-volume restart, acknowledged high water, tenant isolation and format-compatible rollback for the exact Mako release. Loss of the original volume MUST remain unavailable without an empty fallback.
+The beta environment SHALL provide no physical database backup or restore. Operators SHALL qualify intact-volume restart, zero acknowledged loss on process death, consistent prefix and checkpoint recovery after machine failure, tenant isolation and format-compatible rollback for the exact Mako release. Loss of the original volume MUST remain unavailable without an empty fallback.
 
 #### Scenario: Backups fall behind
 - **WHEN** backups fail or the newest successful backup exceeds its age objective

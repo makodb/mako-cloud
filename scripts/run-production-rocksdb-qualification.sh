@@ -12,6 +12,7 @@ export CARGO_INCREMENTAL=0
 npm run validate:production-storage
 npm run validate:observability
 cargo test --locked -p mako-storage -- --test-threads=1
+cargo test --locked -p mako-sync --test multi_client -- --test-threads=1
 MAKO_STORAGE_SOAK_ITERATIONS="${MAKO_STORAGE_SOAK_ITERATIONS:-25}" \
   npm run test:storage-soak
 npm run benchmark

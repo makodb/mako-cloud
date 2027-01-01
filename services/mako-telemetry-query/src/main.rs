@@ -200,7 +200,7 @@ impl TelemetryStore {
         retention: Duration,
         redactor: Arc<TelemetryRedactor>,
     ) -> Result<Self, ServiceError> {
-        Self::with_durability(storage, region, retention, redactor, Durability::Sync)
+        Self::with_durability(storage, region, retention, redactor, Durability::Wal)
     }
 
     fn with_durability(
@@ -310,8 +310,8 @@ impl TelemetryStore {
         }
         // A quota checkpoint summarizes what enforcement counted for a closed
         // window. Its source delivers in emission order, so by the time the
-        // checkpoint is durable, every usage record the plane emitted for
-        // that window is too -- which makes this the moment the ledger can be
+        // checkpoint reaches the journal, all earlier usage records from
+        // this source have reached it too. This is when the ledger can be
         // held against it. A replayed batch returned above and is never
         // compared twice.
         self.cross_check_quota_checkpoints(&request.records, now)
@@ -432,7 +432,7 @@ impl TelemetryStore {
     /// means one of billing or enforcement is wrong, and is reported as a
     /// degraded health record for the tenant plus an operator-visible log
     /// line. Nothing here may fail the ingest that triggered it: the batch
-    /// is already durable, and a cross-check that cannot run is a missed
+    /// is already journaled, and a cross-check that cannot run is a missed
     /// sample, not an error.
     async fn cross_check_quota_checkpoints(&self, records: &[ObservabilityRecord], now: u64) {
         for record in records {

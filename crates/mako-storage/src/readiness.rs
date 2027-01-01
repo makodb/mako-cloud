@@ -73,8 +73,12 @@ impl fmt::Display for StorageReadiness {
         if self.is_ready() {
             write!(
                 formatter,
-                "storage ready: durability={:?} verified=true capabilities={:?}",
+                "storage ready: durability={:?} strongest={:?} verified={} capabilities={:?}",
+                self.required_durability,
                 self.capabilities.strongest_durability,
+                self.health
+                    .as_ref()
+                    .is_some_and(|health| health.durability_verified),
                 self.capabilities.supported()
             )
         } else {
@@ -90,10 +94,28 @@ impl fmt::Display for StorageReadiness {
     }
 }
 
-/// Evaluates every semantic requirement before data-plane traffic is enabled.
+/// Local services use the WAL for ordinary traffic. Every Mako service must
+/// also be able to force structural and cross-store decisions on demand.
+pub async fn check_mako_readiness(adapter: &dyn KvAdapter) -> StorageReadiness {
+    let ordinary = if adapter.is_replicated() {
+        Durability::Sync
+    } else {
+        Durability::Wal
+    };
+    check_requirements(adapter, ordinary, Durability::Sync).await
+}
+
 pub async fn check_storage_readiness(
     adapter: &dyn KvAdapter,
     required_durability: Durability,
+) -> StorageReadiness {
+    check_requirements(adapter, required_durability, required_durability).await
+}
+
+async fn check_requirements(
+    adapter: &dyn KvAdapter,
+    required_durability: Durability,
+    required_support: Durability,
 ) -> StorageReadiness {
     let capabilities = adapter.capabilities();
     let mut failures = capabilities
@@ -102,9 +124,9 @@ pub async fn check_storage_readiness(
         .map(ReadinessFailure::MissingCapability)
         .collect::<Vec<_>>();
 
-    if capabilities.strongest_durability < required_durability {
+    if capabilities.strongest_durability < required_support {
         failures.push(ReadinessFailure::InsufficientDurability {
-            required: required_durability,
+            required: required_support,
             strongest: capabilities.strongest_durability,
         });
     }
@@ -191,6 +213,18 @@ mod tests {
                 .contains(&ReadinessFailure::DurabilityNotVerified)
         );
         assert!(report.to_string().contains("DurableRestart"));
+
+        let local = block_on(check_mako_readiness(&MemoryAdapter::new()));
+        assert_eq!(local.required_durability, Durability::Wal);
+        assert!(!local.is_ready());
+        assert!(
+            local
+                .failures
+                .contains(&ReadinessFailure::InsufficientDurability {
+                    required: Durability::Sync,
+                    strongest: Durability::Memory,
+                })
+        );
     }
 
     #[test]

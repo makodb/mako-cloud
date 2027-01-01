@@ -210,8 +210,8 @@ impl<'a> PushService<'a> {
     }
 
     /// The master state a conflicting push is told about: the document as this
-    /// caller may read it, nothing when reading it is denied, and an explicit
-    /// absence when there is no document.
+    /// caller may read it, nothing when reading it is denied, and a deleted
+    /// state made entirely from the caller's input for a missing document.
     fn conflict_outcome(
         &self,
         context: &AuthenticatedReplicationContext,
@@ -229,10 +229,19 @@ impl<'a> PushService<'a> {
                     ))
                     .is_allowed() =>
             {
-                conflict(&row.mutation_id, Some(replication_document(current)))
+                conflict(&row.mutation_id, replication_document(current))
             }
             Some(_) => denied_policy(context, row),
-            None => conflict(&row.mutation_id, None),
+            None => {
+                // An acknowledged create can disappear on machine failure.
+                // RxDB requires a master with a primary key and _deleted on
+                // every conflict. Preserve composite keys, but no stale revision.
+                let mut missing = row.new_document_state.clone();
+                let body = missing.as_object_mut().expect("validated push document");
+                body.remove("_rev");
+                body.insert("_deleted".into(), Value::Bool(true));
+                conflict(&row.mutation_id, missing)
+            }
         }
     }
 }
@@ -283,11 +292,11 @@ fn accepted(mutation_id: &str) -> PushOutcome {
     }
 }
 
-fn conflict(mutation_id: &str, master_state: Option<Value>) -> PushOutcome {
+fn conflict(mutation_id: &str, master_state: Value) -> PushOutcome {
     PushOutcome {
         mutation_id: mutation_id.to_owned(),
         status: PushOutcomeStatus::Conflict,
-        master_state,
+        master_state: Some(master_state),
         error: None,
     }
 }

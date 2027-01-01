@@ -241,7 +241,10 @@ pub enum CompareAndWriteResult {
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Durability {
     Memory,
+    /// The OS has accepted the journal bytes. A process kill preserves them,
+    /// but a machine failure can lose a suffix of acknowledged transactions.
     Wal,
+    /// Force this transaction and the preceding journal prefix to disk.
     #[default]
     Sync,
 }
@@ -271,6 +274,8 @@ pub struct AdapterCapabilities {
     supported: BTreeSet<Capability>,
     pub maximum_batch_operations: NonZeroUsize,
     pub maximum_scan_items: NonZeroUsize,
+    /// Strongest acknowledgement a caller can request, independent of the
+    /// service's ordinary write level.
     pub strongest_durability: Durability,
 }
 

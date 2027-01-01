@@ -327,6 +327,8 @@
         "diskWarningFreeBytes": {{ mako_disk_warning_free_bytes }},
         "diskCriticalFreeBytes": {{ mako_disk_critical_free_bytes }},
         "emergencyReserveBytes": {{ mako_emergency_reserve_bytes }},
-        "durability": "synchronous-fsync"
+        "durability": "local-wal",
+        "controlPlaneDurability": "sqlite-full",
+        "replicatedDurability": "synchronous-fsync"
       }
   when: storage_data_label.rc == 0 or mako_prepare_data_filesystem | bool

@@ -14,7 +14,7 @@ use crate::{
     ScopedCollectionEngine, ValidatedDocumentBody,
     document::validate_token,
     index::IndexCatalog,
-    sequencer::{STATUS_MARKER, SequencerError, decode_position},
+    sequencer::{STATUS_MARKER, SequencerError},
 };
 
 const CHANGE_RECORD_ENCODING_VERSION: u8 = 2;
@@ -36,6 +36,8 @@ impl MutationId {
         &self.0
     }
 
+    /// Stable request identity for replay, including receipts from older
+    /// releases. Local commits also bind the issued revision to the position.
     #[must_use]
     pub fn revision_for(&self, document_id: &DocumentId) -> RevisionToken {
         let mut hasher = blake3::Hasher::new();
@@ -280,10 +282,23 @@ impl ScopedCollectionEngine {
         let previous_commit_position = current
             .as_ref()
             .map(|document| document.commit_position().get());
+        // A machine failure can free a client mutation ID by losing its
+        // receipt. Recreating the same key with that ID must never make an
+        // old conditional edit match the replacement. Bind only the issued
+        // token to the non-reusable position, after the stable replay check.
+        let revision = if self.reservations.is_some() {
+            let mut hasher = blake3::Hasher::new();
+            hash_part(&mut hasher, b"mako-local-document-revision-v1");
+            hash_part(&mut hasher, fingerprint.as_bytes());
+            hash_part(&mut hasher, &request.commit_position.get().to_be_bytes());
+            RevisionToken::parse(format!("r1_{}", hasher.finalize().to_hex()))?
+        } else {
+            request.revision.clone()
+        };
         let document = CanonicalDocument::new(
             request.document.primary_key().clone(),
             request.document.schema_version(),
-            request.revision.clone(),
+            revision,
             request.commit_position,
             request.deleted,
             Value::Object(request.document.body().clone()),
@@ -446,15 +461,7 @@ impl ScopedCollectionEngine {
     }
 
     async fn require_allocated_position(&self, position: u64) -> Result<(), MutationError> {
-        let lease_key = self.keyspace.sequencer_key(SequencerKeyKind::Lease);
-        let next = self
-            .adapter
-            .get(&lease_key)
-            .await?
-            .as_deref()
-            .map(decode_position)
-            .transpose()?
-            .unwrap_or(1);
+        let next = self.allocation_limit().await?;
         if position == 0 || position >= next {
             Err(MutationError::PositionNotAllocated(position))
         } else {

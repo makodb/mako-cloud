@@ -19,6 +19,10 @@ use mako_sync::{
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+#[path = "multi_client/power.rs"]
+mod power;
+
 struct AllowAll;
 
 impl DocumentMutationAuthorizer for AllowAll {
@@ -584,8 +588,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_engine(
+            DocumentEngine::new(Arc::new(MemoryAdapter::new())),
+            Durability::Memory,
+        )
+    }
+
+    fn with_engine(engine: DocumentEngine, durability: Durability) -> Self {
         let tenant = tenant();
-        let engine = DocumentEngine::new(Arc::new(MemoryAdapter::new()));
         Self {
             collection: engine
                 .scope_collection(
@@ -597,7 +607,7 @@ impl Fixture {
                 )
                 .expect("collection"),
             sequencer: engine
-                .scope_sequencer(&tenant, &tenant, Durability::Memory)
+                .scope_sequencer(&tenant, &tenant, durability)
                 .expect("sequencer"),
             validator: validator(),
             blue_context: context(&tenant, "usr_blueuser", "ses_blueuser", "req_blueuser"),
@@ -702,28 +712,29 @@ fn replication_state(document: &mako_documents::CanonicalDocument) -> Value {
 }
 
 fn validator() -> DocumentValidator {
-    DocumentValidator::compile(
-        &CollectionMetadata::new(
-            CollectionId::parse("todos").expect("collection"),
-            CollectionMetadataVersion::new(1).expect("metadata"),
-            SchemaVersion::new(1).expect("schema"),
-            json!({
-                "type": "object",
-                "required": ["id", "value", "team"],
-                "properties": {
-                    "id": {"type": "string"},
-                    "value": {"type": "integer"},
-                    "team": {"type": "string"}
-                },
-                "additionalProperties": false
-            }),
-            PrimaryKeyDefinition::field("id").expect("primary key"),
-            SchemaCompatibility::Compatible,
-            CollectionLifecycle::Active,
-        )
-        .expect("metadata"),
+    DocumentValidator::compile(&metadata()).expect("validator")
+}
+
+fn metadata() -> CollectionMetadata {
+    CollectionMetadata::new(
+        CollectionId::parse("todos").expect("collection"),
+        CollectionMetadataVersion::new(1).expect("metadata"),
+        SchemaVersion::new(1).expect("schema"),
+        json!({
+            "type": "object",
+            "required": ["id", "value", "team"],
+            "properties": {
+                "id": {"type": "string"},
+                "value": {"type": "integer"},
+                "team": {"type": "string"}
+            },
+            "additionalProperties": false
+        }),
+        PrimaryKeyDefinition::field("id").expect("primary key"),
+        SchemaCompatibility::Compatible,
+        CollectionLifecycle::Active,
     )
-    .expect("validator")
+    .expect("metadata")
 }
 
 fn context(

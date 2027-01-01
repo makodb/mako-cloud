@@ -48,6 +48,38 @@ test("uses stable mutation IDs and maps readable conflicts", async () => {
   assert.equal(pushes[0].headers["Idempotency-Key"], pushes[1].headers["Idempotency-Key"]);
 });
 
+test("a lost create returns a deleted master usable by the next push", async () => {
+  const accepted = { id: "third", team: "blue", value: 3, _deleted: false };
+  const edit = { ...accepted, value: 5 };
+  const deleted = { ...edit, _deleted: true };
+  const attempts = [];
+  const fetch = async (input, init) => {
+    if (String(input).endsWith("/auth/signin")) {
+      return Response.json(session());
+    }
+    const [row] = JSON.parse(init.body).rows;
+    attempts.push(row);
+    // Match the missing master returned by the real journal-cut test.
+    const outcome =
+      attempts.length === 1
+        ? { mutationId: row.mutationId, status: "conflict", masterState: deleted }
+        : { mutationId: row.mutationId, status: "accepted" };
+    return Response.json({ outcomes: [outcome] });
+  };
+  const auth = new MakoAuthClient(config(), { fetch });
+  await auth.signInWithPassword("user@example.test", "password");
+  const handler = createMakoPushHandler(config(), auth, { fetch });
+  const conflicts = await handler([{ assumedMasterState: accepted, newDocumentState: edit }]);
+  assert.deepEqual(conflicts, [deleted]);
+  const resolved = { ...edit, value: 6 };
+  assert.deepEqual(
+    await handler([{ assumedMasterState: conflicts[0], newDocumentState: resolved }]),
+    [],
+  );
+  assert.deepEqual(attempts[1].assumedMasterState, deleted);
+  assert.notEqual(attempts[0].mutationId, attempts[1].mutationId);
+});
+
 test("surfaces denied rows as non-retryable policy errors", async () => {
   const fetch = async (input, init) => {
     if (String(input).endsWith("/auth/signin")) {

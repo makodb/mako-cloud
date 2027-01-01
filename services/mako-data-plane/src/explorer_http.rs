@@ -815,7 +815,7 @@ fn handle_mutate(
             .map_err(|_| invalid(request, "idempotency key is invalid"))?;
         let sequencer = graph
             .document_engine()
-            .scope_sequencer(&tenant, &tenant, Durability::Sync)
+            .scope_sequencer(&tenant, &tenant, Durability::Wal)
             .map_err(|_| unavailable(request, "document sequencer is unavailable"))?;
         let mut lease = sequencer
             .lease(NonZeroU64::new(1).expect("one is non-zero"))
@@ -827,7 +827,7 @@ fn handle_mutate(
             commit_position: CommitPosition::new(position)
                 .map_err(|_| unavailable(request, "document sequencer is unavailable"))?,
             document: validated,
-            durability: Durability::Sync,
+            durability: Durability::Wal,
         };
         let authorizer = admin_authorizer(
             graph,

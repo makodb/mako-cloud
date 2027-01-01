@@ -27,7 +27,9 @@
     "dataPlaneBackup": "{{ mako_data_mount }}/backup-staging/data-plane",
     "controlPlaneBackup": "{{ mako_data_mount }}/backup-staging/control-plane",
     "controlPlaneBackupPublish": "{{ mako_data_mount }}/backup-publish/control-plane",
-    "durability": "synchronous-fsync"
+    "durability": "local-wal",
+    "controlPlaneDurability": "sqlite-full",
+    "replicatedDurability": "synchronous-fsync"
   },
   "dependencies": {
     "smtp": "127.0.0.1:1025",

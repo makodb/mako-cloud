@@ -213,11 +213,11 @@ fn handle_push(
             .map_err(|_| unavailable(request, "collection schema is unavailable"))?;
         let sequencer = graph
             .document_engine()
-            .scope_sequencer(&tenant, &tenant, Durability::Sync)
+            .scope_sequencer(&tenant, &tenant, Durability::Wal)
             .map_err(|_| unavailable(request, "replication sequencer is unavailable"))?;
         let read_authorizer = authorized.policy_read_authorizer(policy.as_ref());
         let mutation_authorizer = authorized.policy_mutation_authorizer(policy.as_ref());
-        let response = PushService::new(&scoped, &sequencer, &validator, Durability::Sync)
+        let response = PushService::new(&scoped, &sequencer, &validator, Durability::Wal)
             .push(
                 authorized.sync_context(),
                 &body,

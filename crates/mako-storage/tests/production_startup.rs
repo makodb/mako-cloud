@@ -41,7 +41,7 @@ fn empty_volume() -> (TempDir, PathBuf) {
 }
 
 #[test]
-fn provisioned_volume_opens_sync_and_becomes_active() {
+fn provisioned_volume_requires_wal_and_supports_forced_writes() {
     block_on(async {
         let (_directory, path) = empty_volume();
         let owner = identity("mako-data-plane");
@@ -54,7 +54,18 @@ fn provisioned_volume_opens_sync_and_becomes_active() {
         assert!(storage.readiness().is_ready());
         assert!(storage.storage_health().database_open);
         assert!(storage.storage_health().lock_held);
-        assert!(storage.storage_health().synchronous_durability);
+        assert!(!storage.storage_health().synchronous_durability);
+        assert_eq!(storage.readiness().required_durability, Durability::Wal);
+        assert_eq!(
+            storage.readiness().capabilities.strongest_durability,
+            Durability::Sync
+        );
+        assert!(
+            storage
+                .readiness()
+                .to_string()
+                .contains("durability=Wal strongest=Sync verified=true")
+        );
         assert!(storage.storage_health().wal_verification);
         assert!(storage.storage_health().paranoid_checks);
         assert!(storage.storage_health().sequencer_recovery_complete);
@@ -310,6 +321,115 @@ fn read_only_provisioned_path_does_not_create_a_database() {
             StorageErrorKind::Io | StorageErrorKind::Unavailable | StorageErrorKind::Unsupported
         ));
         assert!(!has_rocksdb_current(&path));
+    });
+}
+
+#[test]
+fn recovery_aborts_only_abandoned_positions_and_can_resume_between_pages() {
+    block_on(async {
+        let (_directory, path) = empty_volume();
+        let owner = identity("mako-data-plane");
+        provision_production_volume(&path, owner.clone()).unwrap();
+        let mut settings = config(&path, owner);
+        let space = TenantKeyspace::new("project-a", "production").unwrap();
+        let storage = ProductionRocksDb::open(settings.clone()).await.unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(
+            space.sequencer_key(SequencerKeyKind::Lease),
+            13_u64.to_be_bytes(),
+        );
+        batch.put(
+            space.sequencer_key(SequencerKeyKind::HighWater),
+            1_u64.to_be_bytes(),
+        );
+        // A prior recovery only wrote the first abort page. Later writers
+        // committed out of order, on both sides of another existing abort.
+        let commits = [1, 5, 7, 10, 12];
+        for position in commits {
+            batch.put(
+                space.sequencer_position_key(SequencerKeyKind::Committed, position),
+                b"v1",
+            );
+        }
+        for position in [2, 3, 6] {
+            batch.put(
+                space.sequencer_position_key(SequencerKeyKind::Aborted, position),
+                b"v1",
+            );
+        }
+        storage
+            .adapter()
+            .write(batch, Durability::Sync)
+            .await
+            .unwrap();
+        storage.graceful_shutdown().await.unwrap();
+
+        settings.maximum_scan_items = NonZeroUsize::new(2).unwrap();
+        settings.maximum_batch_operations = NonZeroUsize::MIN;
+        for _ in 0..2 {
+            let recovered = ProductionRocksDb::open(settings.clone()).await.unwrap();
+            assert!(recovered.readiness().is_ready());
+            assert_eq!(
+                recovered.recovery_report().tenants[0].acknowledged_high_water,
+                12
+            );
+            for position in 1..13 {
+                for kind in [SequencerKeyKind::Committed, SequencerKeyKind::Aborted] {
+                    let key = space.sequencer_position_key(kind, position);
+                    let expected =
+                        commits.contains(&position) == (kind == SequencerKeyKind::Committed);
+                    assert_eq!(
+                        recovered.adapter().get(&key).await.unwrap(),
+                        expected.then(|| b"v1".to_vec())
+                    );
+                }
+            }
+            recovered.graceful_shutdown().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn recovery_never_repairs_a_corrupt_acknowledged_prefix_or_conflicting_markers() {
+    block_on(async {
+        for (lease, high, conflict) in [
+            (None, 1, false),
+            (Some(2), 2, false),
+            (Some(4), 1, false),
+            (Some(4), 0, true),
+        ] {
+            let (_directory, path) = empty_volume();
+            let owner = identity("mako-data-plane");
+            provision_production_volume(&path, owner.clone()).unwrap();
+            let settings = config(&path, owner);
+            let storage = ProductionRocksDb::open(settings.clone()).await.unwrap();
+            let space = TenantKeyspace::new("project-a", "production").unwrap();
+            let mut batch = WriteBatch::new();
+            if let Some(end) = lease {
+                batch.put(
+                    space.sequencer_key(SequencerKeyKind::Lease),
+                    u64::to_be_bytes(end),
+                );
+            }
+            batch.put(
+                space.sequencer_key(SequencerKeyKind::HighWater),
+                u64::to_be_bytes(high),
+            );
+            if conflict {
+                for kind in [SequencerKeyKind::Committed, SequencerKeyKind::Aborted] {
+                    batch.put(space.sequencer_position_key(kind, 3), b"v1");
+                }
+            }
+            storage
+                .adapter()
+                .write(batch, Durability::Sync)
+                .await
+                .unwrap();
+            storage.graceful_shutdown().await.unwrap();
+            let error = ProductionRocksDb::open(settings).await.unwrap_err();
+            assert_eq!(error.kind, StorageErrorKind::Corruption);
+            assert_eq!(error.operation, "sequencer_recovery");
+        }
     });
 }
 

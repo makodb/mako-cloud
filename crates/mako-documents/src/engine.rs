@@ -3,13 +3,14 @@ use std::{error::Error, fmt, sync::Arc};
 use mako_api::{CollectionScope, ScopeError, TenantScope};
 use mako_storage::{AdapterCapabilities, KeyCodecError, KeyRange, KvAdapter, TenantKeyspace};
 
-use crate::DocumentId;
+use crate::{DocumentId, sequencer::LocalReservations};
 
 /// Root document service. Callers must bind it to a trusted collection scope
 /// before any collection or document key can be addressed.
 #[derive(Clone)]
 pub struct DocumentEngine {
     pub(crate) adapter: Arc<dyn KvAdapter>,
+    pub(crate) reservations: Option<Arc<LocalReservations>>,
 }
 
 impl fmt::Debug for DocumentEngine {
@@ -23,7 +24,22 @@ impl fmt::Debug for DocumentEngine {
 impl DocumentEngine {
     #[must_use]
     pub fn new(adapter: Arc<dyn KvAdapter>) -> Self {
-        Self { adapter }
+        Self {
+            adapter,
+            reservations: None,
+        }
+    }
+
+    /// Construct once per service after exclusive sequencer recovery. All
+    /// tenant handles, including imports and explorer writes, share this root.
+    /// A replica must never carry unused positions across leadership terms.
+    #[must_use]
+    pub fn after_recovery(adapter: Arc<dyn KvAdapter>) -> Self {
+        let reservations = (!adapter.is_replicated()).then(Arc::default);
+        Self {
+            adapter,
+            reservations,
+        }
     }
 
     pub fn scope_collection(
@@ -38,6 +54,7 @@ impl DocumentEngine {
         )?;
         Ok(ScopedCollectionEngine {
             adapter: Arc::clone(&self.adapter),
+            reservations: self.reservations.clone(),
             scope: requested,
             keyspace,
         })
@@ -49,6 +66,7 @@ impl DocumentEngine {
 #[derive(Clone)]
 pub struct ScopedCollectionEngine {
     pub(crate) adapter: Arc<dyn KvAdapter>,
+    pub(crate) reservations: Option<Arc<LocalReservations>>,
     scope: CollectionScope,
     pub(crate) keyspace: TenantKeyspace,
 }

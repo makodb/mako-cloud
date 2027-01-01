@@ -308,15 +308,29 @@ Protocol v1's `outboundNetwork` allowlist variant carries `hosts` and nothing el
 Two engines, deliberately:
 
 - **Control plane → server-side SQLite** (WAL, full synchronous durability, one process holding an external lock). It owns developer credentials and lifecycle, wait list, operator entitlements and sessions, teams, projects, provisioning, control audit, idempotency, mail outbox, function metadata, and every control-plane worker's records.
-- **Data plane, edge gateway, telemetry → embedded Mako `OptimisticTransactionDB` with RocksDB persistence**, one process per database directory. The data plane's owns application users, tenant credentials and signing keys, documents, policies, indexes, RxDB sync state, buckets and object metadata, and mail intents.
+- **Data plane, edge gateway, telemetry → embedded Mako `OptimisticTransactionDB` with RocksDB persistence**, one process per database directory. The data plane owns application users, tenant credentials and signing keys, documents, policies, indexes, RxDB sync state, buckets and object metadata, and mail intents.
 
 Both sit behind `mako-storage`'s `KvAdapter`/`KvSnapshot` boundary over an opaque byte key/value encoding, with a deterministic `MemoryAdapter` for tests. There is intentionally **no backend selector, remote connector, or storage credential in configuration** — a new production backend requires a new change, not a config flag. The 2026-08-06 audit found one dormant vendor-facing surface (`crates/mako-storage/src/distributed.rs`) that nothing called; it was removed rather than kept as an unsupported choice. Production startup constructs the RocksDB or SQLite implementation directly.
 
 Engine separation prevents a tenant RocksDB outage from becoming the control authentication authority — control readiness depends on SQLite, not tenant RocksDB, and tenant-data operations fail with their scoped dependency error when the data plane is unavailable. It is **not** replication, automatic failover, or host/disk high availability: on the beta both engines live on one VM and one data disk.
 
+### Local write durability
+
+On one server, the data plane, edge gateway and telemetry service use `Durability::Wal` for ordinary writes. Before success Mako has handed the journal bytes to the operating system and applied the transaction. Killing the process preserves acknowledged writes. Losing power or crashing the kernel can lose a suffix of complete transactions, with no fixed time or count bound. Reopening recovers a consistent prefix for each database independently. `Durability::Sync` forces the transaction and everything earlier in that journal with one barrier. Replicated groups always force. There is no durability setting.
+
+| Writes | Acknowledgement and dependency |
+|---|---|
+| Documents, revisions, changes, index entries, push receipts, terminal markers and high water | WAL. The mutation, receipt, index changes and commit marker are atomic. High water may follow. A lost receipt can make a retry a new write. |
+| Quota and rate counters, new application sessions, ordinary audit and logs, telemetry and cleanup | WAL. Recent counts and observations can regress. A lost random session fails closed. Expired rows can be cleaned again. |
+| Internal administration | Force provisioning, project credentials, keys, origins and domains, limits, collections, policies, indexes, buckets, revocations and deletions before the control plane records completion in SQLite. Force replay claims before use and the encrypted journal before replying. Issue or rotate a one-time credential atomically with the reply. |
+| Authorization and handoff to other stores | Force user and password changes, epochs, refresh rotation, revocations, consumed links and provider state so spent credentials stay spent. Force mail handoff and object metadata before removing old object bytes. |
+| Long-running work and structure | Import rows and index pages can use WAL. Progress belongs to the same database, and activation and the successful RPC journal force prior pages. Force volume markers, accounting registrations, sequence reservations and the end of recovery. |
+
+Telemetry commits each source offset with its rows. A new emitter process uses a fresh source. Billing reads intervals with query-local pagination. Log rows have random suffixes. Collection of function logs uses time and count in SQLite. Export views expire across restart. SQLite also holds webhook cursors and queued deliveries. The feed reply forces its scanned prefix. An event lost before intake may never be delivered, while a queued delivery keeps its identity. A recovery check must compare each store with its consumers.
+
 ### The adapter contract
 
-The document engine requires point reads, lexicographically ordered bounded scans, retained-version read views, atomic batches, atomic conditional writes, and durable restart behavior. `KvAdapter` exposes exactly those (`get`, `scan` with `KeyRange`/`ScanDirection`/bounded items, `snapshot`, `write` of a `WriteBatch`, `compare_and_write` with `KeyCondition`s), plus `health` and capability reporting; `Durability` names the strongest acknowledgement the adapter makes. Batch and scan sizes are bounded by configuration. Mako accepts up to 10,000 operations and 32 MiB of key/value bytes per batch, with 1 MiB keys and 16 MiB values; encoded prepare overhead can reduce the usable byte budget. Raw iterators page through larger ranges without a total row/byte cap. Writes retry definite OCC aborts, bounded by 64 retries and `transaction_lock_timeout`. Unknown commits are resolved by their original identity and never blindly replayed. The legacy expiration field remains a validated configuration compatibility field.
+The document engine requires point reads, lexicographically ordered bounded scans, retained-version read views, atomic batches, atomic conditional writes, and durable restart behavior. `KvAdapter` exposes exactly those (`get`, `scan` with `KeyRange`/`ScanDirection`/bounded items, `snapshot`, `write` of a `WriteBatch`, `compare_and_write` with `KeyCondition`s), plus `health` and capability reporting. `Durability` names the acknowledgement requested for that operation. The adapter enforces its minimum and advertises its strongest available acknowledgement separately. Batch and scan sizes are bounded by configuration. Mako accepts up to 10,000 operations and 32 MiB of key/value bytes per batch, with 1 MiB keys and 16 MiB values. Encoded prepare overhead can reduce the usable byte budget. Raw iterators page through larger ranges without a total row/byte cap. Writes retry definite OCC aborts, bounded by 64 retries and `transaction_lock_timeout`. Unknown commits are resolved by their original identity and never blindly replayed. The legacy expiration field remains a validated configuration compatibility field.
 
 A standalone point read uses Mako's current `DB::get`. The engine validates the whole answer and saves no transaction result. The same rule applies to the engine's `multi_get`, including every key in the batch. The Mako client and gateway signal an interrupted read with `RouteChanged`. Cloud uses the embedded facade, where the engine can repeat a read within a single ten-second deadline. If it still cannot finish, `TryAgain` has no transaction ID. The adapter returns retryable `Unavailable` and the caller can repeat the entire read.
 
@@ -328,7 +342,7 @@ The shared conformance suite (`crates/mako-storage/tests/adapter_conformance.rs`
 
 ### The readiness contract
 
-The data plane does not become ready merely because an adapter opened. `check_storage_readiness` collects the adapter's semantic capabilities and health result, compares its strongest acknowledgement to the configured durability requirement, and requires a positive restart-durability verification for WAL or sync operation. A missing capability is reported by name; unhealthy or degraded health, a health-check error, weaker durability, or unverified durability independently makes readiness false. The safe result contains capability names, durability mode, health class, and retryability — no vendor error text, keys, values, or document data. The deterministic in-memory adapter is intentionally rejected because it does not claim restart durability.
+After open, `check_mako_readiness` requires verified process-restart durability and checks both the ordinary minimum and the ability to force a decision. A local service reports `durability=Wal strongest=Sync verified=true`. Replication requires `Sync` for all writes. The control plane uses `check_storage_readiness` with `Sync` and SQLite full synchronization. Readiness reports missing capabilities by name. An unhealthy or degraded adapter, a failed health check or insufficient or unverified durability also blocks readiness. The safe result contains capability names, durability mode, health class, and retryability — no vendor error text, keys, values, or document data. The deterministic in-memory adapter is intentionally rejected because it does not claim restart durability.
 
 ### The atomicity fault model
 
@@ -355,11 +369,18 @@ remain separate; this report grants no production release eligibility.
 
 Cloud volume format 3 keeps the row image at `VOLUME/data` and the journal and recovery state at `VOLUME/data.mako`. Preserve the entire volume, including `mako-volume.json`. Mako can publish `data` as a relative link to a generation inside `data.mako`. An image and log from different databases or histories cannot be paired. Earlier tenant formats are incompatible. Leave those volumes untouched and provision a new, empty volume for a new database.
 
-`ProductionRocksDb::open` checks service and database identity, format, exclusive ownership, disk reserves and synchronous durability. Each replica has its own volume and a single owning process. Only the operator's `fresh` marker authorizes first creation. The engine records interrupted creation for verified recovery. Once the image and journal exist, Cloud records `provisioned`, then `active` after startup checks. Both states require the image and journal on every restart. A replicated process may be active on disk while recovery still keeps serving admission closed.
+`ProductionRocksDb::open` checks service and database identity, format, exclusive ownership, disk reserves, verified WAL and support for forced writes. Each replica has its own volume and a single owning process. Only the operator's `fresh` marker authorizes first creation. The engine records interrupted creation for verified recovery. Once the image and journal exist, Cloud records `provisioned`, then `active` after startup checks. Both states require the image and journal on every restart. A replicated process may be active on disk while recovery still keeps serving admission closed.
 
 During startup Mako checks the log for its own unfinished internal writes. An interrupted reply alone cannot settle the decision. Cloud keeps admission closed until recovery completes.
 
-The **sequencer** allocates commit positions; a position that is neither committed nor aborted is a *gap* that holds committed high water back (readers, pulls, and live streams see only proven high water). Lease expiry classifies a gap from durable transaction evidence — abort only when the mutation transaction is proven absent, commit only when every atomic artifact is present. `production_crash.rs` and the soak suite exercise this recovery.
+The **sequencer** shares one allocator across writers and collections in a project environment. It advances the existing exclusive lease end by at least 64 positions with a forced conditional write before issuing a local range. Only the unissued portion lives in memory. While the writer is running, high water stops at the first unresolved position. Replicas allocate exact ranges within a leadership term.
+
+On exclusive reopen, after Mako has resolved its decisions, every position through stored high water must have exactly one terminal marker. Recovery keeps all surviving commits, even beyond a gap, and records aborts for holes below the lease end. It then forces high water through that end minus one. An interruption can leave only part of the repair, so the next open repeats the checks. No live writer can still use those positions.
+
+Any checkpoint the service handed out was below a forced lease end. The recovered high water therefore covers it, and every new position sorts after it. Existing RxDB, live stream and Rational checkpoints keep their format, scope, authorization and expiry rules. A lost write can remain visible on an idle device. On the next conflicting push, return the surviving readable master or, for a missing master, the submitted body with `_deleted: true` and no `_rev`. This lets the existing client resolve the conflict without exposing a protected document.
+
+A lost receipt can free a mutation ID. New local revisions include the reserved commit position in their digest, so a replacement with that ID cannot accept an edit based on the lost revision. The receipt check still uses the original request fingerprint before assigning a revision. Existing revisions, receipts and checkpoints need no migration.
+
 
 ### Control-plane SQLite
 
@@ -391,7 +412,9 @@ The transaction ends at the control database. Project credentials, signing keys,
 
 `RetentionJob` runs one tenant-scoped pass across structured logs, append-only audit detail, raw usage detail, and each configured document collection, returning eligible and removed counts per data class. Always run `RetentionMode::DryRun` first: it performs no writes and does not advance the checkpoint-expiry barrier. Apply mode removes expired log, audit, and usage detail, then compacts revisions, change records, mutation-idempotency receipts, and eligible tombstones through each collection's explicitly supplied committed position.
 
-Invariants: audit and log id digest guards remain after detail expires, so an old id cannot be reused; usage digest guards remain while raw detail is removed, so a retry cannot increment retained aggregates twice; a document retention barrier is advanced before history is deleted and checkpoints below it are expired first (which is where a client's `checkpoint_expired` comes from); tombstones are conditionally deleted only if their exact snapshotted value is still current, so compaction never deletes a concurrent resurrection; a job rejects duplicate collections and any collection whose trusted tenant differs from the job tenant; compaction never advances beyond committed high water and never weakens configured durability. A failed apply pass is safe to retry.
+In the recovered prefix, digest guards outlive expired audit, log and usage records. They prevent ID reuse and keep retries from incrementing retained aggregates twice. Before deleting document history, compaction advances the retention barrier and expires checkpoints below it. A client presenting one of those checkpoints receives `checkpoint_expired`.
+
+Compaction deletes a tombstone only if its value still matches the snapshot, preserving concurrent resurrections. A job rejects duplicate collections and any collection whose trusted tenant differs from the job tenant. Compaction stays within committed high water and preserves the requested durability. A failed apply pass is safe to retry.
 
 Within one tenant, retrying an audit or usage ID at a different time keeps the first timestamp and the original usage bucket. Every other sanitized field must match, including the audit actor, outcome, reason and details. A retry never recreates expired detail. Earlier releases included the time in the ID digest. If the detail is still present, the store can verify a later retry against it. If an earlier release already removed the detail, only an exact retry can be verified.
 
@@ -771,7 +794,7 @@ In scope are the browser/Node RxDB client, public and internal APIs, project aut
 
 Hosted developer registration adds an untrusted signup/mail boundary and a distinct wait-list authority. Verification and recovery tokens are single-purpose digests, pending access uses a separate audience, protected requests check current persistent lifecycle and epoch, operator review uses a separate permission and atomic audited decisions, and verified-TLS mail leaves an encrypted bounded outbox. Applicant identifiers, source addresses, tokens, passwords, and review reasons are excluded from metric labels and ordinary logs.
 
-Cloud and persistent-volume providers are assumed to enforce their documented physical and account isolation. Neither storage engine is trusted merely because it opens: control-plane SQLite must prove private path ownership, exclusive locking, database identity, schema and integrity, capacity, synchronous durability, and the required adapter semantics; tenant RocksDB must prove its ownership and semantic readiness independently. End-user devices, networks, tenant-authored documents, queries, policies, schemas, and function code are untrusted. A valid identity does not imply authorization to another project, environment, document, management action, or function secret.
+Cloud and persistent-volume providers are assumed to enforce their documented physical and account isolation. After opening, control-plane SQLite must prove private path ownership, exclusive locking, database identity, schema and integrity, capacity, synchronous durability, and the required adapter semantics. Tenant RocksDB must prove its ownership, WAL restart semantics and ability to force decisions independently. End-user devices, networks, tenant-authored documents, queries, policies, schemas, and function code are untrusted. A valid identity does not imply authorization to another project, environment, document, management action, or function secret.
 
 The control plane is the sole owner of the local SQLite file and its WAL, lock and migration paths. The browser is presentation only: it creates no SQLite, IndexedDB, Dexie, RxDB, or local-storage authority. Availability against provider-wide catastrophe and malicious cloud-provider administrators is outside the MVP guarantee; these remain deployment risks and do not weaken tenant isolation or fail-closed requirements.
 
@@ -791,12 +814,12 @@ The control plane is the sole owner of the local SQLite file and its WAL, lock a
 |---|---|---|
 | `TB-01` | Untrusted clients and the internet → public gateways | TLS, request/schema limits, authentication where required, generic auth errors, rate limits |
 | `TB-02` | Gateway → control and data planes | Authenticated workload identity, explicit project/environment scope, route-level least privilege |
-| `TB-03` | Data services → ordered transactional KV | Capability handshake, encoded tenant prefixes, bounded scans, transaction and durability conformance |
-| `TB-04` | Services → SMTP, object storage, telemetry, and other dependencies | Scoped credentials, configured endpoints, deadlines, output redaction, no implicit egress |
+| `TB-03` | Data services → ordered transactional KV | Check tenant prefixes, scans, atomicity, OS acknowledgement and explicit force support. Recover reserved positions before admission |
+| `TB-04` | Services → SMTP, object storage, telemetry, and other dependencies | Scope credentials, endpoints, deadlines and redaction. Force metadata before external deletion and reconcile lost telemetry |
 | `TB-05` | Edge supervisor → untrusted tenant function isolate | Fresh/clean isolate, capability injection, resource ceilings, default-deny network policy |
 | `TB-06` | Team members/support operators → management and operator paths | Team RBAC, step-up/JIT access, case and reason binding, immutable audit, visible impersonation |
 | `TB-07` | Source/dependencies → release artifact | Protected review, locked/audited dependencies, isolated release identity, provenance/signature verification |
-| `TB-08` | Control-plane desired state → regional runtime state | Versioned configuration, idempotent reconciliation, authorized promotion/rollback, drift detection |
+| `TB-08` | Control-plane desired state → regional runtime state | Force installed versions and RPC replies before SQLite records completion. Retain authorized promotion, rollback and drift checks |
 | `TB-09` | Developer console → capability-authenticated explorer data routes | Short-lived signed scope/mode/operation grant, current epoch/nonce, policy preview or audited administrative authorization |
 | `TB-10` | Control plane and offline recovery tools → local SQLite authority | Exclusive lock and identity, private service-owned paths, authenticated manifests, schema/integrity/capacity gates |
 
@@ -845,23 +868,23 @@ The detailed prevention, detection, response, boundary, identity, asset, and ver
 | `AC-01` | Cross-tenant point/range access | data-platform | Reject before storage access; record scope mismatch without target data |
 | `AC-02` | Policy bypass through sync, conflicts, indexes, or diagnostics | security | Uniform decision path; never return protected body/existence/count |
 | `AC-03` | Credential stuffing and account enumeration | identity | Generic response plus bounded, observable throttling |
-| `AC-04` | Session replay or token theft | identity | Detect refresh reuse, revoke family, preserve project/audience isolation |
+| `AC-04` | Session replay or token theft | identity | Force refresh rotation and family revocation, detect replay and preserve project and audience isolation |
 | `AC-05` | Management/support privilege escalation | security | Deny outside team role or JIT case grant; audit every attempt |
 | `AC-06` | Edge isolate escape or cross-project reuse | edge-runtime | Terminate isolate/node, rotate exposed capabilities, preserve other tenants |
 | `AC-07` | SSRF or unauthorized edge egress | edge-runtime | Default-deny destination, revalidate DNS/redirects, block provider metadata |
 | `AC-08` | Resource exhaustion through API, sync, query, or functions | platform | Bound offender and shed its work without noisy-neighbor propagation |
-| `AC-09` | Storage adapter misrepresents semantics | data-platform | Fail readiness and block release/writes until conformance passes |
-| `AC-10` | Replay, rollback, or partial activation of security configuration | control-plane | Preserve monotonic, atomic, authorized version state and repair workflow |
-| `AC-11` | Audit deletion, forgery, or payload injection | security | Detect continuity/sink failure, preserve evidence, prevent sensitive fields |
+| `AC-09` | Storage adapter misrepresents semantics | data-platform | Block readiness and release on failed WAL restart, force support or atomicity checks |
+| `AC-10` | Replay, rollback, or partial activation of security configuration | control-plane | Force replay guards, version and epoch changes and administrative results before confirming activation |
+| `AC-11` | Audit deletion, forgery, or payload injection | security | Preserve append-only evidence, detect sink gaps including a lost local tail and prevent sensitive fields |
 | `AC-12` | Compromised dependency or tampered release | release-engineering | Block unverified digest, revoke signer, rebuild trusted provenance |
 | `AC-13` | Secret/document leakage through errors or telemetry | security | Safe error schema and redaction; rotate and contain on canary detection |
-| `AC-14` | Stale offline client resurrects deleted/unauthorized state | sync | Reject stale write or demand full resync without leaking conflict state |
-| `AC-15` | Duplicate delivery repeats writes or side effects | data-platform | Atomically return stored scoped idempotency outcome |
+| `AC-14` | Stale offline client resurrects deleted/unauthorized state | sync | Reserve positions before use, preserve authorization resets and return only readable conflicts or a caller-derived tombstone for absence |
+| `AC-15` | Duplicate delivery repeats writes or side effects | data-platform | Replay surviving atomic receipts. Force cross-store answers and reconcile uncertain effects after a lost receipt |
 | `AC-16` | Auth email abuse and redirect phishing | identity | Allowlisted redirect, single-use expiry, quota, generic response |
 | `AC-17` | Global operator inventory leaks data or triggers unbounded work | control-plane | Metadata-only bounded scans, signed scoped cursors, redaction, durable denied audit |
 | `AC-18` | Stale or forged operator action targets changed state | security | Reject stale version/action binding and require fresh password verification/review |
 | `AC-19` | Unsafe observability deep link exfiltrates credentials | platform | Retain only allowlisted HTTPS origins and safe bounded identifiers |
-| `AC-20` | Recovery restores or promotes unverified state | data-platform | Independent gates, verified evidence, durable state, successful verification before promotion |
+| `AC-20` | Recovery restores or promotes unverified state | data-platform | Verify the complete original volume, surviving prefix and forced decisions independently before restoring traffic |
 | `AC-21` | Entitlement change removes last recoverable administrator | identity | Reject unsafe changes and preserve controlled bootstrap recovery |
 | `AC-22` | Activity export/projection leaks data or hides integrity gaps | security | Distinct permission, bounded redacted expiry, count/checksum and gap evidence |
 | `AC-23` | Forged, replayed, stale, or mode-confused explorer grant | security | Reject on signature, authority, nonce, epoch, scope, operation, mode, or lifetime mismatch |
@@ -978,7 +1001,7 @@ A single-server restart interrupts writes. The recovery objective on the intact 
 
 1. Provision each RocksDB retained volume with `mako-storage-ops provision`, the exact service identity, and explicit `PROVISION` confirmation. Provision the control SQLite volume and private directories separately; production control startup requires a pre-created or verified migrated SQLite authority.
 2. Mount the database and backup paths at the absolute paths in typed service configuration. Never select a memory backend or create a database on failed open.
-3. Start exactly one replica. Readiness remains false until the ownership and format markers, exclusive lock, capacity reserve, synchronous durability, engine health, semantic contract, and acknowledged high water are verified. SQLite additionally requires its application/database identity, supported schema, integrity, WAL/capacity limits, and exclusive lock.
+3. Start exactly one replica. Readiness remains false until the ownership and format markers, exclusive lock, capacity reserve, local WAL or replicated sync minimum, force support, engine health, semantic contract and sequencer recovery are verified. SQLite additionally requires full sync, its application/database identity, supported schema, integrity, WAL/capacity limits, and exclusive lock.
 4. Admit traffic only after the service and gateway readiness checks pass.
 5. Stop and fence the owner before a storage-affecting rollout. Preserve the complete volume and require the candidate to support its recorded format.
 
@@ -1057,7 +1080,16 @@ Alert on the configured warning reserve and stop discretionary writes before the
 
 #### Graceful shutdown and same-volume restart
 
-Remove the owner from routing and wait for in-flight mutations. Let the service complete synchronous writes and graceful shutdown before terminating the process. Reattach the same claim to exactly one replacement. Readiness waits for RocksDB recovery, ownership/format checks, semantic checks, sequencer gap recovery, and acknowledged-high-water verification. Recovery finds the tenants by reading one key per tenant and then checks each tenant's acknowledged positions, so its cost follows tenants and positions, not stored bytes; the release operation allows each service 60 seconds to become ready. If the old process may still run, fence it at the orchestrator and node level before attaching the volume.
+Remove the owner from routing and wait for in-flight mutations. Let the service finish accepted requests and shut down gracefully before terminating the process. If the old process may still run, fence it at the orchestrator and node level before attaching the volume. Reattach the same claim to exactly one replacement. Readiness waits for RocksDB recovery, ownership and format checks, semantic checks, sequencer gap recovery and verification of the published high water. The release operation allows each service 60 seconds to become ready.
+
+The first start accepts the earlier exact lease ends unchanged. It checks the terminal markers in order, aborts any abandoned in-flight positions and keeps later commits. A complete published prefix needs no repair writes. As before, the sequencer finds each environment by seeking past the preceding tenant and scans its terminal markers in bounded pages. After a gap it walks the remaining positions. For each hole it checks that both terminal markers are absent and adds an abort to a bounded batch. One forced high-water update per affected environment covers all repair batches. Allow for up to 63 unused positions per active environment, plus any lost or in-flight positions. No additional scan of documents or table files is needed. Include engine open time and any accounting reconciliation when checking the readiness budget.
+
+#### Recovery after a machine failure
+
+1. Drain traffic and fence the previous owner. Preserve logs and the entire original volume, including its marker, image and journal. Keep independently healthy control-plane operations available. Never truncate the journal yourself or attach a stale image.
+2. Reopen the complete volume with the matching release and identity. Wait for engine recovery, accounting reconciliation, sequencer repair and readiness. A missing marker in the published prefix, contradictory dispositions, a missing journal or an unresolved decision requires investigation with traffic stopped.
+3. Compare surviving revisions and receipts against client reports. High water includes aborts and cannot prove a document survived. Record the affected scopes and possible loss. Check control-plane installation results, revocations, object references, queued deliveries and audit continuity. Escalate any missing forced decision or partial transaction immediately.
+4. Restart co-located emitters with fresh sources. Reconcile usage, logs and external effects before retrying uncertain jobs. A retry without its receipt may execute again. Verify pull and live reconnect from a saved checkpoint and observe a new authorized change before readmitting traffic. Notify affected customers that a device may retain lost edits.
 
 #### Checkpoint backup
 
@@ -1071,7 +1103,7 @@ There is no empty-target physical restore. Stop and fence the sole owner before 
 
 On a corruption or repeated I/O signal, stop routing and mutations, fence the owner, preserve logs and the volume, and do not run repair commands against the only copy. Preserve the complete volume for diagnosis; this release has no backup restore or automatic repair path. Escalate possible tenant-boundary mismatches as a security incident.
 
-For binary rollback, stop writes and confirm the previous binary supports the recorded database format. The test deployment takes no checkpoint during rollback. Restart it against the same fenced volume and require readiness before traffic. If the volume cannot be used, preserve it for diagnosis; this release has no physical backup restore or promotion path. Never roll back by selecting memory storage or an empty database.
+For binary rollback, stop writes and confirm the previous binary supports the recorded database format. Use the release operation to stop the services and fence the volume. It selects the older release while stopped and runs the outgoing newer release's `mako-storage-ops activate` before starting the older services. That exclusive recovery closes unused reservations. Starting an older sequencer directly can leave it waiting forever at a gap. On upgrade the incoming release owns activation. The test deployment takes no checkpoint during rollback. Require readiness on the same complete volume before traffic. If the volume cannot be used, preserve it for diagnosis. This release has no physical backup restore or promotion path. Never roll back by selecting memory storage or an empty database.
 
 ### Control-plane SQLite operations
 
@@ -1210,13 +1242,13 @@ These procedures are linked from the Prometheus rules in `infra/local/prometheus
 
 ### Runbook: storage contract failure
 
-Severity: critical. Owner: storage on-call. The affected data plane must remain unready while required ordered scans, snapshots, atomic writes, conditional writes, or configured durability cannot be proven.
+Severity: critical. Owner: storage on-call. The affected data plane must remain unready while required ordered scans, snapshots, atomic writes, conditional writes, or the required acknowledgement levels cannot be proven.
 
-**Triage.** Identify the affected `service` and `region` from `MakoStorageContractFailed`; confirm the readiness failure and its safe diagnostic. Check adapter health latency, the advertised capability set, strongest acknowledged durability, and recent storage I/O or restart events. Compare the last acknowledged commit high water with the adapter instance being checked; do not infer that an empty or newly opened database is current.
+**Triage.** Identify the affected `service` and `region` from `MakoStorageContractFailed` and confirm the readiness failure and its safe diagnostic. Check adapter health latency, the advertised capability set, ordinary minimum, strongest acknowledgement, restart verification and recent storage I/O or restart events. Check the volume identity, last known high water and surviving revisions. High water alone can include aborted positions. Never substitute an empty database.
 
 **Containment.** Keep the instance out of readiness and drain new data-plane traffic from it. Stop automated failover if the destination has not independently proved both the adapter contract and possession of acknowledged state. Do not switch to another directory, weaken durability, or disable capability checks to restore availability.
 
-**Recovery.** Repair connectivity, credentials, disk state, or the adapter implementation without changing the semantic contract. Run storage readiness and the adapter conformance suite against the exact candidate backend. Restore traffic only after readiness is continuously healthy and the acknowledged commit high water is present. Escalate to incident command if acknowledged data is absent, durability cannot be verified, or multiple regions fail simultaneously.
+**Recovery.** Repair connectivity, credentials, disk state, or the adapter implementation without changing the semantic contract. Run storage readiness and the adapter conformance suite against the exact candidate backend. Require continuously healthy readiness and verify the surviving prefix. Follow [machine failure recovery](#recovery-after-a-machine-failure) for any potential loss. Escalate missing acknowledged data, unverifiable durability or simultaneous regional failures to incident command.
 
 ### Runbook: unresolved commit gaps
 
@@ -1226,7 +1258,7 @@ Severity: critical. Owner: data-plane on-call. A gap prevents committed high wat
 
 **Containment.** Preserve the current high water; never skip, overwrite, or manually mark a position committed merely to reduce lag. Pause retention/compaction for the affected keyspace and limit new writes if the gap backlog is growing. Let reads continue only at the last proven committed high water; live clients may receive the normal resynchronization signal.
 
-**Recovery.** Recover the owning writer or allow lease-expiry recovery to classify the position from durable transaction evidence. Record an abort only when the mutation transaction is proven absent; publish a commit only when every atomic mutation artifact is present. Verify contiguous high-water advancement, replication lag recovery, and restart behavior before closing. Escalate if durable evidence is contradictory or a gap survives its lease and recovery deadlines.
+**Recovery.** Let the live writer finish. If it has died, fence it and reopen exclusively. Only after engine decisions settle may startup abort holes above verified high water through the reservation. Never synthesize a commit. Verify contiguous high-water advancement, replication lag recovery, and restart behavior before closing. Escalate if durable evidence is contradictory or a gap survives its lease and recovery deadlines.
 
 ### Runbook: policy evaluation failures
 
@@ -1462,7 +1494,7 @@ These alerts describe the private beta VM. Keep public admission disabled while 
 
 ### Release gates
 
-Physical RocksDB and SQLite backup/restore requirements below belong to the historical release baseline and are retired. Current gates retain zero acknowledged-write loss, integrity, intact-volume recovery, security and performance requirements. The stages in the table describe the recorded releases. A new Mako engine revision needs [fresh qualification](#production-rocksdb-qualification).
+Physical RocksDB and SQLite backup/restore requirements below belong to the historical release baseline and are retired. Current gates retain zero observed acknowledged-write loss, integrity, intact-volume recovery, security and performance requirements. A passing run cannot guarantee that every unforced transaction survives power loss. The destructive journal-cut test runs on disposable copies and measures prefix consistency and client continuity separately. Any loss observed during a gated workload still fails that gate. The stages in the table describe the recorded releases. A new Mako engine revision needs [fresh qualification](#production-rocksdb-qualification).
 
 The machine-readable source is [`release-gates.json`](release-gates.json), validated by `npm run validate:release-gates`. A component or storage qualification does not by itself authorize customer traffic: each stage is a separate decision for an exact image, configuration, region, storage class, runtime, workload, and cost measurement window.
 
@@ -1514,7 +1546,7 @@ The default output is `.playwright-tmp/performance-benchmark.json`. The runner a
 
 Qualify the published, locked engine on the target storage class. Record the
 candidate digest, filesystem, device, persistent volume and free bytes. Use
-`single-node-mako-rocksdb`, synchronous writes and a dedicated directory on
+`single-node-mako-rocksdb`, ordinary WAL and forced probes, and a dedicated directory on
 that volume. Run the following from a checkout on persistent storage.
 
 ```bash
@@ -1524,17 +1556,17 @@ export MAKO_BENCH_OUTPUT="$MAKO_STORAGE_TMPDIR/performance-benchmark.json"
 bash scripts/run-production-rocksdb-qualification.sh
 ```
 
-The script runs storage tests, complete storage and document soak cycles and
+The script runs storage tests, the process-kill and journal-cut replication test, complete storage and document soak cycles and
 the release benchmark. Its final step validates the checked-in reports.
 It writes only the benchmark to the selected output path. Retain the logs,
 verify that retired backup commands leave files untouched and time recovery
-with the complete format-3 volume. Check that acknowledged data survives and
+with the complete format-3 volume. Check that process death preserves every acknowledgement, that machine failure preserves forced decisions and saved checkpoints, and
 that the previous compatible release can use the same volume. A release that
 only understands an earlier volume format cannot take part in this drill.
 
 Review the measurements for `production-rocksdb-qualification.json` and
-`performance-baseline.json`. Require `mako-occ-2pc-rocksdb` with sync durability
-and all eleven paths. Run `npm run validate:performance`,
+`performance-baseline.json`. Keep the comparative benchmark on `mako-occ-2pc-rocksdb` with explicit sync durability
+and all eleven paths. Report ordinary WAL push performance separately. Run `npm run validate:performance`,
 `npm run validate:production-release` and `npm run validate:release-gates`
 after recording current evidence, including the security and capacity checks
 in [Release gates](#release-gates). The fixed-workload growth tests run during
@@ -1756,9 +1788,9 @@ marker belongs to one database and log position. Cloud checks it before a new
 session opens. If it cannot validate the marker, it reconciles totals in
 bounded pages. Each new leader reloads accounting and recovers sequencers for
 its term. Sequencer recovery checks committed and aborted positions in pages
-of at most 1,024 entries, honors smaller scan limits and stops advancement at
-the first unresolved gap. Each acknowledged position must have exactly one
-terminal record.
+of at most 1,024 entries and honors smaller scan limits. Each published
+position must have exactly one terminal record. A live gap stops advancement.
+After exclusive recovery, abandoned positions have explicit abort markers.
 
 ## Embedded Raft replicas
 

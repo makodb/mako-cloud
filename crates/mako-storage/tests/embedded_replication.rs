@@ -47,7 +47,17 @@ fn linked_replica_child() {
         std::fs::create_dir(&path).unwrap();
         provision_production_volume(&path, identity()).unwrap();
     }
+    let replicated = replication.is_some();
     let storage = block_on(ProductionRocksDb::open(config(&path, replication))).unwrap();
+    assert_eq!(storage.storage_health().synchronous_durability, replicated);
+    assert_eq!(
+        storage.readiness().required_durability,
+        if replicated {
+            Durability::Sync
+        } else {
+            Durability::Wal
+        }
+    );
     println!("REPLY {}", json!({"opened":true}));
     std::io::stdout().flush().unwrap();
     for line in std::io::stdin().lock().lines() {

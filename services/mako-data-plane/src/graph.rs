@@ -46,7 +46,7 @@ use mako_service_runtime::{CrossOriginPolicy, HttpRequestHead, ReadinessProbe, R
 use mako_storage::{
     Durability, KvAdapter, ProductionRocksDb, ProductionRocksDbConfig, ProductionVolumeIdentity,
     RocksDbAdapter, RocksDbConfig, ScanDirection, ScanRequest, StorageError, StorageReadiness,
-    TenantKeyspace, WriteBatch, check_storage_readiness,
+    TenantKeyspace, WriteBatch, check_mako_readiness,
 };
 use mako_sync::ReplicationTokenKey;
 
@@ -98,12 +98,11 @@ impl StorageOwner {
         let mut rocks = RocksDbConfig::new(&config.rocksdb.path);
         rocks.cleanup = Some(config.rocksdb.cleanup);
         rocks.replication = config.rocksdb.replication.clone();
-        rocks.minimum_durability = Durability::Sync;
         rocks.maximum_batch_operations = config.rocksdb.maximum_batch_operations;
         rocks.maximum_scan_items = config.rocksdb.maximum_scan_items;
         rocks.transaction_lock_timeout = config.rocksdb.transaction_lock_timeout;
         rocks.transaction_expiration = config.rocksdb.transaction_expiration;
-        RocksDbAdapter::open(rocks).map(Self::Local)
+        block_on(RocksDbAdapter::open_recovered(rocks)).map(Self::Local)
     }
 
     fn adapter(&self) -> RocksDbAdapter {
@@ -122,7 +121,7 @@ impl StorageOwner {
 
     fn initial_readiness(&self) -> StorageReadiness {
         match self {
-            Self::Local(adapter) => block_on(check_storage_readiness(adapter, Durability::Sync)),
+            Self::Local(adapter) => block_on(check_mako_readiness(adapter)),
             Self::Production(storage) => storage.readiness().clone(),
         }
     }
@@ -539,8 +538,8 @@ fn application_tenant(path: &str) -> Option<TenantScope> {
 }
 
 /// Complete storage-backed dependency graph for the production data plane.
-/// Every tenant-scoped authority created by this graph shares the one owned
-/// adapter and requires synchronous durability.
+/// Tenant authorities and ordinary WAL writes share one owned journal.
+/// A synchronous decision also forces the preceding writes in that journal.
 pub struct DataPlaneGraph {
     storage: StorageOwner,
     adapter: Arc<dyn KvAdapter>,
@@ -643,11 +642,11 @@ impl DataPlaneGraph {
             return Err(DataPlaneGraphError::StorageNotReady);
         }
         let adapter: Arc<dyn KvAdapter> = Arc::new(storage.adapter());
-        let documents = DocumentEngine::new(Arc::clone(&adapter));
+        let documents = DocumentEngine::after_recovery(Arc::clone(&adapter));
         let quotas = Arc::new(GatewayQuotaEngine::new(
             Arc::clone(&adapter),
             GatewayQuotaEngineConfig {
-                durability: Durability::Sync,
+                durability: Durability::Wal,
                 maximum_conflict_retries: nonzero(128),
                 maximum_charges_per_request: nonzero(8),
             },
@@ -692,7 +691,7 @@ impl DataPlaneGraph {
         let audit = AuditStore::new(
             Arc::clone(&adapter),
             AuditStoreConfig {
-                durability: Durability::Sync,
+                durability: Durability::Wal,
                 retention_milliseconds: AUDIT_RETENTION_MILLISECONDS,
                 maximum_page_records: nonzero(100),
                 maximum_export_records: nonzero(10_000),
@@ -706,7 +705,7 @@ impl DataPlaneGraph {
         let sign_in_throttle = PersistentSignInThrottle::new(
             Arc::clone(&adapter),
             FixedWindowRateLimitConfig::new(10, 15 * 60)?,
-            Durability::Sync,
+            Durability::Wal,
         )?;
         let access_token_config = AccessTokenConfig::new(
             issuer.clone(),
@@ -932,6 +931,8 @@ impl DataPlaneGraph {
             .map_err(ReplicationAuthorizationError::Gateway)
     }
 
+    /// Credentials, one-time links, revocations and refresh rotation must
+    /// survive machine failures even when the next session grant does not.
     pub fn identity_store(
         &self,
         requested_tenant: &TenantScope,
@@ -1012,7 +1013,7 @@ impl DataPlaneGraph {
         )
     }
 
-    /// Buckets and objects of one tenant, over this node's object store.
+    /// Force the metadata before an overwrite or delete removes old object bytes.
     pub fn file_storage(
         &self,
         trusted_tenant: &TenantScope,
@@ -1146,7 +1147,14 @@ impl DataPlaneGraph {
         user_id: &AppUserId,
         now_unix_seconds: u64,
     ) -> Result<DataPlaneSessionGrant, DataPlaneIdentityError> {
-        let identity = self.identity_store(trusted_tenant, trusted_tenant)?;
+        // Losing a new random session fails closed. Rotation and revocation
+        // still use the synchronous identity store so spent credentials stay spent.
+        let identity = IdentityStore::new(
+            Arc::clone(&self.adapter),
+            trusted_tenant,
+            trusted_tenant,
+            Durability::Wal,
+        )?;
         let persistent = crate::auth_provider_http::AuthProviderSettingsStore::new(Arc::clone(
             self.storage_adapter(),
         ))
@@ -1286,10 +1294,7 @@ impl DataPlaneGraph {
 
     pub fn readiness(&self) -> DataPlaneReadiness {
         DataPlaneReadiness {
-            storage: block_on(check_storage_readiness(
-                self.adapter.as_ref(),
-                Durability::Sync,
-            )),
+            storage: block_on(check_mako_readiness(self.adapter.as_ref())),
             identity: true,
             documents: true,
             policy: true,
@@ -1815,6 +1820,9 @@ pub(crate) mod test_support {
         )
     }
 }
+
+#[cfg(test)]
+mod reservation_recovery;
 
 #[cfg(test)]
 mod storage_growth;

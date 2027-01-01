@@ -321,7 +321,7 @@ impl Accounting {
             .put_opt(
                 next.registry_key(),
                 encode(&next)?,
-                &write_options(Durability::Sync),
+                &write_options(Durability::Wal),
             )
             .map_err(|e| map_rocks_error("accounting_checkpoint", e, None))?;
         Ok(next)

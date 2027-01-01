@@ -1,4 +1,13 @@
-use std::{error::Error, fmt, num::NonZeroU64, sync::Arc};
+use std::{
+    collections::HashMap,
+    error::Error,
+    fmt,
+    num::NonZeroU64,
+    ops::Range,
+    sync::{Arc, Mutex},
+};
+
+use futures::lock::Mutex as AsyncMutex;
 
 use mako_api::{ScopeError, TenantScope};
 use mako_storage::{
@@ -6,9 +15,105 @@ use mako_storage::{
     SequencerKeyKind, StorageError, TenantKeyspace, WriteBatch,
 };
 
-use crate::DocumentEngine;
+use crate::{DocumentEngine, ScopedCollectionEngine};
 
 const FIRST_POSITION: u64 = 1;
+// Only the forced upper bound is stored. On restart the previous owner's
+// unused positions are indistinguishable from a lost suffix of commits.
+const RESERVATION_SIZE: u64 = 64;
+
+#[derive(Default)]
+struct Reservation {
+    unused: Range<u64>,
+    state: ReservationState,
+}
+
+#[derive(Default)]
+enum ReservationState {
+    #[default]
+    Ready,
+    Pending {
+        observed: u64,
+        attempted: u64,
+    },
+    Foreign,
+}
+
+impl Reservation {
+    fn extension_target(&mut self, reserved: u64) -> Result<u64, SequencerError> {
+        if self.unused.start == 0 {
+            self.unused = reserved..reserved;
+        }
+        match self.state {
+            ReservationState::Ready if reserved == self.unused.end => {
+                Ok(reserved.saturating_add(RESERVATION_SIZE))
+            }
+            // A lost reply is not proof of a barrier. Re-force this bound
+            // without burning another block or skipping the unused tail.
+            ReservationState::Pending {
+                observed,
+                attempted,
+            } if reserved == observed || reserved == attempted => Ok(attempted),
+            _ => {
+                self.state = ReservationState::Foreign;
+                Err(SequencerError::InvalidStoredPosition)
+            }
+        }
+    }
+}
+
+type Remaining = Arc<AsyncMutex<Reservation>>;
+
+#[derive(Default)]
+pub(crate) struct LocalReservations(Mutex<HashMap<TenantScope, Remaining>>);
+
+impl LocalReservations {
+    fn for_tenant(&self, tenant: &TenantScope) -> Result<Remaining, SequencerError> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| SequencerError::InvalidStoredPosition)?
+            .entry(tenant.clone())
+            .or_default()
+            .clone())
+    }
+}
+
+// The forced end covers positions that no live request has leased yet.
+// Neither a mutation nor a terminal marker can consume that unused tail.
+async fn allocation_limit(
+    adapter: &dyn KvAdapter,
+    keyspace: &TenantKeyspace,
+    remaining: Option<&Remaining>,
+) -> Result<u64, SequencerError> {
+    let key = keyspace.sequencer_key(SequencerKeyKind::Lease);
+    let reserved = adapter
+        .get(&key)
+        .await?
+        .as_deref()
+        .map(decode_position)
+        .transpose()?
+        .unwrap_or(FIRST_POSITION);
+    if let Some(remaining) = remaining {
+        let next = remaining.lock().await.unused.start;
+        if next != 0 {
+            return Ok(reserved.min(next));
+        }
+    }
+    Ok(reserved)
+}
+
+impl ScopedCollectionEngine {
+    pub(crate) async fn allocation_limit(&self) -> Result<u64, SequencerError> {
+        let remaining = self
+            .reservations
+            .as_ref()
+            .map(|r| r.for_tenant(self.scope().tenant()))
+            .transpose()?;
+        allocation_limit(self.adapter.as_ref(), &self.keyspace, remaining.as_ref()).await
+    }
+}
+
 pub(crate) const STATUS_MARKER: &[u8] = b"v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +168,8 @@ pub struct EnvironmentSequencer {
     adapter: Arc<dyn KvAdapter>,
     keyspace: TenantKeyspace,
     durability: Durability,
+    lease_durability: Durability,
+    remaining: Option<Remaining>,
 }
 
 impl fmt::Debug for EnvironmentSequencer {
@@ -83,34 +190,76 @@ impl DocumentEngine {
         durability: Durability,
     ) -> Result<EnvironmentSequencer, SequencerError> {
         requested_tenant.ensure_matches(trusted_tenant)?;
-        if self.adapter.capabilities().strongest_durability < durability {
-            return Err(SequencerError::UnsupportedDurability(durability));
-        }
+        // A durable adapter can upgrade even a Memory request to WAL. Only
+        // the in-memory test store may issue positions without a barrier.
+        let lease_durability = match self.adapter.capabilities().strongest_durability {
+            Durability::Sync => Durability::Sync,
+            Durability::Memory
+                if durability == Durability::Memory && self.reservations.is_none() =>
+            {
+                Durability::Memory
+            }
+            _ => return Err(SequencerError::UnsupportedDurability(Durability::Sync)),
+        };
         let keyspace = TenantKeyspace::new(
             trusted_tenant.project_id().as_str().as_bytes(),
             trusted_tenant.environment_id().as_str().as_bytes(),
         )?;
+        let remaining = self
+            .reservations
+            .as_ref()
+            .map(|r| r.for_tenant(trusted_tenant))
+            .transpose()?;
         Ok(EnvironmentSequencer {
             adapter: Arc::clone(&self.adapter),
             keyspace,
             durability,
+            lease_durability,
+            remaining,
         })
     }
 }
 
 impl EnvironmentSequencer {
     pub async fn lease(&self, size: NonZeroU64) -> Result<SequenceLease, SequencerError> {
+        // Serialize only this environment's allocations. Never wait for a
+        // storage operation while holding the map lock or while mutating a
+        // document. A live gap is still closed only by its owning writer.
+        let mut remaining = match &self.remaining {
+            Some(range) => Some(range.lock().await),
+            None => None,
+        };
+        if let Some(range) = &mut remaining
+            && matches!(range.state, ReservationState::Ready)
+            && size.get() <= range.unused.end - range.unused.start
+        {
+            let start = range.unused.start;
+            range.unused.start += size.get();
+            return Ok(SequenceLease {
+                start,
+                end_exclusive: range.unused.start,
+                next: start,
+            });
+        }
+
         let key = self.keyspace.sequencer_key(SequencerKeyKind::Lease);
         loop {
             let current = self.adapter.get(&key).await?;
-            let start = current
+            let reserved = current
                 .as_deref()
                 .map(decode_position)
                 .transpose()?
                 .unwrap_or(FIRST_POSITION);
+            let (start, target) = if let Some(range) = &mut remaining {
+                let target = range.extension_target(reserved)?;
+                (range.unused.start, target)
+            } else {
+                (reserved, reserved)
+            };
             let end_exclusive = start
                 .checked_add(size.get())
                 .ok_or(SequencerError::PositionOverflow)?;
+            let new_end = end_exclusive.max(target);
 
             let condition = match &current {
                 Some(value) => KeyCondition::ValueEquals {
@@ -120,15 +269,34 @@ impl EnvironmentSequencer {
                 None => KeyCondition::Missing { key: key.clone() },
             };
             let mut batch = WriteBatch::new();
-            batch.put(&key, end_exclusive.to_be_bytes());
+            batch.put(&key, new_end.to_be_bytes());
+            if let Some(range) = &mut remaining {
+                // Install before awaiting, so an error or cancellation leaves
+                // exactly the two possible values of this particular attempt.
+                range.state = ReservationState::Pending {
+                    observed: reserved,
+                    attempted: new_end,
+                };
+            }
             let result = self
                 .adapter
                 .compare_and_write(AtomicWrite {
                     conditions: vec![condition],
                     batch,
-                    durability: self.durability,
+                    // Even an exact WAL lease can escape in a checkpoint.
+                    durability: self.lease_durability,
                 })
                 .await?;
+            if let Some(range) = &mut remaining {
+                if result != CompareAndWriteResult::Applied {
+                    // A definite conflict under the single-owner lock is
+                    // foreign, even if it installed our proposed number.
+                    range.state = ReservationState::Foreign;
+                    return Err(SequencerError::InvalidStoredPosition);
+                }
+                range.unused = end_exclusive..new_end;
+                range.state = ReservationState::Ready;
+            }
             if result == CompareAndWriteResult::Applied {
                 return Ok(SequenceLease {
                     start,
@@ -296,14 +464,12 @@ impl EnvironmentSequencer {
     }
 
     async fn next_unallocated_position(&self) -> Result<u64, SequencerError> {
-        let lease_key = self.keyspace.sequencer_key(SequencerKeyKind::Lease);
-        self.adapter
-            .get(&lease_key)
-            .await?
-            .as_deref()
-            .map(decode_position)
-            .transpose()
-            .map(|position| position.unwrap_or(FIRST_POSITION))
+        allocation_limit(
+            self.adapter.as_ref(),
+            &self.keyspace,
+            self.remaining.as_ref(),
+        )
+        .await
     }
 }
 
@@ -443,6 +609,96 @@ mod tests {
             ProjectId::parse("prj_abcdefgh").expect("project"),
             EnvironmentId::parse("env_abcdefgh").expect("environment"),
         )
+    }
+
+    #[test]
+    fn local_writers_share_reservations_without_skipping_live_gaps() {
+        let directory = TempDir::new().unwrap();
+        let adapter = block_on(RocksDbAdapter::open_recovered(RocksDbConfig::new(
+            directory.path().join("data"),
+        )))
+        .unwrap();
+        let engine = DocumentEngine::after_recovery(Arc::new(adapter));
+        let scope = tenant();
+        let first = engine
+            .scope_sequencer(&scope, &scope, Durability::Wal)
+            .unwrap();
+        block_on(async {
+            assert_eq!(first.lease(NonZeroU64::MIN).await.unwrap().start(), 1);
+            let reserved = allocation_limit(first.adapter.as_ref(), &first.keyspace, None)
+                .await
+                .unwrap();
+            assert_eq!(reserved, 1 + RESERVATION_SIZE);
+            assert_eq!(first.next_unallocated_position().await.unwrap(), 2);
+            assert!(matches!(
+                first.mark_aborted(2).await,
+                Err(SequencerError::PositionNotAllocated(2))
+            ));
+            let other = TenantScope::new(
+                scope.project_id().clone(),
+                EnvironmentId::parse("env_ijklmnop").unwrap(),
+            );
+            let independent = engine
+                .scope_sequencer(&other, &other, Durability::Wal)
+                .unwrap();
+            assert_eq!(independent.lease(NonZeroU64::MIN).await.unwrap().start(), 1);
+            let second = engine
+                .scope_sequencer(&scope, &scope, Durability::Wal)
+                .unwrap();
+            assert_eq!(second.lease(NonZeroU64::MIN).await.unwrap().start(), 2);
+            assert_eq!(
+                allocation_limit(second.adapter.as_ref(), &second.keyspace, None)
+                    .await
+                    .unwrap(),
+                reserved
+            );
+            assert_eq!(second.next_unallocated_position().await.unwrap(), 3);
+            second.mark_committed(2).await.unwrap();
+            assert_eq!(second.recover_high_water().await.unwrap(), 0);
+            first.mark_aborted(1).await.unwrap();
+            assert_eq!(first.recover_high_water().await.unwrap(), 2);
+        });
+
+        let sizes = [1, RESERVATION_SIZE - 2, 3, RESERVATION_SIZE * 2];
+        let barrier = std::sync::Barrier::new(sizes.len());
+        let mut leases = std::thread::scope(|threads| {
+            let workers: Vec<_> = sizes
+                .into_iter()
+                .map(|size| {
+                    let owner = engine.clone();
+                    let barrier = &barrier;
+                    let scope = &scope;
+                    threads.spawn(move || {
+                        let writer = owner
+                            .scope_sequencer(scope, scope, Durability::Wal)
+                            .unwrap();
+                        barrier.wait();
+                        let lease = block_on(writer.lease(NonZeroU64::new(size).unwrap())).unwrap();
+                        assert_eq!(lease.remaining(), size);
+                        lease
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        leases.sort_by_key(SequenceLease::start);
+        let mut next = 3;
+        for lease in leases {
+            assert_eq!(lease.start(), next);
+            next = lease.end_exclusive();
+        }
+        let end = block_on(allocation_limit(
+            first.adapter.as_ref(),
+            &first.keyspace,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(block_on(first.next_unallocated_position()).unwrap(), next);
+        assert!((next..next + RESERVATION_SIZE).contains(&end));
+        assert_eq!(block_on(first.recover_high_water()).unwrap(), 2);
     }
 
     #[test]
